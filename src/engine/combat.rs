@@ -78,6 +78,10 @@ impl Engine {
         attacker: Option<i64>,
         target_player_index: Option<i64>,
     ) -> DamageResult {
+        // Nothing is damaged or healed (drain) once a leader has died.
+        if self.terminated() {
+            return DamageResult::default();
+        }
         let target_unit = target.filter(|t| self.try_find_board_entity(*t).map_or(false, |e| e.is_unit()));
         let zero_combat_contact = amount == 0 && target_unit.is_some() && dt == DamageType::Combat && attacker.is_some();
         let zero_barrier_contact = amount == 0

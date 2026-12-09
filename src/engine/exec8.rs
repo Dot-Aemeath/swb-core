@@ -293,22 +293,14 @@ impl Engine {
         let n = self.p(1 - controller).deck.len();
         let pick = self.rng.choice_index(n);
         let sel = self.p(1 - controller).deck[pick].clone();
-        let inherited: Vec<CostModifier> = match &sel.mods {
-            None => vec![],
-            Some(m) => m
-                .cost_modifiers
-                .iter()
-                .map(|c| {
-                    let mut c = c.clone();
-                    c.modifier_id = self.allocate_modifier_id();
-                    c
-                })
-                .collect(),
-        };
+        let candidates: Vec<Card> = self.p(1 - controller).deck.iter().map(|e| e.card).collect();
         let mut ev = self.transform_hand_card(controller, hi, sel.card, false);
-        let hc = &mut self.pm(controller).hand[hi];
-        hc.cost_modifiers.extend(inherited);
-        let ca = hc.current_cost();
+        if let Some(m) = &sel.mods {
+            self.apply_deck_mods_to_hand(controller, hi, m);
+        }
+        // Random result: the deck owner knows only its deck contents.
+        self.mark_private_copy(controller, hi, candidates);
+        let ca = self.p(controller).hand[hi].current_cost();
         ev.metadata.set("source_card_id", scid);
         ev.metadata.set("copied_from_zone", "enemy_deck");
         ev.metadata.set("copied_card_id", sel.card.card_id);

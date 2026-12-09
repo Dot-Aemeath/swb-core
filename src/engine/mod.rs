@@ -144,6 +144,8 @@ pub struct RecordedEvent {
     pub card_id: Option<i64>,
     pub card_public: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_card_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target_seat: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_zone: Option<&'static str>,

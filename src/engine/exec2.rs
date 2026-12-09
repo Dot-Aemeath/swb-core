@@ -336,6 +336,9 @@ impl Engine {
     }
 
     pub fn tick_emblem_countdowns(&mut self, pi: i64) {
+        if self.terminated() {
+            return;
+        }
         let mut expired = vec![];
         let n = self.p(pi).emblems.len();
         for i in 0..n {

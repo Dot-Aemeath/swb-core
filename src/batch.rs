@@ -413,6 +413,40 @@ impl Pool {
         true
     }
 
+    /// Atomically validate and replace decks/seeds for a batch of slots.
+    /// If any index is out of range, duplicated, or any deck fails constructed
+    /// validation, no slot is modified.
+    #[allow(clippy::type_complexity)]
+    pub fn reconfigure_slots(
+        &self,
+        indices: &[usize],
+        pairs: &[(Vec<i64>, i64, Vec<i64>, i64)],
+        seeds: &[u64],
+    ) -> Result<(), String> {
+        if indices.len() != pairs.len() || indices.len() != seeds.len() {
+            return Err("indices, pairs, and seeds must have equal length".into());
+        }
+        let mut seen = std::collections::HashSet::with_capacity(indices.len());
+        let mut prepared = Vec::with_capacity(indices.len());
+        for ((&idx, (a, ca, b, cb)), &seed) in indices.iter().zip(pairs).zip(seeds) {
+            if idx >= self.n {
+                return Err(format!("slot index {idx} out of range"));
+            }
+            if !seen.insert(idx) {
+                return Err(format!("duplicate slot index {idx}"));
+            }
+            let da = crate::env::validate_constructed_deck(a, *ca)?;
+            let db = crate::env::validate_constructed_deck(b, *cb)?;
+            prepared.push((idx, da, *ca, db, *cb, seed));
+        }
+        let _serial = self.done_rx.lock().unwrap();
+        for (idx, da, ca, db, cb, seed) in prepared {
+            let ok = self.reconfigure_slot(idx, da, ca, db, cb, seed);
+            debug_assert!(ok);
+        }
+        Ok(())
+    }
+
     pub fn each_slot(&self, mut f: impl FnMut(&Slot)) {
         for c in &self.chunks {
             for s in c.lock().unwrap().iter() {

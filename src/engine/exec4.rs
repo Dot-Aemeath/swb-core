@@ -92,20 +92,21 @@ impl Engine {
             }
             return;
         }
-        let mut cands: Vec<(usize, Card)> = self
+        let mut cands: Vec<(usize, DeckEntry)> = self
             .p(controller)
             .deck
             .iter()
             .enumerate()
             .filter(|(_, c)| deck_filter_matches_entry(&df, c))
-            .map(|(i, c)| (i, c.card))
+            .map(|(i, c)| (i, c.clone()))
             .collect();
-        let mut selected: Vec<(usize, Card)> = vec![];
+        let mut selected: Vec<(usize, DeckEntry)> = vec![];
         let limit = effect.amount.min(slots) as usize;
         while !cands.is_empty() && selected.len() < limit {
-            let ch = cands[self.rng.choice_index(cands.len())];
+            let ch = cands[self.rng.choice_index(cands.len())].clone();
+            let chosen_name = ch.1.card.name.clone();
             selected.push(ch);
-            cands.retain(|c| c.1.name != ch.1.name);
+            cands.retain(|c| c.1.card.name != chosen_name);
         }
         if selected.is_empty() {
             if let Some(tk) = &effect.target_key {
@@ -113,14 +114,15 @@ impl Engine {
             }
             return;
         }
-        let mut order = selected.clone();
-        order.sort_by(|a, b| b.0.cmp(&a.0));
-        for (di, _) in &order {
-            self.pm(controller).deck.remove(*di);
+        let mut order: Vec<usize> = selected.iter().map(|(di, _)| *di).collect();
+        order.sort_by(|a, b| b.cmp(a));
+        for di in order {
+            self.pm(controller).deck.remove(di);
         }
         let count = selected.len() as i64;
         let mut ids = vec![];
-        for (si, (_, def)) in selected.iter().enumerate() {
+        for (si, (_, entry)) in selected.iter().enumerate() {
+            let def = entry.card;
             let mut md = dict! {
                 "card_id" => def.card_id,
                 "origin" => "deck",
@@ -136,6 +138,13 @@ impl Engine {
                     None => illegal!("Board capacity changed during direct-summon resolution"),
                     Some(u) => u,
                 };
+                if let Some(m) = &entry.mods {
+                    for sm in &m.stat_modifiers {
+                        let mut sm = sm.clone();
+                        sm.modifier_id = self.allocate_modifier_id();
+                        self.find_unit_mut(uid).add_stat_modifier(sm);
+                    }
+                }
                 md.set("source", Val::Board(ObjRef::of(self.find_board_entity(Some(uid)))));
                 ids.push(uid);
                 let mut ev = GameEvent::new(EventType::FollowerSummoned, controller);

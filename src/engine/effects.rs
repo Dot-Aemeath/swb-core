@@ -147,7 +147,12 @@ impl Engine {
             let fid = top.fid;
             if top.next_index as usize >= top.operations.len() {
                 let frame = self.pop_frame();
-                if frame.move_source_to_graveyard {
+                // Deferred play events go after everything the frame's text queued
+                // and before what its completion emits (SpellResolved, batch steps).
+                let deferred_at = self.state.event_queue.len();
+                // After a lethal last op the spell does not resolve into the
+                // graveyard: the game is already over.
+                if frame.move_source_to_graveyard && !self.terminated() {
                     self.send_to_graveyard(
                         frame.controller,
                         frame.source_card,
@@ -169,6 +174,16 @@ impl Engine {
                 }
                 if let Some(b) = frame.emblem_expiration_batch_id {
                     self.complete_emblem_expiration(b, frame.expiring_emblem_owner, frame.expiring_emblem_entity_id);
+                }
+                if !frame.deferred_events.is_empty() {
+                    let at = deferred_at.min(self.state.event_queue.len());
+                    for (k, ev) in frame.deferred_events.into_iter().enumerate() {
+                        self.state.event_queue.insert(at + k, ev);
+                    }
+                    self.resolve_event_queue();
+                    if self.state.pending_choice.is_none() {
+                        self.stabilize();
+                    }
                 }
                 continue;
             }

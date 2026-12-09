@@ -836,6 +836,12 @@ impl Engine {
         let mut order: Vec<usize> = (0..self.p(pi).faiths.len()).collect();
         order.sort_by_key(|&i| self.p(pi).faiths[i].created_sequence);
         for &i in &order {
+            let faith_eid = self.p(pi).faiths[i].entity_id;
+            if let Some(fs) = &ev.faith_sources {
+                if !fs.iter().any(|(o, eid, _)| *o == pi && *eid == faith_eid) {
+                    continue;
+                }
+            }
             let rules = self.p(pi).faiths[i].definition.triggers.clone();
             for rule in &rules {
                 if rule.trigger != trigger {
@@ -871,6 +877,13 @@ impl Engine {
         let mut accepted: Vec<(i64, Str, Str, i64, Ops, Card)> = vec![];
         for &i in &order {
             let inst = &self.p(pi).faiths[i];
+            let allowed_seqs: Option<&[i64]> = match &ev.faith_sources {
+                None => None,
+                Some(fs) => match fs.iter().find(|(o, eid, _)| *o == pi && *eid == inst.entity_id) {
+                    Some((_, _, seqs)) => Some(seqs.as_slice()),
+                    None => continue,
+                },
+            };
             let sc = match self.listener_source_definition(pi, "leader_area", inst.entity_id, inst.source_card_id()) {
                 None => continue,
                 Some(c) => c,
@@ -878,6 +891,11 @@ impl Engine {
             let mut abil = inst.granted_abilities.clone();
             abil.sort_by_key(|a| a.granted_sequence);
             for a in abil {
+                if let Some(seqs) = allowed_seqs {
+                    if !seqs.contains(&a.granted_sequence) {
+                        continue;
+                    }
+                }
                 if a.trigger == trigger {
                     accepted.push((inst.entity_id, inst.faith_id().clone(), a.ability_id.clone(), a.granted_sequence, a.operations.clone(), sc));
                 }

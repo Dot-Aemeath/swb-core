@@ -7,6 +7,7 @@ use crate::val::{Dict, Val};
 
 impl Engine {
     pub fn resolve_event_queue(&mut self) {
+        self.check_leader_death();
         if self.card_listener_batch_active() {
             return;
         }

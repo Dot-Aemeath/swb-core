@@ -852,6 +852,7 @@ impl Engine {
 
     /// `_transform_hand_card`; returns the HAND_CARD_TRANSFORMED event.
     pub fn transform_hand_card(&mut self, pi: i64, hand_index: usize, replacement: Card, preserve_fused: bool) -> GameEvent {
+        let modifier_floor = self.next_modifier_id;
         let c = &mut self.state.players[pi as usize].hand[hand_index];
         let old = c.definition;
         let previous_origin = c.source_origin.unwrap_or(c.origin);
@@ -868,9 +869,11 @@ impl Engine {
         c.permanent_keywords = 0;
         c.temporary_keywords.clear();
         c.removed_keywords = 0;
+        c.restore_removed_keywords = 0;
         c.temporary_keyword_removals.clear();
         c.granted_last_words.clear();
         c.effect_destroy_immunity = false;
+        c.last_words_removed = false;
         c.spellboost_count = 0;
         c.spellboost_cost_reduction = rb().spellboost_cost_reduction(replacement.card_id);
         c.cannot_be_played = rb().cannot_be_played(replacement.card_id);
@@ -881,6 +884,14 @@ impl Engine {
         c.evolutions_while_in_hand = 0;
         c.union_burst_gauge_bonus = 0;
         c.public_known = false;
+        // The opponent reads the result off the transforming card's text; random
+        // transforms (`execute_transform_hand_from_random_enemy_deck`) override this.
+        c.copy_source = Some(std::sync::Arc::new(CopySource {
+            candidates: vec![replacement],
+            modifier_floor,
+            spellboost_base: 0,
+            evolutions_base: 0,
+        }));
         let mut ev = GameEvent::new(EventType::HandCardTransformed, pi);
         ev.source_id = Some(c.entity_id);
         ev.metadata = dict! {
@@ -1018,6 +1029,8 @@ impl Engine {
                     origin: m.origin,
                     source_origin: m.source_origin,
                     inherited_material_ids: m.fused_material_ids.clone(),
+                    public_known: m.public_known,
+                    copy_source: m.copy_source.clone(),
                 };
                 p.next_fusion_sequence += 1;
                 p.fusion_materials.push(rec);
@@ -1100,10 +1113,18 @@ impl Engine {
 
     pub fn fusion_material_records(&self, pi: i64, ids: &[i64]) -> Vec<FusionMaterial> {
         let p = self.p(pi);
+        let opp = self.p(1 - pi);
         ids.iter()
             .map(|id| {
-                // dict comprehension: last record with this id wins
-                match p.fusion_materials.iter().rev().find(|r| r.entity_id == *id) {
+                // dict comprehension: last record with this id wins; fall back to
+                // the opponent's list for fused cards copied across players.
+                match p
+                    .fusion_materials
+                    .iter()
+                    .rev()
+                    .find(|r| r.entity_id == *id)
+                    .or_else(|| opp.fusion_materials.iter().rev().find(|r| r.entity_id == *id))
+                {
                     Some(r) => r.clone(),
                     None => illegal!("Fusion material record {id} is missing"),
                 }

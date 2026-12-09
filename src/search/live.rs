@@ -297,37 +297,103 @@ fn make_amulet(env: &mut Env, a: &LiveAmulet, turn: i64) -> Result<BoardCard, St
 fn apply_side(env: &mut Env, pi: i64, s: &LiveSide, viewer: bool, turn: i64) -> Result<(), String> {
     let filler = placeholder(s.class_id)?;
     let mut hand = vec![];
-    for (i, c) in ids(&s.hand)?.into_iter().enumerate() {
-        let eid = env.core.state.allocate_entity_id();
-        // Known cards in the opponent's hand are public (tokens, returns).
-        let origin = if viewer { CardOrigin::Deck } else { origin_for_added_card(c) };
-        let mut h = Engine::make_hand_card(c, eid, origin, None, &[]);
-        h.public_known = !viewer;
-        if let Some(info) = s.hand_info.get(i) {
-            h.spellboost_count = info.spellboost;
-            h.union_burst_gauge_bonus = info.ub_bonus;
-            h.fusion_used_turn = info.fusion_used.then_some(turn);
-            h.public_known = info.public_known;
-            if let Some(cost) = info.cost {
-                let delta = cost - h.current_cost();
-                if delta != 0 {
-                    let modifier_id = env.core.allocate_modifier_id();
-                    h.cost_modifiers.push(CostModifier {
-                        modifier_id,
-                        mode: if delta > 0 { "add" } else { "subtract" },
-                        amount: delta.abs(),
-                        duration: "permanent",
-                        expires_for_player: None,
-                    });
+    if viewer {
+        for (i, c) in ids(&s.hand)?.into_iter().enumerate() {
+            let eid = env.core.state.allocate_entity_id();
+            let mut h = Engine::make_hand_card(c, eid, CardOrigin::Deck, None, &[]);
+            h.public_known = s.known_hand.iter().any(|k| k.slot == i && k.card == c.card_id);
+            if let Some(info) = s.hand_info.get(i) {
+                h.spellboost_count = info.spellboost;
+                h.union_burst_gauge_bonus = info.ub_bonus;
+                h.fusion_used_turn = info.fusion_used.then_some(turn);
+                if info.public_known {
+                    h.public_known = true;
+                }
+                if let Some(cost) = info.cost {
+                    let delta = cost - h.current_cost();
+                    if delta != 0 {
+                        let modifier_id = env.core.allocate_modifier_id();
+                        h.cost_modifiers.push(CostModifier {
+                            modifier_id,
+                            mode: if delta > 0 { "add" } else { "subtract" },
+                            amount: delta.abs(),
+                            duration: "permanent",
+                            expires_for_player: None,
+                        });
+                    }
                 }
             }
+            hand.push(h);
         }
-        hand.push(h);
-    }
-    if !viewer {
-        for _ in 0..s.hand_hidden {
+    } else {
+        let use_known_slots = !s.known_hand.is_empty()
+            && (s.hand.is_empty()
+                || (s.known_hand.len() == s.hand.len()
+                    && s.known_hand.iter().zip(&s.hand).all(|(k, &cid)| k.card == cid)));
+        let total = if use_known_slots { s.known_hand.len() + s.hand_hidden } else { s.hand.len() + s.hand_hidden };
+        let valid_slots = use_known_slots && {
+            let mut seen = vec![false; total];
+            s.known_hand.iter().all(|k| {
+                if k.slot < total && !seen[k.slot] {
+                    seen[k.slot] = true;
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+        let make_known = |env: &mut Env, idx: usize, c: Card| -> HandCard {
             let eid = env.core.state.allocate_entity_id();
-            hand.push(HandCard::new(filler, eid));
+            // Known cards in the opponent's hand are public (tokens, returns, fused cards).
+            let mut h = Engine::make_hand_card(c, eid, origin_for_added_card(c), None, &[]);
+            h.public_known = true;
+            if let Some(info) = s.hand_info.get(idx) {
+                h.spellboost_count = info.spellboost;
+                h.union_burst_gauge_bonus = info.ub_bonus;
+                h.fusion_used_turn = info.fusion_used.then_some(turn);
+                if let Some(cost) = info.cost {
+                    let delta = cost - h.current_cost();
+                    if delta != 0 {
+                        let modifier_id = env.core.allocate_modifier_id();
+                        h.cost_modifiers.push(CostModifier {
+                            modifier_id,
+                            mode: if delta > 0 { "add" } else { "subtract" },
+                            amount: delta.abs(),
+                            duration: "permanent",
+                            expires_for_player: None,
+                        });
+                    }
+                }
+            }
+            h
+        };
+        if valid_slots {
+            let mut slot_cards: Vec<Option<(usize, Card)>> = vec![None; total];
+            for (idx, k) in s.known_hand.iter().enumerate() {
+                slot_cards[k.slot] = Some((idx, card(k.card)?));
+            }
+            for entry in slot_cards {
+                match entry {
+                    Some((idx, c)) => hand.push(make_known(env, idx, c)),
+                    None => {
+                        let eid = env.core.state.allocate_entity_id();
+                        hand.push(HandCard::new(filler, eid));
+                    }
+                }
+            }
+        } else {
+            let known_ids: Vec<i64> = if !s.hand.is_empty() {
+                s.hand.clone()
+            } else {
+                s.known_hand.iter().map(|k| k.card).collect()
+            };
+            for (i, c) in ids(&known_ids)?.into_iter().enumerate() {
+                hand.push(make_known(env, i, c));
+            }
+            for _ in 0..s.hand_hidden {
+                let eid = env.core.state.allocate_entity_id();
+                hand.push(HandCard::new(filler, eid));
+            }
         }
     }
     let deck: Vec<Card> = if viewer { ids(&s.deck)? } else { vec![filler; s.deck_count] };

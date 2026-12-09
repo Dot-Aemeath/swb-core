@@ -10,6 +10,7 @@ use swb_core::bundle::{bundle, load_bundle, Card};
 use swb_core::engine::{Engine, GameConfig};
 use swb_core::env::Env;
 use swb_core::search::determinize::{determinize, revealed, Belief};
+use swb_core::search::live;
 use swb_core::search::rng::Rng;
 use swb_core::state::CardOrigin;
 
@@ -50,7 +51,9 @@ fn to_hand(env: &mut Env, card_id: i64, origin: CardOrigin) -> i64 {
         p.deck.remove(di);
     }
     let eid = env.core.state.allocate_entity_id();
-    let h = Engine::make_hand_card(card(card_id), eid, origin, None, &[]);
+    let mut h = Engine::make_hand_card(card(card_id), eid, origin, None, &[]);
+    // Tokens enter hand through ADD_CARD, which shows them to the opponent.
+    h.public_known = origin != CardOrigin::Deck;
     let p = env.core.pm(0);
     p.hand.push(h);
     p.hand_entity_ids.push(eid);
@@ -126,4 +129,84 @@ fn artifact_fusion_shows_result_and_materials() {
         assert_eq!(wp.hand.iter().find(|h| h.entity_id == f).unwrap().definition.card_id, ATTACK_ARTIFACT);
         assert_eq!(wp.fusion_materials[0].definition.card_id, PAST_CORE, "artifact materials stay public");
     }
+}
+
+#[test]
+fn fusion_recorded_event_and_live_roundtrip_alignment() {
+    // 1) Normal fusion: card_fused exposes fuser card_id + amount, no result_card_id;
+    //    live::view -> live::build -> live::view preserves known_hand slot, public_known, fusion_used.
+    let mut g = env();
+    g.core.record_events = true;
+    g.core.recorded_events.clear();
+    let f = to_hand(&mut g, FUSER, CardOrigin::Deck);
+    let a = to_hand(&mut g, MAT_A, CardOrigin::Deck);
+    let b = to_hand(&mut g, MAT_B, CardOrigin::Deck);
+    fuse(&mut g, f, &[a, b]);
+
+    let fused_ev = g.core.recorded_events.iter().find(|e| e.kind == "card_fused").expect("card_fused recorded");
+    assert_eq!(fused_ev.card_id, Some(FUSER));
+    assert_eq!(fused_ev.result_card_id, None, "non-transform fusion omits result_card_id");
+    assert!(fused_ev.card_public);
+    assert_eq!(fused_ev.amount, Some(2));
+
+    let fuser_slot = g.core.p(0).hand.iter().position(|h| h.entity_id == f).unwrap();
+    assert!(fuser_slot > 0, "hidden cards precede the fused card to test slot preservation");
+
+    let view_me = live::view(&g, 0, 7);
+    assert!(view_me.me.hand_info[fuser_slot].public_known);
+    assert!(view_me.me.hand_info[fuser_slot].fusion_used);
+    assert_eq!(view_me.me.known_hand, vec![live::LiveKnownHand { slot: fuser_slot, card: FUSER }]);
+
+    let view_opp = live::view(&g, 1, 7);
+    assert_eq!(view_opp.opp.hand, vec![FUSER]);
+    assert_eq!(view_opp.opp.known_hand, vec![live::LiveKnownHand { slot: fuser_slot, card: FUSER }]);
+    assert_eq!(view_opp.opp.hand_hidden, g.core.p(0).hand.len() - 1);
+    assert!(view_opp.opp.revealed.contains(&FUSER));
+    assert!(!view_opp.opp.revealed.contains(&MAT_A));
+    assert!(!view_opp.opp.revealed.contains(&MAT_B));
+
+    // Round-trip viewer=1 (opponent sees player 0's known_hand at exact slot).
+    let rebuilt_opp = live::build(&view_opp).expect("live::build from opp view");
+    let view_opp_rt = live::view(&rebuilt_opp, 0, 7);
+    assert_eq!(view_opp_rt.opp.known_hand, view_opp.opp.known_hand);
+    assert_eq!(view_opp_rt.opp.hand, view_opp.opp.hand);
+    assert_eq!(view_opp_rt.opp.hand_hidden, view_opp.opp.hand_hidden);
+    assert_eq!(view_opp_rt.opp.revealed, view_opp.opp.revealed);
+
+    // Rebuilding when caller only supplies opp.known_hand (leaving opp.hand empty) also works.
+    let mut known_only = view_opp.clone();
+    known_only.opp.hand.clear();
+    let rebuilt_ko = live::build(&known_only).expect("live::build from known_hand only");
+    let view_ko = live::view(&rebuilt_ko, 0, 7);
+    assert_eq!(view_ko.opp.known_hand, view_opp.opp.known_hand);
+    assert_eq!(view_ko.opp.hand, vec![FUSER]);
+
+    // Round-trip viewer=0 preserves me.hand_info.public_known and fusion_used.
+    let rebuilt_me = live::build(&view_me).expect("live::build from me view");
+    let view_me_rt = live::view(&rebuilt_me, 0, 7);
+    assert!(view_me_rt.me.hand_info[fuser_slot].public_known);
+    assert!(view_me_rt.me.hand_info[fuser_slot].fusion_used);
+    assert_eq!(view_me_rt.me.known_hand, view_me.me.known_hand);
+
+    // 2) Artifact transform fusion: card_fused carries both card_id (before) and result_card_id (after),
+    //    and known_hand tracks the transformed card with fusion_used reset to false.
+    let mut g2 = env();
+    g2.core.record_events = true;
+    g2.core.recorded_events.clear();
+    let fc = to_hand(&mut g2, FUTURE_CORE, CardOrigin::Token);
+    let mc = to_hand(&mut g2, PAST_CORE, CardOrigin::Token);
+    fuse(&mut g2, fc, &[mc]);
+
+    let tf_ev = g2.core.recorded_events.iter().find(|e| e.kind == "card_fused").expect("transform card_fused");
+    assert_eq!(tf_ev.card_id, Some(FUTURE_CORE));
+    assert_eq!(tf_ev.result_card_id, Some(ATTACK_ARTIFACT));
+    assert!(tf_ev.card_public);
+    assert_eq!(tf_ev.amount, Some(1));
+
+    let tf_slot = g2.core.p(0).hand.iter().position(|h| h.entity_id == fc).unwrap();
+    let tf_me = live::view(&g2, 0, 9);
+    assert!(tf_me.me.hand_info[tf_slot].public_known);
+    assert!(!tf_me.me.hand_info[tf_slot].fusion_used, "transformed artifact can fuse again this turn");
+    let tf_opp = live::view(&g2, 1, 9);
+    assert_eq!(tf_opp.opp.known_hand, vec![live::LiveKnownHand { slot: tf_slot, card: ATTACK_ARTIFACT }]);
 }

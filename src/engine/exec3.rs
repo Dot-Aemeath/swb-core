@@ -8,6 +8,9 @@ use crate::kw::Rt;
 use crate::val::Val;
 use crate::{illegal, internal};
 
+/// Board-to-hand "同名卡牌" copies whose text puts the card in hand face down.
+const PRIVATE_BOARD_COPY_SOURCES: &[i64] = &[90074320]; // 天斧深渊
+
 pub fn rt_strict(name: &str) -> Rt {
     match Rt::from_name_normalized(name) {
         Some(r) => r,
@@ -253,17 +256,20 @@ impl Engine {
     }
 
     pub fn execute_copy_to_hand(&mut self, effect: &OpRef, fid: u64, target_id: Option<i64>) {
-        let mut target_def: Option<Card> = None;
+        let mut board_def: Option<Card> = None;
+        let mut hand_src: Option<(i64, HandCard)> = None;
         if let Some(t) = target_id {
-            target_def = match self.try_find_board_entity(t) {
-                Some(e) => Some(e.definition()),
-                None => (0..2).find_map(|o| self.find_hand_card(o, t).map(|i| self.p(o).hand[i].definition)),
-            };
+            if let Some(e) = self.try_find_board_entity(t) {
+                board_def = Some(e.definition());
+            } else {
+                hand_src = (0..2).find_map(|o| self.find_hand_card(o, t).map(|i| (o, self.p(o).hand[i].clone())));
+            }
         }
         let snap = self.bound_snapshot_for_effect(effect, fid, target_id);
-        let def = match (target_def, snap) {
-            (Some(d), _) => d,
-            (None, Some(s)) => s.definition,
+        let (def, from_board) = match (board_def, &hand_src, snap) {
+            (Some(d), _, _) => (d, true),
+            (None, Some((_, hc)), _) => (hc.definition, false),
+            (None, None, Some(s)) => (s.definition, s.zone.as_str() == "board"),
             _ => return,
         };
         let controller = self.fr(fid).controller;
@@ -272,8 +278,48 @@ impl Engine {
             self.send_to_graveyard_full(controller, def, "hand_full", None, true, origin, def.is_token(), None);
             return;
         }
-        let hid = self.append_hand_card(controller, DeckEntry::plain(def), origin, None);
-        let hi = self.find_hand_card(controller, hid).unwrap();
+        let (hid, hi, exact_copy, revealed) = if let Some((src_owner, src_hc)) = hand_src {
+            // "复制…以非公开形式加入手牌" (救世的英姿, 温泉度假猴): an exact copy of a
+            // random card from the opponent's hand. The copier's opponent owns the
+            // source hand, so it knows the copy is one of its own cards at that moment.
+            let candidates: Option<Vec<Card>> = if src_owner != controller {
+                Some(self.p(src_owner).hand.iter().map(|c| c.definition).collect())
+            } else if src_hc.public_known {
+                None
+            } else {
+                src_hc.copy_source.as_ref().map(|s| s.candidates.clone())
+            };
+            let public_known = src_owner == controller && src_hc.public_known;
+            let so = Some(src_hc.source_origin.unwrap_or(src_hc.origin));
+            let c = self.clone_hand_card_runtime(&src_hc, origin, so, public_known);
+            let eid = c.entity_id;
+            let p = self.pm(controller);
+            p.hand.push(c);
+            p.hand_entity_ids.push(eid);
+            let idx = p.hand.len() - 1;
+            if let Some(cands) = candidates {
+                self.mark_private_copy(controller, idx, cands);
+            }
+            (eid, idx, true, public_known)
+        } else {
+            let eid = self.append_hand_card(controller, DeckEntry::plain(def), origin, None);
+            let idx = self.find_hand_card(controller, eid).unwrap();
+            if from_board {
+                // "同名卡牌" from a follower on the board: a base card whose identity
+                // follows from the publicly chosen target. 天斧深渊's text says the card
+                // goes to hand face down ("以非公开形式"), so it stays out of the public
+                // view; search may still use the inferable identity. Whether the
+                // opponent's client shows it is not live-verified.
+                let scid = self.fr(fid).source_card_id;
+                if PRIVATE_BOARD_COPY_SOURCES.contains(&scid) {
+                    self.mark_private_copy(controller, idx, vec![def]);
+                } else {
+                    self.pm(controller).hand[idx].public_known = true;
+                }
+            }
+            let public_known = self.p(controller).hand[idx].public_known;
+            (eid, idx, false, public_known)
+        };
         if effect.mode.is_some() {
             let m = self.cost_modifier(effect, controller);
             self.pm(controller).hand[hi].cost_modifiers.push(m);
@@ -281,7 +327,7 @@ impl Engine {
         let hc = self.p(controller).hand[hi].clone();
         let mut ev = GameEvent::new(EventType::CardAddedToHand, controller);
         ev.source_id = Some(hid);
-        ev.metadata = dict! {
+        let mut md = dict! {
             "card_id" => def.card_id,
             "card" => Val::Card(def),
             "source" => Val::Hand(Box::new(hc.clone())),
@@ -289,9 +335,13 @@ impl Engine {
             "derived" => true,
             "token" => def.is_token(),
             "copied_from_entity_id" => target_id,
-            "revealed" => false,
+            "revealed" => revealed,
             "cost_after" => hc.current_cost(),
         };
+        if exact_copy {
+            md.set("exact_copy", true);
+        }
+        ev.metadata = md;
         self.emit(ev);
     }
 }

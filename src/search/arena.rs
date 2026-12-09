@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::env::{deck_from_ids, Env};
+use crate::env::{validate_constructed_deck, Env};
 
 use super::determinize::Belief;
 use super::eval::Evaluator;
@@ -61,8 +61,11 @@ impl TurnMemory {
 }
 
 pub fn new_env(spec: &GameSpec) -> Result<Env, String> {
-    let a = deck_from_ids(&spec.deck_a)?;
-    let b = deck_from_ids(&spec.deck_b)?;
+    if spec.first != 0 && spec.first != 1 {
+        return Err(format!("first must be 0 or 1, got {}", spec.first));
+    }
+    let a = validate_constructed_deck(&spec.deck_a, spec.class_a)?;
+    let b = validate_constructed_deck(&spec.deck_b, spec.class_b)?;
     let mut env = Env::new(a, spec.class_a, b, spec.class_b, spec.seed);
     env.core.cfg.starting_player = Some(spec.first);
     env.reset(spec.seed).map_err(|e| format!("{e:?}"))?;

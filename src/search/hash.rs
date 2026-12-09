@@ -75,7 +75,7 @@ fn key(env: &Env, viewer: Option<i64>) -> u64 {
         p.emblems.len().hash(&mut h);
         p.hand.len().hash(&mut h);
         for c in &p.hand {
-            if hidden_hand && c.origin == CardOrigin::Deck && c.source_origin.is_none() {
+            if hidden_hand && !c.public_known {
                 continue;
             }
             c.definition.card_id.hash(&mut h);

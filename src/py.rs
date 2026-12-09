@@ -57,6 +57,18 @@ impl Game {
         if !bundle::is_loaded() {
             return Err(PyRuntimeError::new_err("call swb_core.load_bundle(path) first"));
         }
+        let a = env::validate_constructed_deck(&deck_a, class_a).map_err(PyValueError::new_err)?;
+        let b = env::validate_constructed_deck(&deck_b, class_b).map_err(PyValueError::new_err)?;
+        Ok(Game { env: Env::new(a, class_a, b, class_b, seed) })
+    }
+
+    /// Construct a Game with arbitrary card lists (bypasses constructed deck rules;
+    /// intended for local scenario tests and debugging).
+    #[staticmethod]
+    fn from_custom_decks(deck_a: Vec<i64>, class_a: i64, deck_b: Vec<i64>, class_b: i64, seed: u64) -> PyResult<Self> {
+        if !bundle::is_loaded() {
+            return Err(PyRuntimeError::new_err("call swb_core.load_bundle(path) first"));
+        }
         let a = env::deck_from_ids(&deck_a).map_err(PyValueError::new_err)?;
         let b = env::deck_from_ids(&deck_b).map_err(PyValueError::new_err)?;
         Ok(Game { env: Env::new(a, class_a, b, class_b, seed) })
@@ -136,26 +148,29 @@ impl Game {
 
     /// uint8 observation from `perspective` (default: decision player).
     #[pyo3(signature = (perspective=None))]
-    fn observation<'py>(&self, py: Python<'py>, perspective: Option<i64>) -> Bound<'py, PyBytes> {
+    fn observation<'py>(&self, py: Python<'py>, perspective: Option<i64>) -> PyResult<Bound<'py, PyBytes>> {
+        let p = check_seat(perspective.unwrap_or(self.env.decision_player()), "perspective")?;
         let mut buf = vec![0u8; OBS_SIZE];
-        obs::encode(&self.env.core, perspective.unwrap_or(self.env.decision_player()), &mut buf);
-        PyBytes::new(py, &buf)
+        obs::encode(&self.env.core, p, &mut buf);
+        Ok(PyBytes::new(py, &buf))
     }
 
     /// uint8 obs_v3 (1024 B) from `perspective` (default: decision player).
     #[pyo3(signature = (perspective=None))]
-    fn observation_v3<'py>(&self, py: Python<'py>, perspective: Option<i64>) -> Bound<'py, PyBytes> {
+    fn observation_v3<'py>(&self, py: Python<'py>, perspective: Option<i64>) -> PyResult<Bound<'py, PyBytes>> {
+        let p = check_seat(perspective.unwrap_or(self.env.decision_player()), "perspective")?;
         let mut buf = vec![0u8; OBS_V3_SIZE];
-        obs::encode_v3(&self.env.core, perspective.unwrap_or(self.env.decision_player()), &mut buf);
-        PyBytes::new(py, &buf)
+        obs::encode_v3(&self.env.core, p, &mut buf);
+        Ok(PyBytes::new(py, &buf))
     }
 
     /// uint8 privileged training-only oracle observation (256 B).
     #[pyo3(signature = (perspective=None))]
-    fn observation_oracle<'py>(&self, py: Python<'py>, perspective: Option<i64>) -> Bound<'py, PyBytes> {
+    fn observation_oracle<'py>(&self, py: Python<'py>, perspective: Option<i64>) -> PyResult<Bound<'py, PyBytes>> {
+        let p = check_seat(perspective.unwrap_or(self.env.decision_player()), "perspective")?;
         let mut buf = vec![0u8; ORACLE_OBS_SIZE];
-        obs::encode_oracle(&self.env.core, perspective.unwrap_or(self.env.decision_player()), &mut buf);
-        PyBytes::new(py, &buf)
+        obs::encode_oracle(&self.env.core, p, &mut buf);
+        Ok(PyBytes::new(py, &buf))
     }
 }
 
@@ -164,6 +179,14 @@ impl Game {
 #[pyclass(module = "swb_core")]
 pub struct BatchEnv {
     pool: Pool,
+}
+
+fn check_seat(seat: i64, name: &str) -> PyResult<i64> {
+    if seat == 0 || seat == 1 {
+        Ok(seat)
+    } else {
+        Err(PyValueError::new_err(format!("{name} must be 0 or 1, got {seat}")))
+    }
 }
 
 fn check_len<T>(name: &str, got: usize, want: usize) -> PyResult<()> {
@@ -187,8 +210,8 @@ impl BatchEnv {
         }
         let mut slots = Vec::with_capacity(pairs.len());
         for ((a, ca, b, cb), seed) in pairs.into_iter().zip(seeds) {
-            let da = env::deck_from_ids(&a).map_err(PyValueError::new_err)?;
-            let db = env::deck_from_ids(&b).map_err(PyValueError::new_err)?;
+            let da = env::validate_constructed_deck(&a, ca).map_err(PyValueError::new_err)?;
+            let db = env::validate_constructed_deck(&b, cb).map_err(PyValueError::new_err)?;
             slots.push(Slot::new(Env::new(da, ca, db, cb, seed), seed));
         }
         Ok(BatchEnv { pool: Pool::new(slots, threads) })
@@ -395,19 +418,10 @@ impl BatchEnv {
     }
 
     /// Hot-swap decks and seeds for selected slots without recreating the worker pool.
+    /// Validates the entire batch (indices, duplicates, constructed decks) before mutating any slot.
     #[allow(clippy::type_complexity)]
     fn reconfigure_slots(&self, indices: Vec<usize>, pairs: Vec<(Vec<i64>, i64, Vec<i64>, i64)>, seeds: Vec<u64>) -> PyResult<()> {
-        if indices.len() != pairs.len() || indices.len() != seeds.len() {
-            return Err(PyValueError::new_err("indices, pairs, and seeds must have equal length"));
-        }
-        for ((idx, (a, ca, b, cb)), seed) in indices.into_iter().zip(pairs).zip(seeds) {
-            let da = env::deck_from_ids(&a).map_err(PyValueError::new_err)?;
-            let db = env::deck_from_ids(&b).map_err(PyValueError::new_err)?;
-            if !self.pool.reconfigure_slot(idx, da, ca, db, cb, seed) {
-                return Err(PyValueError::new_err(format!("slot index {idx} out of range")));
-            }
-        }
-        Ok(())
+        self.pool.reconfigure_slots(&indices, &pairs, &seeds).map_err(PyValueError::new_err)
     }
 
     /// Allocating convenience wrapper over `step_into`.

@@ -435,9 +435,20 @@ fn shared_server(servers: &[Option<Arc<Server>>]) -> PyResult<Option<Arc<Server>
     Ok(found)
 }
 
+fn require_bundle() -> PyResult<()> {
+    if crate::bundle::is_loaded() {
+        Ok(())
+    } else {
+        Err(PyRuntimeError::new_err("call swb_core.load_bundle(path) first"))
+    }
+}
+
 /// New game with an explicit first player (`ShadowverseEnv(starting_player=...)`).
+/// Decks must be legal constructed decks; positions with arbitrary cards go
+/// through `scenario` / `live_position`.
 #[pyfunction]
 fn new_game(deck_a: Vec<i64>, class_a: i64, deck_b: Vec<i64>, class_b: i64, seed: u64, first: i64) -> PyResult<Game> {
+    require_bundle()?;
     let spec = GameSpec { deck_a, class_a, deck_b, class_b, seed, first };
     Ok(Game { env: new_env(&spec).map_err(PyValueError::new_err)? })
 }
@@ -459,8 +470,11 @@ fn live_position(spec_json: &str) -> PyResult<Game> {
 /// What `viewer` sees of `game`, as `LiveSpec` JSON (simulation checks).
 #[pyfunction]
 #[pyo3(signature = (game, viewer, seed=0))]
-fn live_view(game: &Game, viewer: i64, seed: u64) -> String {
-    serde_json::to_string(&super::live::view(&game.env, viewer, seed)).unwrap()
+fn live_view(game: &Game, viewer: i64, seed: u64) -> PyResult<String> {
+    if viewer != 0 && viewer != 1 {
+        return Err(PyValueError::new_err(format!("viewer must be 0 or 1, got {viewer}")));
+    }
+    Ok(serde_json::to_string(&super::live::view(&game.env, viewer, seed)).unwrap())
 }
 
 /// JSON description of `action` for the acting player of `game`.
@@ -474,6 +488,7 @@ fn describe_action(game: &mut Game, action: usize) -> String {
 /// threads, one game per thread, GIL released.
 #[pyfunction]
 fn play_match<'py>(py: Python<'py>, specs: Vec<(Vec<i64>, i64, Vec<i64>, i64, u64, i64)>, a: &Teacher, b: &Teacher, threads: usize) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    require_bundle()?;
     let specs: Vec<GameSpec> = specs
         .into_iter()
         .map(|(deck_a, class_a, deck_b, class_b, seed, first)| GameSpec { deck_a, class_a, deck_b, class_b, seed, first })
@@ -556,6 +571,7 @@ fn summary<'py>(py: Python<'py>, game: &Game) -> PyResult<Bound<'py, PyDict>> {
 #[pyfunction]
 fn generate<'py>(py: Python<'py>, specs: Vec<(Vec<i64>, i64, Vec<i64>, i64, u64, i64)>, teachers: Vec<PyRef<'py, Teacher>>,
                  threads: usize, seed: u64) -> PyResult<Bound<'py, PyDict>> {
+    require_bundle()?;
     let specs: Vec<GameSpec> = specs
         .into_iter()
         .map(|(deck_a, class_a, deck_b, class_b, seed, first)| GameSpec { deck_a, class_a, deck_b, class_b, seed, first })

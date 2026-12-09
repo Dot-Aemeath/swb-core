@@ -96,8 +96,45 @@ pub fn install_quiet_panic_hook() {
     });
 }
 
+pub const CONSTRUCTED_DECK_SIZE: usize = 40;
+pub const MAX_COPIES_PER_NAME: usize = 3;
+
 pub fn deck_from_ids(ids: &[i64]) -> Result<Vec<Card>, String> {
     ids.iter().map(|&i| bundle().card(i).ok_or_else(|| format!("unknown card id {i}"))).collect()
+}
+
+/// Validates a Shadowverse: Worlds Beyond constructed deck:
+/// 40 cards, leader class in 1..=7, every card collectible and belonging to
+/// `class_id` or Neutral (0), and at most 3 copies per card name (covering
+/// reprinted/alternate-ID cards that share a name).
+pub fn validate_constructed_deck(ids: &[i64], class_id: i64) -> Result<Vec<Card>, String> {
+    if !(1..=7).contains(&class_id) {
+        return Err(format!("invalid leader class_id {class_id}: expected 1..=7"));
+    }
+    if ids.len() != CONSTRUCTED_DECK_SIZE {
+        return Err(format!("deck has {} cards, expected {CONSTRUCTED_DECK_SIZE}", ids.len()));
+    }
+    let mut cards = Vec::with_capacity(CONSTRUCTED_DECK_SIZE);
+    let mut name_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(24);
+    for &id in ids {
+        let c = bundle().card(id).ok_or_else(|| format!("unknown card id {id}"))?;
+        if !c.is_collectible {
+            return Err(format!("card {id} ({}) is not collectible", &*c.name));
+        }
+        if c.class_id != 0 && c.class_id != class_id {
+            return Err(format!(
+                "card {id} ({}) belongs to class {}, expected neutral (0) or class {class_id}",
+                &*c.name, c.class_id
+            ));
+        }
+        let n = name_counts.entry(&*c.name).or_insert(0);
+        *n += 1;
+        if *n > MAX_COPIES_PER_NAME {
+            return Err(format!("card {:?} exceeds {MAX_COPIES_PER_NAME} copies", &*c.name));
+        }
+        cards.push(c);
+    }
+    Ok(cards)
 }
 
 impl Env {

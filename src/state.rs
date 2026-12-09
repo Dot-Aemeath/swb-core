@@ -2,6 +2,7 @@
 //! `events.py` and the runtime parts of `effects.py`.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::bundle::Card;
 use crate::kw::{normalize_name, Rt, RtMask};
@@ -131,6 +132,22 @@ pub struct FusionMaterial {
     pub origin: CardOrigin,
     pub source_origin: Option<CardOrigin>,
     pub inherited_material_ids: Vec<i64>,
+    pub public_known: bool,
+    /// Carried from the consumed hand card; see `HandCard::copy_source`.
+    pub copy_source: Option<Arc<CopySource>>,
+}
+
+/// What the owner's opponent knows about a private copy or transform in hand.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopySource {
+    /// The card is uniformly one of these.
+    pub candidates: Vec<Card>,
+    /// Runtime the card got when it was made came from its (unknown) source.
+    /// Modifiers with `modifier_id >= modifier_floor`, and counter increments past
+    /// the bases, were applied to the slot afterwards and are public.
+    pub modifier_floor: i64,
+    pub spellboost_base: i64,
+    pub evolutions_base: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -449,6 +466,11 @@ pub struct HandCard {
     pub effect_destroy_immunity: bool,
     pub last_words_removed: bool,
     pub public_known: bool,
+    /// For a private card that did not come from the owner's own deck (copy,
+    /// transform): what the owner's opponent knows about it (e.g. a copy of a
+    /// random card from that opponent's hand or deck, or a text-named transform).
+    /// `None` = nothing beyond the class pool.
+    pub copy_source: Option<Arc<CopySource>>,
 }
 
 impl HandCard {
@@ -477,6 +499,7 @@ impl HandCard {
             effect_destroy_immunity: false,
             last_words_removed: false,
             public_known: false,
+            copy_source: None,
         }
     }
     pub fn current_cost(&self) -> i64 {
@@ -1521,6 +1544,8 @@ pub struct GameEvent {
     pub metadata: crate::val::Dict,
     pub listener_sources: Option<Vec<(i64, Str, i64, i64)>>,
     pub emblem_sources: Option<Vec<(i64, i64)>>,
+    /// Snapshot at `emit()` time: `(owner, faith_entity_id, granted_ability_sequences)`.
+    pub faith_sources: Option<Vec<(i64, i64, Vec<i64>)>>,
 }
 
 impl GameEvent {
@@ -1534,6 +1559,7 @@ impl GameEvent {
             metadata: crate::val::Dict::new(),
             listener_sources: None,
             emblem_sources: None,
+            faith_sources: None,
         }
     }
 }
@@ -1630,6 +1656,9 @@ pub struct EffectFrame {
     /// played follower's fanfare evaluate against the pre-play Rally count,
     /// excluding both the follower itself and copies summoned during its fanfare.
     pub rally_override: Option<i64>,
+    /// Events captured at play time (with listener/emblem/faith source snapshots)
+    /// that wait until this outer play/fanfare frame finishes before resolving.
+    pub deferred_events: Vec<GameEvent>,
 }
 
 impl EffectFrame {
@@ -1683,6 +1712,7 @@ impl EffectFrame {
             expiring_emblem_entity_id: None,
             amulet_activation: false,
             rally_override: None,
+            deferred_events: vec![],
         }
     }
     pub fn binding_snapshots(&self, key: &str) -> Option<&Vec<BoundTargetSnapshot>> {

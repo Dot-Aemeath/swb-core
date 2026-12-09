@@ -244,21 +244,28 @@ fn hand_filter_fp(f: Option<&HandFilter>) -> Value {
 fn event_filter_fp(f: Option<&EventCardFilter>) -> Value {
     match f {
         None => Value::Null,
-        Some(f) => json!([
-            os(&f.card_type),
-            oi(f.class_id),
-            os(&f.class_name),
-            oi(f.tribe_id),
-            os(&f.tribe_name),
-            oi(f.cost_min),
-            oi(f.cost_max),
-            ints(&f.current_costs),
-            oi(f.card_id),
-            os(&f.card_name),
-            os(&f.keyword),
-            ob(f.enhanced),
-            ob(f.cost_changed)
-        ]),
+        Some(f) => {
+            let mut v = vec![
+                os(&f.card_type),
+                oi(f.class_id),
+                os(&f.class_name),
+                oi(f.tribe_id),
+                os(&f.tribe_name),
+                oi(f.cost_min),
+                oi(f.cost_max),
+                ints(&f.current_costs),
+                oi(f.card_id),
+                os(&f.card_name),
+                os(&f.keyword),
+                ob(f.enhanced),
+                ob(f.cost_changed),
+            ];
+            if f.leave_cause.is_some() || f.health_decreased.is_some() {
+                v.push(os(&f.leave_cause));
+                v.push(ob(f.health_decreased));
+            }
+            Value::Array(v)
+        }
     }
 }
 
@@ -326,8 +333,20 @@ pub fn hand_fp(c: &HandCard) -> Value {
         "effect_destroy_immunity": c.effect_destroy_immunity,
     });
     // Pack 9/10 keys appear only when non-default (old fingerprints unchanged).
+    if c.restore_removed_keywords != 0 {
+        v.as_object_mut().unwrap().insert("restore_removed_keywords".into(), rt_sorted(c.restore_removed_keywords));
+    }
     if c.last_words_removed {
         v.as_object_mut().unwrap().insert("last_words_removed".into(), json!(true));
+    }
+    // Visibility keys, also only when non-default. web_room rejects resuming a
+    // room recorded by another native build (identity check), so fingerprints of
+    // old logs need not match these.
+    if c.public_known {
+        v.as_object_mut().unwrap().insert("public_known".into(), json!(true));
+    }
+    if let Some(src) = &c.copy_source {
+        v.as_object_mut().unwrap().insert("copy_source".into(), copy_source_fp(src));
     }
     v
 }
@@ -465,7 +484,31 @@ pub fn board_fp(e: &BoardCard) -> Value {
 }
 
 fn fusion_fp(m: &FusionMaterial) -> Value {
-    json!([card(m.definition), m.entity_id, m.owner, m.consumed_sequence, m.fused_into_entity_id, s(m.origin.as_str()), origin(m.source_origin), ints(&m.inherited_material_ids)])
+    let mut v = vec![
+        card(m.definition),
+        json!(m.entity_id),
+        json!(m.owner),
+        json!(m.consumed_sequence),
+        json!(m.fused_into_entity_id),
+        s(m.origin.as_str()),
+        origin(m.source_origin),
+        ints(&m.inherited_material_ids),
+    ];
+    // Visibility entries only when non-default.
+    if m.public_known || m.copy_source.is_some() {
+        v.push(json!(m.public_known));
+        v.push(m.copy_source.as_ref().map_or(Value::Null, |s| copy_source_fp(s)));
+    }
+    Value::Array(v)
+}
+
+fn copy_source_fp(s: &CopySource) -> Value {
+    json!([
+        Value::Array(s.candidates.iter().map(|d| card(*d)).collect()),
+        s.modifier_floor,
+        s.spellboost_base,
+        s.evolutions_base,
+    ])
 }
 
 fn graveyard_fp(g: &GraveyardCard) -> Value {
@@ -693,7 +736,7 @@ impl<'a> Fp<'a> {
     }
 
     pub fn event(&self, ev: &GameEvent) -> Value {
-        json!([
+        let mut v = json!([
             s(ev.etype.as_str()),
             ev.player_index,
             oi(ev.source_id),
@@ -708,7 +751,14 @@ impl<'a> Fp<'a> {
                 None => Value::Null,
                 Some(v) => Value::Array(v.iter().map(|(a, b)| json!([a, b])).collect()),
             }
-        ])
+        ]);
+        // Faith snapshot (filters which faith abilities fire); only when non-empty.
+        if let Some(fs) = ev.faith_sources.as_ref().filter(|fs| !fs.is_empty()) {
+            v.as_array_mut()
+                .unwrap()
+                .push(Value::Array(fs.iter().map(|(o, eid, seqs)| json!([o, eid, ints(seqs)])).collect()));
+        }
+        v
     }
 
     /// `_fingerprint_value(dict)`: pairs sorted by repr(key).
@@ -766,7 +816,7 @@ impl<'a> Fp<'a> {
     }
 
     pub fn frame(&self, f: &EffectFrame) -> Value {
-        json!({
+        let mut v = json!({
             "controller": f.controller,
             "source_card_id": f.source_card_id,
             "source_name": s(&f.source_name),
@@ -812,7 +862,17 @@ impl<'a> Fp<'a> {
             "expiring_emblem_owner": oi(f.expiring_emblem_owner),
             "expiring_emblem_entity_id": oi(f.expiring_emblem_entity_id),
             "amulet_activation": f.amulet_activation,
-        })
+        });
+        if let Some(ro) = f.rally_override {
+            v.as_object_mut().unwrap().insert("rally_override".into(), json!(ro));
+        }
+        if !f.deferred_events.is_empty() {
+            v.as_object_mut().unwrap().insert(
+                "deferred_events".into(),
+                Value::Array(f.deferred_events.iter().map(|ev| self.event(ev)).collect()),
+            );
+        }
+        v
     }
 
     fn batches(&self, v: &[(i64, Dict)]) -> Value {

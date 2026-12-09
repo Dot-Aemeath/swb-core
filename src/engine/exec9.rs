@@ -26,42 +26,17 @@ impl Engine {
                 self.hand_full_to_graveyard(controller, src.definition);
                 continue;
             }
-            let eid = self.state.allocate_entity_id();
-            let mut c = Self::make_hand_card(src.definition, eid, origin, Some(src.source_origin.unwrap_or(src.origin)), &src.fused_material_ids);
-            c.cost_modifiers = src
-                .cost_modifiers
-                .iter()
-                .map(|m| {
-                    let mut m = m.clone();
-                    m.modifier_id = self.allocate_modifier_id();
-                    m
-                })
-                .collect();
-            c.stat_modifiers = src
-                .stat_modifiers
-                .iter()
-                .map(|m| {
-                    let mut m = m.clone();
-                    m.modifier_id = self.allocate_modifier_id();
-                    m
-                })
-                .collect();
-            c.spellboost_count = src.spellboost_count;
-            c.spellboost_cost_reduction = src.spellboost_cost_reduction;
-            c.cannot_be_played = src.cannot_be_played;
-            c.fusion_used_turn = src.fusion_used_turn;
-            c.evolutions_while_in_hand = src.evolutions_while_in_hand;
-            c.union_burst_gauge_bonus = src.union_burst_gauge_bonus;
-            c.printed_keyword_overrides = src.printed_keyword_overrides;
-            c.permanent_keywords = src.permanent_keywords;
-            c.temporary_keywords = src.temporary_keywords.clone();
-            c.removed_keywords = src.removed_keywords;
-            c.temporary_keyword_removals = src.temporary_keyword_removals.clone();
-            c.granted_last_words = src.granted_last_words.clone();
-            c.effect_destroy_immunity = src.effect_destroy_immunity;
+            // 星辉女神: a copy of one's own leftmost card is exactly as known as its source.
+            let mut c = self.clone_hand_card_runtime(src, origin, Some(src.source_origin.unwrap_or(src.origin)), src.public_known);
+            let eid = c.entity_id;
             let p = self.pm(controller);
             p.hand.push(c.clone());
             p.hand_entity_ids.push(eid);
+            if let Some(s) = src.copy_source.as_ref().filter(|_| !src.public_known) {
+                let hi = self.p(controller).hand.len() - 1;
+                self.mark_private_copy(controller, hi, s.candidates.clone());
+                c = self.p(controller).hand[hi].clone();
+            }
             let mut ev = GameEvent::new(EventType::CardAddedToHand, controller);
             ev.source_id = Some(eid);
             ev.metadata = dict! {
@@ -72,7 +47,7 @@ impl Engine {
                 "derived" => true,
                 "token" => c.definition.is_token(),
                 "copied_from_entity_id" => src.entity_id,
-                "revealed" => false,
+                "revealed" => c.public_known,
                 "exact_copy" => true,
                 "cost_after" => c.current_cost(),
             };
@@ -93,6 +68,8 @@ impl Engine {
         let k = (effect.amount.max(0) as usize).min(deck_len);
         let idx = self.rng.sample_indices(deck_len, k);
         let selected: Vec<DeckEntry> = idx.iter().map(|&i| self.p(1 - controller).deck[i].clone()).collect();
+        // Private copies; the deck owner knows its deck contents, not which were picked.
+        let candidates: Vec<Card> = self.p(1 - controller).deck.iter().map(|e| e.card).collect();
         for raw in selected {
             let def = raw.card;
             let origin = origin_for_added_card(def);
@@ -103,17 +80,9 @@ impl Engine {
             let hid = self.append_hand_card(controller, DeckEntry::plain(def), origin, Some(CardOrigin::Deck));
             let hi = self.find_hand_card(controller, hid).unwrap();
             if let Some(m) = &raw.mods {
-                let mods: Vec<CostModifier> = m
-                    .cost_modifiers
-                    .iter()
-                    .map(|c| {
-                        let mut c = c.clone();
-                        c.modifier_id = self.allocate_modifier_id();
-                        c
-                    })
-                    .collect();
-                self.pm(controller).hand[hi].cost_modifiers = mods;
+                self.apply_deck_mods_to_hand(controller, hi, m);
             }
+            self.mark_private_copy(controller, hi, candidates.clone());
             let hc = self.p(controller).hand[hi].clone();
             let mut ev = GameEvent::new(EventType::CardAddedToHand, controller);
             ev.source_id = Some(hid);
@@ -165,6 +134,9 @@ impl Engine {
             return;
         }
         let k = (effect.amount.max(0) as usize).min(recs.len());
+        // Destroyed-follower history is public: the copies are face down, but both
+        // players know the candidates they were drawn from.
+        let candidates: Vec<Card> = recs.iter().map(|r| r.definition).collect();
         let selected = self.rng.sample(&recs, k);
         for r in selected {
             let def = r.definition;
@@ -175,6 +147,7 @@ impl Engine {
             }
             let hid = self.append_hand_card(controller, DeckEntry::plain(def), origin, None);
             let hi = self.find_hand_card(controller, hid).unwrap();
+            self.mark_private_copy(controller, hi, candidates.clone());
             let hc = self.p(controller).hand[hi].clone();
             let mut ev = GameEvent::new(EventType::CardAddedToHand, controller);
             ev.source_id = Some(hid);
@@ -401,7 +374,9 @@ impl Engine {
             return;
         }
         let gc = hist_mut(&mut self.pm(controller).graveyard).remove(gi);
-        let c = Self::make_hand_card(gc.definition, gc.entity_id, gc.origin, gc.source_origin, &[]);
+        let mut c = Self::make_hand_card(gc.definition, gc.entity_id, gc.origin, gc.source_origin, &[]);
+        // The graveyard is a public zone.
+        c.public_known = true;
         let p = self.pm(controller);
         p.hand.push(c);
         p.hand_entity_ids.push(gc.entity_id);

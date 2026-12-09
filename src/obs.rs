@@ -149,7 +149,7 @@ pub fn encode(e: &Engine, perspective: i64, out: &mut [u8]) {
     g[24] = (me.extra_pp_available as u8) | ((me.extra_pp_pending as u8) << 1) | ((op.extra_pp_available as u8) << 2);
     g[25] = c8(me.earth_sigils());
     g[26] = c8(op.earth_sigils());
-    if let Some(r) = &st.pending_choice {
+    if let Some(r) = st.pending_choice.as_ref().filter(|r| r.player_index == perspective) {
         g[27] = 1 + r.choice_kind as u8;
         g[28] = c8(r.target_count);
         g[29] = c8(r.selected_options.len() as i64);
@@ -200,7 +200,7 @@ pub fn encode(e: &Engine, perspective: i64, out: &mut [u8]) {
             }
         }
     }
-    if let Some(r) = &st.pending_choice {
+    if let Some(r) = st.pending_choice.as_ref().filter(|r| r.player_index == perspective) {
         for (i, o) in r.options.iter().take(16).enumerate() {
             let b = CHOICE_OFF + i * 4;
             // kind: 1 board entity, 2 hand, 3 leader, 4 other
@@ -346,7 +346,9 @@ pub fn encode_v3(e: &Engine, perspective: i64, out: &mut [u8]) {
 
     let mut src_card: u32 = 0;
     let mut cflags: u8 = 0;
-    if let Some(req) = &st.pending_choice {
+    let mut stack_depth: u8 = 0;
+    let own_pending = st.pending_choice.as_ref().filter(|r| r.player_index == perspective);
+    if let Some(req) = own_pending {
         if let Some(frame) = st.effect_stack.last() {
             src_card = frame.source_card.index + 1;
         } else if req.choice_kind == ChoiceKind::Fusion {
@@ -367,10 +369,13 @@ pub fn encode_v3(e: &Engine, perspective: i64, out: &mut [u8]) {
             | (((req.choice_kind == ChoiceKind::Graveyard) as u8) << 5)
             | (((req.choice_kind == ChoiceKind::Confirm) as u8) << 6)
             | ((req.allow_duplicate_targets as u8) << 7);
+        stack_depth = c8(st.effect_stack.len() as i64);
+    } else if st.pending_choice.is_none() {
+        stack_depth = c8(st.effect_stack.len() as i64);
     }
     put_u16(out, V3_CHOICE_META_OFF, src_card);
     out[V3_CHOICE_META_OFF + 2] = cflags;
-    out[V3_CHOICE_META_OFF + 3] = c8(st.effect_stack.len() as i64);
+    out[V3_CHOICE_META_OFF + 3] = stack_depth;
     let me_evo_turn = e.evolution_unlock_turn(perspective);
     let me_sevo_turn = e.super_evolution_unlock_turn(perspective);
     let op_evo_turn = e.evolution_unlock_turn(1 - perspective);

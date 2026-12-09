@@ -148,7 +148,15 @@ impl Engine {
                 Val::Dict(d) => d.0.iter().for_each(|(_, i)| walk(i, out)),
                 Val::IntDict(d) => d.iter().for_each(|(_, i)| walk(i, out)),
                 Val::Event(e) => e.metadata.0.iter().for_each(|(_, i)| walk(i, out)),
-                Val::Frame(f) => f.decision_meta.0.iter().for_each(|(_, i)| walk(i, out)),
+                Val::Frame(f) => {
+                    f.decision_meta.0.iter().for_each(|(_, i)| walk(i, out));
+                    if let Some(o) = &f.event_source_object {
+                        out.push(o.oid);
+                    }
+                    for ev in &f.deferred_events {
+                        ev.metadata.0.iter().for_each(|(_, i)| walk(i, out));
+                    }
+                }
                 _ => {}
             }
         }
@@ -159,6 +167,9 @@ impl Engine {
             f.decision_meta.0.iter().for_each(|(_, v)| walk(v, &mut live));
             if let Some(o) = &f.event_source_object {
                 live.push(o.oid);
+            }
+            for ev in &f.deferred_events {
+                ev.metadata.0.iter().for_each(|(_, v)| walk(v, &mut live));
             }
         }
         for d in self.suspended_action_state.iter().chain(&self.suspended_event_stack) {
@@ -325,6 +336,134 @@ impl Engine {
         eid
     }
 
+    /// Exact runtime copy of a `HandCard` with fresh entity & modifier ids.
+    /// Explicitly destructures `HandCard` so newly added fields cannot be silently omitted.
+    ///
+    /// Inferred, not live-verified: "复制卡牌" (exact copy) keeps the source's runtime
+    /// (cost/stat modifiers, spellboost count, keywords), unlike "同名卡牌" which
+    /// creates a base card. `fusion_used_turn` is kept as is: a copy across players
+    /// only happens on the copier's turn while the source can only have fused on an
+    /// earlier turn, so it can never equal the current turn either way.
+    /// `expires_for_player` stays an absolute seat (expires at that seat's turn end).
+    pub fn clone_hand_card_runtime(
+        &mut self,
+        src: &HandCard,
+        origin: CardOrigin,
+        source_origin: Option<CardOrigin>,
+        public_known: bool,
+    ) -> HandCard {
+        let HandCard {
+            definition,
+            entity_id: _,
+            cost_modifiers,
+            stat_modifiers,
+            spellboost_count,
+            spellboost_cost_reduction,
+            cannot_be_played,
+            origin: _,
+            source_origin: _,
+            fused_material_ids,
+            fusion_used_turn,
+            evolutions_while_in_hand,
+            union_burst_gauge_bonus,
+            printed_keyword_overrides,
+            permanent_keywords,
+            temporary_keywords,
+            removed_keywords,
+            restore_removed_keywords,
+            temporary_keyword_removals,
+            granted_last_words,
+            effect_destroy_immunity,
+            last_words_removed,
+            public_known: _,
+            copy_source: _,
+        } = src;
+        let eid = self.state.allocate_entity_id();
+        let new_cost_mods = cost_modifiers
+            .iter()
+            .map(|m| {
+                let mut m = m.clone();
+                m.modifier_id = self.allocate_modifier_id();
+                m
+            })
+            .collect();
+        let new_stat_mods = stat_modifiers
+            .iter()
+            .map(|m| {
+                let mut m = m.clone();
+                m.modifier_id = self.allocate_modifier_id();
+                m
+            })
+            .collect();
+        HandCard {
+            definition: *definition,
+            entity_id: eid,
+            cost_modifiers: new_cost_mods,
+            stat_modifiers: new_stat_mods,
+            spellboost_count: *spellboost_count,
+            spellboost_cost_reduction: *spellboost_cost_reduction,
+            cannot_be_played: *cannot_be_played,
+            origin,
+            source_origin,
+            fused_material_ids: fused_material_ids.clone(),
+            fusion_used_turn: *fusion_used_turn,
+            evolutions_while_in_hand: *evolutions_while_in_hand,
+            union_burst_gauge_bonus: *union_burst_gauge_bonus,
+            printed_keyword_overrides: *printed_keyword_overrides,
+            permanent_keywords: *permanent_keywords,
+            temporary_keywords: temporary_keywords.clone(),
+            removed_keywords: *removed_keywords,
+            restore_removed_keywords: *restore_removed_keywords,
+            temporary_keyword_removals: temporary_keyword_removals.clone(),
+            granted_last_words: granted_last_words.clone(),
+            effect_destroy_immunity: *effect_destroy_immunity,
+            last_words_removed: *last_words_removed,
+            public_known,
+            copy_source: None,
+        }
+    }
+
+    /// Marks hand card `hi` of `pi` as a private copy/transform whose identity the
+    /// opponent knows to be one of `candidates`. Call after the source's runtime
+    /// is on the slot and before the effect's own public modifiers.
+    pub fn mark_private_copy(&mut self, pi: i64, hi: usize, candidates: Vec<Card>) {
+        let modifier_floor = self.next_modifier_id;
+        let hc = &mut self.pm(pi).hand[hi];
+        hc.public_known = false;
+        hc.copy_source = Some(std::sync::Arc::new(CopySource {
+            candidates,
+            modifier_floor,
+            spellboost_base: hc.spellboost_count,
+            evolutions_base: hc.evolutions_while_in_hand,
+        }));
+    }
+
+    /// Copy `DeckMods` (cost/stat modifiers with fresh ids + spellboost count) onto a hand card.
+    pub fn apply_deck_mods_to_hand(&mut self, pi: i64, hi: usize, mods: &DeckMods) {
+        let cost_mods: Vec<CostModifier> = mods
+            .cost_modifiers
+            .iter()
+            .map(|c| {
+                let mut c = c.clone();
+                c.modifier_id = self.allocate_modifier_id();
+                c
+            })
+            .collect();
+        let stat_mods: Vec<StatModifier> = mods
+            .stat_modifiers
+            .iter()
+            .map(|s| {
+                let mut s = s.clone();
+                s.modifier_id = self.allocate_modifier_id();
+                s
+            })
+            .collect();
+        let hc = &mut self.pm(pi).hand[hi];
+        hc.cost_modifiers.extend(cost_mods);
+        hc.stat_modifiers.extend(stat_mods);
+        hc.spellboost_count += mods.spellboost_count;
+    }
+
     pub fn apply_hand_card_runtime_to_unit(&mut self, hc: &HandCard, uid: i64) {
         let u = self.find_unit_mut(uid);
         for name in crate::kw::rt_names_sorted(hc.permanent_keywords) {
@@ -339,6 +478,7 @@ impl Engine {
         for m in &hc.temporary_keyword_removals {
             u.remove_keyword(m.keyword, &m.duration, Some(m.expires_for_player));
         }
+        u.restore_removed_keywords |= hc.restore_removed_keywords;
         u.granted_last_words = hc.granted_last_words.clone();
         u.effect_destroy_immunity = hc.effect_destroy_immunity;
         if hc.last_words_removed {
@@ -454,6 +594,7 @@ impl Engine {
                 seat,
                 card_id: None,
                 card_public: true,
+                result_card_id: None,
                 target_seat: None,
                 target_zone: None,
                 target_card_id: None,
@@ -604,8 +745,13 @@ impl Engine {
             }
             EventType::CardFused => {
                 let mut r = rec("card_fused");
-                r.card_id = md.get("fusion_card_id").and_then(|v| v.as_int());
+                let fusion_id = md.get("fusion_card_id").and_then(|v| v.as_int());
+                let result_id = md.get("result_card_id").and_then(|v| v.as_int());
+                r.card_id = fusion_id;
                 r.card_public = true;
+                if result_id.is_some() && result_id != fusion_id {
+                    r.result_card_id = result_id;
+                }
                 r.amount = Some(ev.amount);
                 r
             }
@@ -688,6 +834,16 @@ impl Engine {
                 }
             }
             ev.emblem_sources = Some(es);
+        }
+        if ev.faith_sources.is_none() {
+            let mut fs = vec![];
+            for (owner, p) in self.state.players.iter().enumerate() {
+                for f in &p.faiths {
+                    let seqs: Vec<i64> = f.granted_abilities.iter().map(|a| a.granted_sequence).collect();
+                    fs.push((owner as i64, f.entity_id, seqs));
+                }
+            }
+            ev.faith_sources = Some(fs);
         }
         self.events_emitted += 1;
         self.state.event_queue.push_back(ev);

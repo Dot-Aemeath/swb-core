@@ -578,6 +578,10 @@ impl Engine {
             .map(|a| a.entity_id)
             .collect();
         for id in ids {
+            // A destroyed amulet's last words may have ended the game.
+            if self.terminated() {
+                break;
+            }
             // The amulet object is captured before ticking; it may have left.
             let still = self.p(pi).board.iter().position(|e| e.entity_id() == id);
             let cd = match still {
@@ -906,6 +910,11 @@ impl Engine {
         };
         self.emit(ev);
         self.resolve_event_queue();
+        // An on-attack trigger may have killed a leader: the game is over and
+        // the attack does not land.
+        if self.terminated() {
+            return;
+        }
         if self.state.pending_choice.is_some() {
             self.suspended_action = Some("attack");
             self.suspended_action_state = Some(dict! {
@@ -930,6 +939,9 @@ impl Engine {
             Some(t) => {
                 self.emit_combat_started(a.entity_id, t.entity_id);
                 self.resolve_event_queue();
+                if self.terminated() {
+                    return;
+                }
                 if self.state.pending_choice.is_some() {
                     self.suspended_action = Some("attack");
                     self.suspended_action_state = Some(dict! {
@@ -948,6 +960,9 @@ impl Engine {
     }
 
     fn attack_leader(&mut self, aid: i64) {
+        if self.terminated() {
+            return;
+        }
         let cp = self.current_player();
         let atk = self.find_unit(aid).attack;
         let r = self.apply_damage_full(Some(aid), None, atk, DamageType::Combat, cp, Some(aid), None);
@@ -980,6 +995,9 @@ impl Engine {
     }
 
     fn finish_attack_combat(&mut self, aid: i64, tid: i64) {
+        if self.terminated() {
+            return;
+        }
         let cp = self.current_player();
         if !self.p(cp).board.iter().any(|e| e.entity_id() == aid) || !self.p(1 - cp).board.iter().any(|e| e.entity_id() == tid) {
             return;
@@ -1015,6 +1033,9 @@ impl Engine {
     pub fn resume_attack(&mut self, st: Dict) {
         self.suspended_action = None;
         self.suspended_action_state = None;
+        if self.terminated() {
+            return;
+        }
         let phase = st.get("phase").and_then(|v| v.as_str()).unwrap().to_string();
         let aid = st.int("attacker_id").unwrap();
         let tid = st.int("target_id");
@@ -1037,6 +1058,9 @@ impl Engine {
                 Some(t) => {
                     self.emit_combat_started(aid, t);
                     self.resolve_event_queue();
+                    if self.terminated() {
+                        return;
+                    }
                     if self.state.pending_choice.is_some() {
                         self.suspended_action = Some("attack");
                         self.suspended_action_state = Some(dict! {"attacker_id" => aid, "target_id" => t, "phase" => "combat"});

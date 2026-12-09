@@ -3,7 +3,7 @@
 use super::*;
 use crate::val::ObjRef;
 use crate::dict;
-use crate::illegal;
+use crate::{illegal, internal};
 use crate::val::Val;
 
 #[derive(Default, Clone)]
@@ -158,28 +158,17 @@ impl Engine {
             "mode_id" => Val::Str(mode_id.clone()),
         };
         self.emit(ev);
-        self.resolve_event_queue();
+        // Replay-verified (ranked-17feeb… step 81/82, ranked-9adab… step 99/113): the
+        // whole fanfare resolves before "when a card is played / a follower enters"
+        // listeners. Both events wait on the fanfare frame (or resolve at once when
+        // there is none). Inferred, not verified: listeners removed by the fanfare
+        // (e.g. 巴哈姆特 banishing emblems) no longer fire, and abilities gained
+        // during the fanfare do not answer these events (source snapshots at emit).
+        let ev_summon = self.take_emitted(EventType::FollowerSummoned);
+        let ev_play = self.take_emitted(EventType::CardPlayed);
+        let deferred = vec![ev_play, ev_summon];
         let mode_operations = mode_def.map_or_else(empty_ops, |m| m.operations.clone());
         let replace_base = mode_def.map_or(false, |m| m.replace_base_operations);
-        if self.state.pending_choice.is_some() {
-            self.suspended_action = Some("play_follower");
-            self.suspended_action_state = Some(dict! {
-                "unit_id" => uid,
-                "mode_operations" => Val::Ops(mode_operations),
-                "replace_base_operations" => replace_base,
-                "burst_operations" => Val::Ops(burst.operations.clone()),
-                "burst_metadata" => burst_meta_val(&burst.metadata),
-                "burst_gauge" => burst.gauge,
-                "burst_replaces_base_operations" => burst.replaces_base,
-                "source_spellboost_count" => hand_spellboost_count,
-                "source_cost" => hand_current_cost,
-                "suppress_fanfare" => suppress_fanfare,
-                "suppress_enhance" => suppress_enhance,
-                "auto_evolve" => auto_evolve,
-                "rally_override" => pre_play_cooperation,
-            });
-            return;
-        }
         self.finish_follower_play(
             uid,
             mode_operations,
@@ -194,6 +183,7 @@ impl Engine {
             suppress_enhance,
             auto_evolve,
             Some(pre_play_cooperation),
+            deferred,
         );
     }
 
@@ -239,6 +229,7 @@ impl Engine {
             b("suppress_enhance"),
             b("auto_evolve"),
             s.int("rally_override"),
+            vec![],
         );
     }
 
@@ -258,12 +249,23 @@ impl Engine {
         suppress_enhance: bool,
         auto_evolve: bool,
         rally_override: Option<i64>,
+        deferred_events: Vec<GameEvent>,
     ) {
         let e = match self.try_find_board_entity(unit_id) {
             Some(e) => e,
-            None => return,
+            None => {
+                for ev in deferred_events {
+                    self.state.event_queue.push_back(ev);
+                }
+                self.resolve_event_queue();
+                return;
+            }
         };
         if !e.is_unit() {
+            for ev in deferred_events {
+                self.state.event_queue.push_back(ev);
+            }
+            self.resolve_event_queue();
             return;
         }
         let def = e.definition();
@@ -313,7 +315,13 @@ impl Engine {
                 StartOpts { source_spellboost_count, source_cost: Some(source_cost), ..Default::default() },
             );
             self.state.effect_stack[frame].rally_override = rally_override;
+            self.state.effect_stack[frame].deferred_events = deferred_events;
             self.continue_effects();
+        } else {
+            for ev in deferred_events {
+                self.state.event_queue.push_back(ev);
+            }
+            self.resolve_event_queue();
         }
     }
 
@@ -345,6 +353,11 @@ impl Engine {
         ev.source_id = Some(source_entity_id);
         ev.metadata = md;
         self.emit(ev);
+        // Replay-verified (artifacts/20261204-replay-oracle ranked-17feeb… step 75/88/90,
+        // ranked-5e0e… step 109): "when a card is played" listeners (大游戏世界,
+        // 琪可's emblem) resolve after the spell's whole text. The event is held on
+        // the spell frame until it pops.
+        let ev_play = self.take_emitted(EventType::CardPlayed);
         // Real-client verified (V22/V23): the +1 Spellboost from playing a spell
         // applies to cards already in hand BEFORE the spell's own text resolves.
         self.spellboost_pending = Some(1);
@@ -385,6 +398,7 @@ impl Engine {
         f.hand_source_entity_id = Some(source_entity_id);
         f.hand_source_origin = Some(origin);
         f.hand_source_origin_parent = source_origin;
+        f.deferred_events = vec![ev_play];
         self.continue_effects();
     }
 
@@ -425,12 +439,24 @@ impl Engine {
         ev.source_id = Some(eid);
         ev.metadata = entered;
         self.emit(ev);
-        self.initialize_earth_sigil(eid, cp);
         let base_ops = rb().operations_for(card.card_id, Trigger::Play).clone();
         let mode_ops = mode_def.map_or_else(empty_ops, |m| m.operations.clone());
         let resolved_base =
             if burst.replaces_base || mode_def.map_or(false, |m| m.replace_base_operations) { empty_ops() } else { base_ops };
         let ops = concat_ops(&[&resolved_base, &burst.operations, &mode_ops]);
+        // Inferred from the follower/spell order (no amulet sample with a play
+        // listener): CardPlayed/AmuletEntered wait for the whole multi-op fanfare
+        // (e.g. 崇高的天书). Earth-sigil events now queue ahead of them; the client
+        // order there is unknown.
+        let deferred = if !ops.is_empty() {
+            let ev_entered = self.take_emitted(EventType::AmuletEntered);
+            let ev_play = self.take_emitted(EventType::CardPlayed);
+            vec![ev_play, ev_entered]
+        } else {
+            vec![]
+        };
+        let stack_depth = self.state.effect_stack.len();
+        self.initialize_earth_sigil(eid, cp);
         let source_val = match self.try_find_board_entity(eid) {
             Some(e) => Val::Board(ObjRef::of(&e)),
             None => snap,
@@ -445,7 +471,25 @@ impl Engine {
         } else {
             "入场曲"
         };
-        self.start_effects(card, Some(eid), ops, cp, label, StartOpts { source_cost: Some(source_cost), ..Default::default() });
+        if !ops.is_empty() {
+            let frame = self.queue_effects(
+                card,
+                Some(eid),
+                ops,
+                cp,
+                label,
+                StartOpts { source_cost: Some(source_cost), ..Default::default() },
+            );
+            self.state.effect_stack[frame].deferred_events = deferred;
+            self.continue_effects();
+        } else if self.state.effect_stack.len() > stack_depth {
+            // Inferred (no 11003210 replay sample): resolve play/enter/banish events
+            // before the newly queued 消失时 frame to match effect-summoned amulets.
+            self.resolve_event_queue();
+            if self.state.pending_choice.is_none() {
+                self.continue_effects_depth(Some(stack_depth));
+            }
+        }
     }
 
     fn emit_union_burst_activations(
@@ -497,6 +541,8 @@ impl Engine {
             "cost_changed" => source_cost != card.cost,
         };
         self.emit(ev);
+        // As for spells, play listeners wait for the accelerate text (see play_spell).
+        let ev_play = self.take_emitted(EventType::CardPlayed);
         // Accelerate plays as a spell: apply play +1 Spellboost before text resolves.
         self.spellboost_pending = Some(1);
         self.pending_spellboost_player = cp;
@@ -515,6 +561,7 @@ impl Engine {
         f.hand_source_entity_id = Some(source_entity_id);
         f.hand_source_origin = Some(origin);
         f.hand_source_origin_parent = source_origin;
+        f.deferred_events = vec![ev_play];
         self.continue_effects();
     }
 
@@ -553,8 +600,36 @@ impl Engine {
         ev.source_id = Some(source_entity_id);
         ev.metadata = dict! {"source" => snap};
         self.emit(ev);
+        let ops = mode_def.operations.clone();
+        let deferred = if !ops.is_empty() {
+            let ev_entered = self.take_emitted(EventType::AmuletEntered);
+            let ev_play = self.take_emitted(EventType::CardPlayed);
+            vec![ev_play, ev_entered]
+        } else {
+            vec![]
+        };
+        let stack_depth = self.state.effect_stack.len();
         self.initialize_earth_sigil(source_entity_id, cp);
-        self.start_effects(card, Some(source_entity_id), mode_def.operations.clone(), cp, "结晶", StartOpts::default());
+        if !ops.is_empty() {
+            let frame = self.queue_effects(card, Some(source_entity_id), ops, cp, "结晶", StartOpts::default());
+            self.state.effect_stack[frame].deferred_events = deferred;
+            self.continue_effects();
+        } else if self.state.effect_stack.len() > stack_depth {
+            // Inferred (no 11003210 replay sample): resolve play/enter/banish events
+            // before the newly queued 消失时 frame to match effect-summoned amulets.
+            self.resolve_event_queue();
+            if self.state.pending_choice.is_none() {
+                self.continue_effects_depth(Some(stack_depth));
+            }
+        }
+    }
+
+    /// Takes back the event `emit` just queued, to hold it on a frame.
+    fn take_emitted(&mut self, etype: EventType) -> GameEvent {
+        match self.state.event_queue.pop_back() {
+            Some(ev) if ev.etype == etype => ev,
+            other => internal!("expected queued {etype:?} event, found {:?}", other.map(|e| e.etype)),
+        }
     }
 
     pub fn start_effects(

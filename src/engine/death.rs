@@ -50,6 +50,7 @@ impl Engine {
     }
 
     pub fn stabilize(&mut self) {
+        self.check_leader_death();
         if self.stabilizing || self.state.pending_choice.is_some() || self.event_trigger_batch_active() {
             return;
         }
@@ -425,6 +426,18 @@ impl Engine {
                 "谢幕曲",
                 StartOpts { source_snapshot: Some(Self::source_snapshot_from_death_record(r)), ..Default::default() },
             );
+        }
+    }
+
+    /// A leader at 0 health has lost and nothing brings it back (user-confirmed
+    /// game behaviour): the game ends at the first resolution boundary after the
+    /// damage, before any trigger, last words or remaining effect text runs.
+    /// Damage dealt inside one operation (e.g. 残虐的炸裂 hitting both leaders)
+    /// lands before this check, so `check_game_over`'s simultaneous-death rule
+    /// still applies to it.
+    pub fn check_leader_death(&mut self) {
+        if !self.terminated() && (self.p(0).health <= 0 || self.p(1).health <= 0) {
+            self.check_game_over();
         }
     }
 
