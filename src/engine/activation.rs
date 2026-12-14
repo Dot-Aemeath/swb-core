@@ -49,10 +49,7 @@ impl Engine {
             return false;
         }
         let all_consume = ops.iter().all(|op| Self::operation_consumes_target(op));
-        if all_consume && ops.iter().all(|op| !self.has_candidates_for(op, pi, Some(amulet_id), fused)) {
-            return false;
-        }
-        true
+        !all_consume || ops.iter().any(|op| self.has_candidates_for(op, pi, Some(amulet_id), fused))
     }
 
     pub(super) fn perform_activate_amulet(&mut self, amulet_id: i64) -> RuleResult {
