@@ -22,7 +22,7 @@ impl Rng {
         if n <= 1 {
             return 0;
         }
-        ((self.next_u64() >> 11) as u128 * n as u128 >> 53) as usize
+        (((self.next_u64() >> 11) as u128 * n as u128) >> 53) as usize
     }
     #[inline]
     pub fn unit(&mut self) -> f64 {
@@ -37,7 +37,7 @@ impl Rng {
     /// Index drawn proportionally to non-negative weights (uniform if all 0).
     pub fn weighted(&mut self, w: &[f64]) -> usize {
         let total: f64 = w.iter().sum();
-        if !(total > 0.0) {
+        if total <= 0.0 || total.is_nan() {
             return self.below(w.len());
         }
         let mut x = self.unit() * total;

@@ -1,11 +1,12 @@
 //! PIMC teacher over determinized worlds, built on turn-macro planning.
 //!
 //! Per decision, for each of `worlds` determinizations (in parallel):
-//! 1. exact lethal search (`find_lethal`);
+//! 1. budgeted lethal search (`find_lethal`),
 //! 2. beam plan of the rest of the decider's turn -> leaves per first action;
 //! 3. opponent reply: for the best leaf of each promising first action, the
 //!    opponent plans their whole next turn in the same world (with their
 //!    sampled hand and deck) and the result is scored for the decider.
+//!
 //! The first action with the best mean value across worlds is played; the
 //! teacher re-plans at every decision, so information revealed mid-turn is
 //! used immediately.
@@ -19,9 +20,13 @@ use std::time::Instant;
 use crate::env::*;
 use crate::state::Phase;
 
+use super::continuations::winning_paths;
 use super::determinize::{determinize, Belief};
-use super::eval::{terminal_value, Evaluator};
-use super::plan::{find_lethal, legal, plan_many, PlanCfg, Stats};
+use super::eval::{terminal_value, EvalPosition, Evaluator};
+use super::plan::{
+    find_lethal, legal, lethal_support, score_pairs_with, try_legal, try_plan_many, validate_policy, win_value, Leaf,
+    PlanCfg, SearchFailure, SearchIssue, Stats, NO_ACTION,
+};
 use super::rng::Rng;
 
 #[derive(Clone, Debug)]
@@ -60,7 +65,16 @@ impl Default for TeacherCfg {
             worlds: 6,
             plan: PlanCfg::default(),
             reply: true,
-            reply_plan: PlanCfg { beam: 6, per_root: 1, max_depth: 30, node_cap: 4_000, root_only: None, leaf_top: 0, leaf_by_first: false, step_prior_k: 0 },
+            reply_plan: PlanCfg {
+                beam: 6,
+                per_root: 1,
+                max_depth: 30,
+                node_cap: 4_000,
+                root_only: None,
+                leaf_top: 0,
+                leaf_by_first: false,
+                step_prior_k: 0,
+            },
             reply_firsts: 6,
             reply_per_first: 3,
             reply_cap: 14,
@@ -79,7 +93,8 @@ impl Default for TeacherCfg {
 #[derive(Clone, Debug, Default)]
 pub struct Analysis {
     pub action: u16,
-    /// Mean value per legal first action (decider's perspective).
+    /// Mean value per evaluated legal first action (decider's perspective).
+    /// Empty if the planner found no score, e.g. at a zero-depth choice.
     pub q: Vec<(u16, f32)>,
     pub lethal_worlds: usize,
     pub worlds: usize,
@@ -94,49 +109,80 @@ pub struct Analysis {
     pub all_lethal: bool,
 }
 
-/// Replays the tail of the last chosen line while the game stays
-/// deterministic: the engine RNG was not consumed, no card was drawn by the
-/// decider and the opponent's hand size is unchanged since the line was
-/// chosen. Anything else (or an illegal next step) drops the line.
+impl Analysis {
+    /// Invalid decisions carry no usable action, line or value.
+    pub fn error(&self) -> Option<SearchFailure> {
+        self.stats.first_error
+    }
+    fn abort(mut self, cause: SearchFailure) -> Self {
+        if self.error().is_none() {
+            self.stats.record(cause);
+        }
+        Self { action: NO_ACTION, stats: self.stats, ..Self::default() }
+    }
+}
+
+/// Reuse a proven prefix only after the actual move reached its predicted
+/// public state. The match RNG is private, including how far it advanced.
 #[derive(Default, Clone)]
 pub struct LineCache {
-    key: Option<(i64, i64, i64)>,
-    snap: (u64, usize, usize),
-    line: std::collections::VecDeque<u16>,
+    expected: Option<(u64, u16)>,
+    line: std::collections::VecDeque<(u64, u16)>,
     pub reused: u64,
 }
 
 impl LineCache {
-    fn snap(env: &Env, me: i64) -> (u64, usize, usize) {
-        (env.core.rng.digest(), env.core.p(me).deck.len(), env.core.p(1 - me).hand.len())
+    pub fn invalidate(&mut self) {
+        self.expected = None;
+        self.line.clear();
     }
-    fn key(env: &Env) -> (i64, i64, i64) {
-        (env.core.turn(), env.core.state.active_player, env.decision_player())
-    }
+
     pub fn take(&mut self, env: &mut Env) -> Option<u16> {
-        let me = env.decision_player();
-        if self.key != Some(Self::key(env)) || self.snap != Self::snap(env, me) || self.line.is_empty() {
-            self.line.clear();
+        let (key, next) = self.line.pop_front()?;
+        if self.expected != env.previous_decision
+            || super::hash::public_key(env, env.decision_player()) != key
+            || !legal(env).contains(&next)
+        {
+            self.invalidate();
             return None;
         }
-        let next = *self.line.front()?;
-        if !legal(env).contains(&next) {
-            self.line.clear();
-            return None;
-        }
-        self.line.pop_front();
+        self.expected = Some((env.decision_id(), next));
         self.reused += 1;
-        self.snap = Self::snap(env, me);
         Some(next)
     }
-    /// Remember `line[1..]` after choosing `line[0]` in `env` (before stepping).
+
+    /// Predict the next public positions in a fresh class-only sample. This
+    /// sample is just a guard, never a source of actions or values. Stop
+    /// before a draw, change to the opponent's hand size or random outcome.
     pub fn store(&mut self, env: &Env, line: &[u16], action: u16) {
-        self.line.clear();
-        if line.first() == Some(&action) {
-            self.line.extend(line[1..].iter().copied());
+        self.invalidate();
+        if line.len() < 2 || line[0] != action {
+            return;
         }
-        self.key = Some(Self::key(env));
-        self.snap = Self::snap(env, env.decision_player());
+        let me = env.decision_player();
+        let mut rng = Rng::new(super::hash::public_key(env, me));
+        // No valid public reconstruction means this line is not cacheable.
+        let Ok(mut preview) = determinize(env, me, &Belief::Pool(HashMap::new()), &mut rng) else { return };
+        let initial = |e: &Env| {
+            (
+                e.core.turn(),
+                e.core.state.active_player(),
+                e.decision_player(),
+                e.core.rng.digest(),
+                e.core.p(me).deck.len(),
+                e.core.p(1 - me).hand.len(),
+            )
+        };
+        let snapshot = initial(&preview);
+        for pair in line.windows(2) {
+            if preview.step(pair[0] as usize).is_err() || super::plan::done(&preview, me) || initial(&preview) != snapshot {
+                break;
+            }
+            self.line.push_back((super::hash::public_key(&preview, me), pair[1]));
+        }
+        if !self.line.is_empty() {
+            self.expected = Some((env.decision_id(), action));
+        }
     }
 }
 
@@ -150,7 +196,7 @@ fn consensus_line(results: &[WorldResult], action: u16) -> Vec<u16> {
     if lines.is_empty() {
         return prefix;
     }
-    let need = (2 * results.len() + 2) / 3;
+    let need = (2 * results.len()).div_ceil(3);
     loop {
         let k = prefix.len();
         let mut counts: HashMap<u16, usize> = HashMap::new();
@@ -185,7 +231,11 @@ fn mulligan_action(env: &mut Env, keep_cost: i64, acts: &[u16]) -> u16 {
         }
     }
     let a = (CHOICE_OFFSET + mask) as u16;
-    if acts.contains(&a) { a } else { acts[0] }
+    if acts.contains(&a) {
+        a
+    } else {
+        acts[0]
+    }
 }
 
 struct WorldResult {
@@ -202,12 +252,74 @@ fn par_map<T: Sync, R: Send>(items: &[T], pool: Option<&rayon::ThreadPool>, f: i
     }
 }
 
+/// DFS and the beam may both find wins. Restrict the witnesses *before*
+/// ranking leaves and searching replies, so a single first action cannot
+/// combine mutually exclusive follow-ups with a perfect mean score.
+fn reconcile_wins(
+    worlds: &[Env],
+    me: i64,
+    wins: &[(&[u16], usize)],
+    leaves: &mut [Vec<Leaf>],
+    ev: &dyn Evaluator,
+    stats: &mut Stats,
+) -> Result<(), SearchFailure> {
+    let mut proposals: Vec<&[u16]> = wins.iter().map(|&(seq, _)| seq).collect();
+    for group in leaves.iter() {
+        let mut found = HashSet::new();
+        for l in group {
+            if l.env.core.state.winner() == Some(me) && found.insert(l.first) {
+                proposals.push(&l.seq);
+            }
+        }
+    }
+    let paths = winning_paths(worlds, me, proposals);
+    let mut extra = Vec::new();
+    for (a, routes) in paths {
+        for (i, path) in routes.into_iter().enumerate() {
+            let group = &mut leaves[i];
+            group.retain(|l| l.first != a || l.seq.starts_with(&path));
+            if group.iter().any(|l| l.first == a) {
+                continue;
+            }
+            // Beam or policy pruning may have dropped the common prefix.
+            // Score the result of actually following it in this world.
+            let mut env = worlds[i].clone();
+            if path.iter().all(|&step| env.step(step as usize).is_ok()) {
+                extra.push((i, Leaf { env, first: a, seq: path, value: 0.0 }));
+            }
+        }
+    }
+    if !extra.is_empty() {
+        let nodes: Vec<_> = extra.iter().map(|(_, l)| (&l.env, me)).collect();
+        let mut values = vec![];
+        score_pairs_with(&nodes, ev, &mut values, stats, true)?;
+        for ((i, mut leaf), value) in extra.into_iter().zip(values) {
+            leaf.value = value;
+            leaves[i].push(leaf);
+        }
+    }
+    Ok(())
+}
+
 /// All worlds advance together: one lockstep beam search over every world,
 /// then one lockstep batch of opponent-reply searches over every candidate
 /// leaf of every world. Each beam level is a single evaluator call.
-fn worlds_values(root: &Env, me: i64, cfg: &TeacherCfg, belief: &Belief, ev: &dyn Evaluator, seeds: &[u64], forbidden: &HashSet<u64>, stats: &mut Stats) -> Vec<WorldResult> {
-    let win = ev.win_value();
-    let worlds: Vec<Env> = seeds.iter().map(|&s| determinize(root, me, belief, &mut Rng::new(s))).collect();
+fn worlds_values(
+    root: &Env,
+    cfg: &TeacherCfg,
+    belief: &Belief,
+    ev: &dyn Evaluator,
+    seeds: &[u64],
+    forbidden: &HashSet<u64>,
+    stats: &mut Stats,
+) -> Result<(Vec<WorldResult>, bool), SearchFailure> {
+    let win = win_value(root, ev)?;
+    let me = root.decision_player();
+    let worlds = seeds
+        .iter()
+        .map(|&s| determinize(root, me, belief, &mut Rng::new(s)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| SearchFailure::at(root, SearchIssue::InvalidWorld))?;
     let pool = cfg.pool.as_deref();
     let burst = cfg.burst.as_deref();
     let lethal: Vec<(Option<Vec<u16>>, Stats)> = par_map(&worlds, pool, |w| {
@@ -217,19 +329,28 @@ fn worlds_values(root: &Env, me: i64, cfg: &TeacherCfg, belief: &Belief, ev: &dy
     for (_, st) in &lethal {
         stats.add(st);
     }
-    // Skip the turn search only if every world has a proven lethal; otherwise
-    // every world is searched so all actions share one denominator.
-    let all_lethal = lethal.iter().all(|(l, _)| l.is_some());
-    let open: Vec<usize> = (0..worlds.len()).filter(|&w| !all_lethal || lethal[w].0.is_none()).collect();
-    let roots: Vec<(&Env, i64)> = open.iter().map(|&w| (&worlds[w], me)).collect();
-    let mut planned = if roots.is_empty() { vec![] } else { plan_many(&roots, ev, &cfg.plan, pool, forbidden, stats) };
-    if !forbidden.is_empty() && !planned.is_empty() && planned.iter().all(|l| l.is_empty()) {
-        planned = plan_many(&roots, ev, &cfg.plan, pool, &HashSet::new(), stats);
+    if let Some(e) = stats.first_error {
+        return Err(e);
     }
-    let mut leaves: Vec<Vec<super::plan::Leaf>> = (0..worlds.len()).map(|_| vec![]).collect();
-    for (k, ls) in open.iter().zip(planned) {
-        leaves[*k] = ls;
+    let lethal: Vec<_> = lethal.into_iter().map(|(line, _)| line).collect();
+    let support = lethal_support(&worlds, me, &lethal);
+    if let Some(&(seq, _)) = support.iter().find(|(_, n)| *n == worlds.len()) {
+        let out = worlds
+            .iter()
+            .map(|_| WorldResult {
+                q: HashMap::from([(seq[0], win)]),
+                lethal: true,
+                lines: HashMap::from([(seq[0], seq.to_vec())]),
+            })
+            .collect();
+        return Ok((out, true));
     }
+    let roots: Vec<(&Env, i64)> = worlds.iter().map(|w| (w, me)).collect();
+    let mut leaves = try_plan_many(&roots, ev, &cfg.plan, pool, forbidden, stats)?;
+    if !forbidden.is_empty() && !leaves.is_empty() && leaves.iter().all(|l| l.is_empty()) {
+        leaves = try_plan_many(&roots, ev, &cfg.plan, pool, &HashSet::new(), stats)?;
+    }
+    reconcile_wins(&worlds, me, &support, &mut leaves, ev, stats)?;
     struct Ranked {
         by_first: HashMap<u16, Vec<usize>>,
         ranked: Vec<(u16, f32)>,
@@ -274,24 +395,23 @@ fn worlds_values(root: &Env, me: i64, cfg: &TeacherCfg, belief: &Belief, ev: &dy
         })
         .collect();
     let reply_roots: Vec<(&Env, i64)> = needs.iter().map(|&k| (&leaves[cands[k].0][cands[k].2].env, opp)).collect();
-    let replies = if reply_roots.is_empty() { vec![] } else { plan_many(&reply_roots, ev, &cfg.reply_plan, pool, &HashSet::new(), stats) };
+    let replies = if reply_roots.is_empty() {
+        vec![]
+    } else {
+        try_plan_many(&reply_roots, ev, &cfg.reply_plan, pool, &HashSet::new(), stats)?
+    };
     let mut reply_of: HashMap<usize, f32> = HashMap::new();
     for (j, &k) in needs.iter().enumerate() {
         // The opponent maximizes its own value; zero-sum for the decider.
-        if let Some(best) = replies[j].iter().map(|r| r.value).fold(None, |m: Option<f32>, x| Some(m.map_or(x, |m| m.max(x)))) {
+        if let Some(best) =
+            replies[j].iter().map(|r| r.value).fold(None, |m: Option<f32>, x| Some(m.map_or(x, |m| m.max(x))))
+        {
             reply_of.insert(k, -best);
         }
     }
     let mut out = vec![];
     for (w, r) in ranks.iter().enumerate() {
         let ls = &leaves[w];
-        if all_lethal {
-            let seq = lethal[w].0.as_ref().expect("all worlds lethal");
-            let q: HashMap<u16, f32> = [(seq[0], win)].into_iter().collect();
-            let lines: HashMap<u16, Vec<u16>> = [(seq[0], seq.clone())].into_iter().collect();
-            out.push(WorldResult { q, lethal: true, lines });
-            continue;
-        }
         let mut lines: HashMap<u16, Vec<u16>> = r.by_first.iter().map(|(&a, v)| (a, ls[v[0]].seq.clone())).collect();
         let mut q: HashMap<u16, f32> = r.ranked.iter().cloned().collect();
         if cfg.reply {
@@ -319,78 +439,109 @@ fn worlds_values(root: &Env, me: i64, cfg: &TeacherCfg, belief: &Belief, ev: &dy
                 q.insert(a, *replied.get(&a).unwrap_or(&(v - mean_drop)));
             }
         }
-        if let Some(seq) = &lethal[w].0 {
-            q.insert(seq[0], win);
-            lines.insert(seq[0], seq.clone());
+        if q.values().any(|v| !v.is_finite()) {
+            return Err(SearchFailure::at(root, SearchIssue::NonFiniteScore));
         }
-        out.push(WorldResult { q, lethal: lethal[w].0.is_some(), lines });
+        out.push(WorldResult { q, lethal: lethal[w].is_some(), lines });
     }
-    out
+    Ok((out, false))
 }
 
 pub fn analyze(env: &mut Env, cfg: &TeacherCfg, belief: &Belief, ev: &dyn Evaluator, seed: u64) -> Analysis {
     analyze_with(env, cfg, belief, ev, seed, &HashSet::new())
 }
 
-/// `visited`: public keys of positions already passed through this turn.
 /// Top-`k` legal first actions under the evaluator's policy head, END_TURN
 /// always kept. `None` when there is no prior or nothing to narrow.
-fn prior_keep(env: &Env, k: usize, ev: &dyn Evaluator, acts: &[u16]) -> Option<HashSet<u16>> {
+fn prior_keep(env: &Env, k: usize, ev: &dyn Evaluator, acts: &[u16]) -> Result<Option<HashSet<u16>>, SearchFailure> {
     if k == 0 || acts.len() <= k {
-        return None;
+        return Ok(None);
     }
-    let lg = ev.policy(&env.core, env.decision_player())?;
+    let lg = ev.policy_position(EvalPosition::new(env, env.decision_player()));
+    if ev.cancelled() {
+        return Err(SearchFailure::at(env, SearchIssue::Cancelled));
+    }
+    let Some(lg) = lg else { return Ok(None) };
+    validate_policy(env, &lg, 1)?;
     let mut ranked = acts.to_vec();
     ranked.sort_by(|&a, &b| lg[b as usize].partial_cmp(&lg[a as usize]).unwrap_or(std::cmp::Ordering::Equal));
     let mut keep: HashSet<u16> = ranked.into_iter().take(k).collect();
     if acts.contains(&(END_TURN as u16)) {
         keep.insert(END_TURN as u16);
     }
-    Some(keep)
+    Ok(Some(keep))
 }
 
-pub fn analyze_with(env: &mut Env, cfg: &TeacherCfg, belief: &Belief, ev: &dyn Evaluator, seed: u64, visited: &HashSet<u64>) -> Analysis {
+/// `visited` holds public keys already passed through this turn.
+pub fn analyze_with(
+    env: &mut Env,
+    cfg: &TeacherCfg,
+    belief: &Belief,
+    ev: &dyn Evaluator,
+    seed: u64,
+    visited: &HashSet<u64>,
+) -> Analysis {
     let started = Instant::now();
-    let acts = legal(env);
-    let mut out = Analysis::default();
-    if acts.is_empty() {
+    let mut out = Analysis { action: NO_ACTION, ..Analysis::default() };
+    if env.truncated || env.core.terminated() {
         return out;
+    }
+    if ev.cancelled() {
+        return out.abort(SearchFailure::at(env, SearchIssue::Cancelled));
+    }
+    let Ok(acts) = try_legal(env) else {
+        return out.abort(SearchFailure::at(env, SearchIssue::Mask));
+    };
+    if acts.is_empty() {
+        return out.abort(SearchFailure::at(env, SearchIssue::NoLegalAction));
     }
     if acts.len() == 1 {
         out.action = acts[0];
         out.trivial = true;
         return out;
     }
-    if env.core.state.phase == Phase::Mulligan {
+    if env.core.state.phase() == Phase::Mulligan {
         out.action = mulligan_action(env, cfg.mulligan_keep_cost, &acts);
         out.trivial = true;
         return out;
     }
-    let me = env.decision_player();
+    if !cfg.reply_weight.is_finite() {
+        return out.abort(SearchFailure::at(env, SearchIssue::InvalidReplyWeight));
+    }
+    let win = match win_value(env, ev) {
+        Ok(v) => v,
+        Err(e) => return out.abort(e),
+    };
     let narrowed;
     let cfg = match prior_keep(env, cfg.prior_k, ev, &acts) {
-        Some(keep) => {
+        Err(e) => return out.abort(e),
+        Ok(Some(keep)) => {
             let mut c = cfg.clone();
             c.plan.root_only = Some(Arc::new(keep));
             narrowed = c;
             &narrowed
         }
-        None => cfg,
+        Ok(None) => cfg,
     };
     let worlds = if matches!(belief, Belief::Cheat) { 1 } else { cfg.worlds.max(1) };
     let mut seeder = Rng::new(seed);
     let seeds: Vec<u64> = (0..worlds).map(|_| seeder.next_u64()).collect();
     let root: &Env = env;
-    let mut stats = Stats::default();
-    let results = worlds_values(root, me, cfg, belief, ev, &seeds, visited, &mut stats);
-    out.stats = stats;
-    // Mean over all worlds. An action a world did not value counts as that
-    // world's worst value; when every world is a proven lethal, as a loss, so
-    // the most widely proven lethal first action wins.
-    let all_lethal = results.iter().all(|r| r.lethal);
-    let win = ev.win_value();
+    let (results, all_lethal) = match worlds_values(root, cfg, belief, ev, &seeds, visited, &mut out.stats) {
+        Ok(r) => r,
+        Err(e) => return out.abort(e),
+    };
+    if ev.cancelled() {
+        return out.abort(SearchFailure::at(root, SearchIssue::Cancelled));
+    }
+    // An action missing in one scored world counts as that world's worst
+    // value. A world with no leaves has no floor and contributes no scores.
     let mut sum: HashMap<u16, (f32, usize)> = HashMap::new();
     for r in &results {
+        out.lethal_worlds += r.lethal as usize;
+        if r.q.is_empty() {
+            continue;
+        }
         let floor = if all_lethal { -win } else { r.q.values().cloned().fold(f32::INFINITY, f32::min) };
         for &a in &acts {
             let v = *r.q.get(&a).unwrap_or(&floor);
@@ -398,17 +549,16 @@ pub fn analyze_with(env: &mut Env, cfg: &TeacherCfg, belief: &Belief, ev: &dyn E
             e.0 += v;
             e.1 += 1;
         }
-        out.lethal_worlds += r.lethal as usize;
     }
     out.all_lethal = all_lethal && !results.is_empty();
-    // Actions every world pruned (they return to a visited position) only
-    // count if nothing else is left.
+    // Keep a legal fallback below, but never present an unvisited action
+    // as a teacher score.
     let seen_any: HashSet<u16> = results.iter().flat_map(|r| r.q.keys().cloned()).collect();
-    let mut q: Vec<(u16, f32)> = acts
-        .iter()
-        .filter(|a| seen_any.is_empty() || seen_any.contains(a))
-        .map(|a| (*a, sum.get(a).map_or(f32::NEG_INFINITY, |(s, n)| s / *n as f32)))
-        .collect();
+    let mut q: Vec<(u16, f32)> =
+        acts.iter().filter(|a| seen_any.contains(a)).filter_map(|a| sum.get(a).map(|(s, n)| (*a, s / *n as f32))).collect();
+    if q.iter().any(|(_, v)| !v.is_finite()) {
+        return out.abort(SearchFailure::at(root, SearchIssue::NonFiniteScore));
+    }
     q.sort_by_key(|(a, _)| *a);
     let best = q.iter().cloned().fold(None, |m: Option<(u16, f32)>, x| match m {
         Some(b) if b.1 >= x.1 => Some(b),

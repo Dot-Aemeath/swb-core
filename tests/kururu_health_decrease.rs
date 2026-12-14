@@ -1,6 +1,6 @@
 //! Regression tests for:
 //! - V25: 10314110 不弑的继承者·库露露 (`follower_stats_decreased` + `health_decreased: true`)
-//!   verified live in `cpu-v25` seq=784->796: normal damage does not heal,
+//!   verified live: normal damage does not heal,
 //!   attack-only debuff must not heal, defense reduction (+2/-2 or -0/-2) heals
 //!   +1 once per turn.
 //! - Bonus: 10763210 海蚀三叉戟 can be played and activated on an empty enemy board.
@@ -21,11 +21,10 @@ fn base_engine() -> Engine {
     let filler = b.card(FILLER).unwrap();
     let cfg = GameConfig { starting_player: Some(0), enable_mulligan: false, ..GameConfig::official() };
     let mut e = Engine::new(vec![filler; 40], vec![filler; 40], 1, 7, 17, cfg);
-    e.reset(Some(17));
+    e.reset(Some(17)).unwrap();
     {
         let p = e.pm(0);
         p.hand.clear();
-        p.hand_entity_ids.clear();
         p.max_mana = 10;
         p.mana = 10;
         p.health = 18;
@@ -54,9 +53,9 @@ fn kururu_ignores_combat_damage_and_attack_only_debuff_and_heals_once_on_health_
     let opp_id = summon(&mut e, 1, MAMMOTH);
 
     // 1. Normal combat damage does not trigger Kururu heal (V25-A).
-    e.apply(&Command::Attack { player_index: 0, attacker_id: fairy_id, target_id: Some(opp_id) });
+    e.apply(&Command::Attack { player_index: 0, attacker_id: fairy_id, target_id: Some(opp_id) }).unwrap();
     assert_eq!(e.p(0).health, 18, "normal combat damage must not trigger Kururu");
-    assert_eq!(e.find_board_entity(Some(opp_id)).as_unit().unwrap().health, 9);
+    assert_eq!(e.find_board_entity(Some(opp_id)).unwrap().as_unit().unwrap().health, 9);
 
     // 2. Pure attack debuff (-2/-0) emits FollowerStatsDecreased with health_delta=0
     //    and MUST NOT trigger Kururu (`health_decreased: true` filter).
@@ -70,19 +69,19 @@ fn kururu_ignores_combat_damage_and_attack_only_debuff_and_heals_once_on_health_
         0,
         "test-atk-debuff",
         Default::default(),
-    );
+    )
+    .unwrap();
     assert_eq!(e.p(0).health, 18, "attack-only debuff (-2/-0) must not trigger Kururu");
-    assert_eq!(e.find_board_entity(Some(opp_id)).as_unit().unwrap().attack, 8);
+    assert_eq!(e.find_board_entity(Some(opp_id)).unwrap().as_unit().unwrap().attack, 8);
 
     // 3. +2/-2 via Gilnelise decreases enemy health and triggers +1 heal (V25-C).
     let gil_id = e.state.allocate_entity_id();
     e.pm(0).hand.push(Engine::make_hand_card(b.card(GILNELISE).unwrap(), gil_id, CardOrigin::Deck, None, &[]));
-    e.pm(0).hand_entity_ids.push(gil_id);
     let hi = e.p(0).hand.len() as i64 - 1;
-    e.apply(&Command::PlayCard { player_index: 0, hand_index: hi, mode_id: "normal".into() });
-    if let Some(req) = e.state.pending_choice.clone() {
+    e.apply(&Command::PlayCard { player_index: 0, hand_index: hi, mode_id: "normal".into() }).unwrap();
+    if let Some(req) = e.state.pending_choice().cloned() {
         let opt = req.options.iter().find(|o| o.entity_id == Some(opp_id)).unwrap().option_id.clone();
-        e.apply(&Command::Choose { player_index: 0, option_id: opt });
+        e.apply(&Command::Choose { player_index: 0, option_id: opt }).unwrap();
     }
     assert_eq!(e.p(0).health, 19, "+2/-2 health decrease triggers Kururu +1 heal");
 
@@ -97,7 +96,8 @@ fn kururu_ignores_combat_damage_and_attack_only_debuff_and_heals_once_on_health_
         0,
         "test-hp-debuff-2",
         Default::default(),
-    );
+    )
+    .unwrap();
     assert_eq!(e.p(0).health, 19, "Kururu heals at most once per turn");
 }
 
@@ -107,18 +107,17 @@ fn trident_can_be_played_and_activated_on_empty_enemy_board() {
     let b = load_bundle(concat!(env!("CARGO_MANIFEST_DIR"), "/data/bundle.json")).unwrap();
     let tid = e.state.allocate_entity_id();
     e.pm(0).hand.push(Engine::make_hand_card(b.card(TRIDENT).unwrap(), tid, CardOrigin::Deck, None, &[]));
-    e.pm(0).hand_entity_ids.push(tid);
     assert!(e.p(1).board.is_empty());
 
     // Play Trident on empty enemy board.
-    e.apply(&Command::PlayCard { player_index: 0, hand_index: 0, mode_id: "normal".into() });
-    assert!(e.state.pending_choice.is_none());
+    e.apply(&Command::PlayCard { player_index: 0, hand_index: 0, mode_id: "normal".into() }).unwrap();
+    assert!(e.state.pending_choice().is_none());
     assert_eq!(e.p(0).board.len(), 1);
     let amulet_id = e.p(0).board[0].entity_id();
 
     // Activate Trident on empty enemy board: allowed and destroys itself.
     assert!(e.can_activate_amulet(amulet_id, 0));
-    e.apply(&Command::ActivateAmulet { player_index: 0, amulet_id });
-    assert!(e.state.pending_choice.is_none());
+    e.apply(&Command::ActivateAmulet { player_index: 0, amulet_id }).unwrap();
+    assert!(e.state.pending_choice().is_none());
     assert!(e.p(0).board.is_empty(), "Trident activation destroys itself even with no enemy follower");
 }

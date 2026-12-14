@@ -1,71 +1,75 @@
-//! Port of `swb/engine/resolution.py::GameEngine`.
+//! Deterministic game simulation. Each command enters through commands,
+//! settlement owns pauses, and diagnostics observe the result.
 //!
-//! Methods keep upstream names (minus the leading underscore) so a reviewer
-//! can diff both implementations side by side. Errors are raised as panics
-//! with an [`EngineError`] payload and caught at the API boundary, mirroring
-//! Python exceptions that abort a transition.
-
-pub mod core;
-pub mod play;
-pub mod effects;
-pub mod exec;
-pub mod exec2;
-pub mod combat;
-pub mod turns;
-pub mod triggers;
-pub mod death;
-pub mod events;
-pub mod zones;
-pub mod exec3;
-pub mod exec4;
-pub mod exec5;
-pub mod exec6;
-pub mod exec7;
-pub mod exec8;
-pub mod exec9;
-pub mod exec10;
-
-use serde::Serialize;
-
+//! The engine has no dependency on observations, policies or search.
 use crate::bundle::{bundle, Bundle, Card};
 use crate::mt::Mt19937;
 use crate::state::*;
 use crate::types::*;
 use crate::val::Dict;
-pub use play::StartOpts;
+use serde::Serialize;
+
+// Match lifecycle, command validation and decisions.
+mod activation;
+mod attack;
+mod choice;
+pub mod combat;
+mod commands;
+pub mod core;
+pub(crate) mod decisions;
+mod evolution;
+mod extra_pp;
+mod fusion;
+mod mulligan;
+mod offers;
+pub mod play;
+
+// Resumable timing windows and effect execution.
+mod continuation;
+pub mod death;
+pub mod duration;
+pub mod effects;
+mod emblems;
+pub mod events;
+mod faith;
+mod frames;
+mod listeners;
+mod operations;
+mod pending;
+mod resolution;
+pub mod triggers;
+pub mod turns;
+
+// Card identity, zone changes and player-visible history.
+mod draw;
+mod entry;
+mod identity;
+mod zone_history;
+pub mod zones;
+pub use entry::FollowerEntry;
+mod copy_boosts;
+mod copy_hand;
+mod copy_pairs;
+mod diagnostics;
+mod fusion_visibility;
+mod hand;
+mod hand_abilities;
+mod hand_transform;
+mod recording;
+mod tutors;
+mod visibility;
+
 pub use combat::DamageType;
+use continuation::Continuation;
+pub use diagnostics::{BoundaryError, BoundaryFault};
+pub use frames::StartOpts;
+use pending::{Batches, EmblemBatch, Expiration, ListenerBatch};
+pub use resolution::{Resolution, Work};
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum EngineError {
-    Illegal(String),
-    Unsupported(String),
-    Loop(String),
-    Internal(String),
-}
-
-impl std::fmt::Display for EngineError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            EngineError::Illegal(s) => write!(f, "IllegalCommand: {s}"),
-            EngineError::Unsupported(s) => write!(f, "Unsupported: {s}"),
-            EngineError::Loop(s) => write!(f, "ResolutionLoopError: {s}"),
-            EngineError::Internal(s) => write!(f, "Internal: {s}"),
-        }
-    }
-}
-
-#[macro_export]
-macro_rules! illegal {
-    ($($t:tt)*) => { std::panic::panic_any($crate::engine::EngineError::Illegal(format!($($t)*))) };
-}
-#[macro_export]
-macro_rules! unsupported {
-    ($($t:tt)*) => { std::panic::panic_any($crate::engine::EngineError::Unsupported(format!($($t)*))) };
-}
-#[macro_export]
-macro_rules! internal {
-    ($($t:tt)*) => { std::panic::panic_any($crate::engine::EngineError::Internal(format!($($t)*))) };
-}
+mod errors;
+pub use crate::error::{EngineError, RuleResult};
+pub use errors::guard;
+use errors::reject;
 
 pub const MAX_RESOLUTION_STEPS: i64 = 20_000;
 pub const EARTH_SIGIL_TOKEN_CARD_ID: i64 = 90031210;
@@ -82,7 +86,7 @@ pub fn leader_index_from_target_id(t: i64) -> i64 {
 
 pub const CLASS_NAMES: [&str; 8] = ["中立", "精灵", "皇家护卫", "巫师", "龙族", "梦魇", "主教", "超越者"];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct GameConfig {
     pub max_hand: usize,
     pub max_board: usize,
@@ -105,8 +109,8 @@ impl GameConfig {
     /// `ShadowverseEnv(match_setup="official")` configuration.
     pub fn official() -> Self {
         GameConfig {
-            max_hand: 9,
-            max_board: 5,
+            max_hand: MAX_HAND,
+            max_board: MAX_BOARD,
             max_mana: 10,
             starting_hand: 4,
             starting_evolution_points: 2,
@@ -153,6 +157,9 @@ pub struct RecordedEvent {
     pub target_card_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<i64>,
+    /// Resource effects before the cap, for independent checks of overfill.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_amount: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -166,47 +173,28 @@ pub struct Engine {
     pub player_classes: [i64; 2],
     pub rng: Mt19937,
     pub state: GameState,
-    pub state_version: i64,
-    pub stabilizing: bool,
-    pub death_causes: Vec<(i64, DeathCause)>,
-    pub suspended_batch: Option<DeathBatch>,
-    pub suspended_record: Option<DeathRecord>,
-    pub suspended_lw_records: Vec<DeathRecord>,
-    pub defer_last_words: bool,
-    pub deferred_death_batches: Vec<(DeathBatch, Vec<DeathRecord>)>,
+    state_version: i64,
+    resolution: Resolution,
     pub next_modifier_id: i64,
-    pub next_choice_request_id: i64,
-    pub suspended_action: Option<&'static str>,
-    pub suspended_action_state: Option<Dict>,
-    pub suspended_event_stack: Vec<Dict>,
-    pub active_super_evolution_attack: Option<SuperEvolutionAttackContext>,
-    pub spellboost_pending: Option<i64>,
-    pub pending_spellboost_player: i64,
-    pub pending_spellboost_source_card_id: i64,
-    pub pending_spellboost_source_entity_id: Option<i64>,
-    pub emblem_batches: Vec<(i64, Dict)>,
-    pub next_emblem_batch_id: i64,
-    pub listener_batches: Vec<(i64, Dict)>,
-    pub next_listener_batch_id: i64,
-    pub emblem_expiration_batches: Vec<(i64, Dict)>,
-    pub next_emblem_expiration_batch_id: i64,
+    pub(crate) next_choice_request_id: i64,
     /// Number of events emitted (proxy for upstream event_history length).
     pub events_emitted: u64,
-    pub next_fid: u64,
+    next_fid: u64,
     /// `_ensure_entity_ids` repairs performed (should stay 0).
     pub ensure_fixes: u64,
     /// `state_version` covered by the latest successful entity-id pass.
-    pub entity_check_version: i64,
+    entity_check_version: i64,
     /// Final state of board objects that left play, by object id (Python
     /// references in event metadata keep observing these objects).
-    pub departed: Vec<BoardCard>,
+    departed: Vec<BoardCard>,
     /// Python object identity counter for board objects (per engine).
-    pub next_oid: u64,
-    /// Recently popped frames still addressable by fid (Python keeps the
-    /// object alive while a caller holds a reference).
-    pub detached: Vec<EffectFrame>,
+    next_oid: u64,
     /// Public card history for observations (see [`PubCard`]).
     pub public_log: Hist<PubCard>,
+    /// Public tutor constraints included in the environment replay check.
+    pub public_tutors: Hist<PublicTutorConstraint>,
+    /// Public banished card records with cause, also checked at replay.
+    pub public_banished: Hist<PubBanish>,
     /// `_turn_end_invocation_turn` (pack 9/10 turn-end Invocation guard).
     pub turn_end_invocation_turn: Option<i64>,
     /// Opt-in structured event recording for protocol / replay consumers.
@@ -230,37 +218,18 @@ impl Engine {
             rng: Mt19937::new(seed),
             state: GameState::empty(),
             state_version: 0,
-            stabilizing: false,
-            death_causes: vec![],
-            suspended_batch: None,
-            suspended_record: None,
-            suspended_lw_records: vec![],
-            defer_last_words: false,
-            deferred_death_batches: vec![],
+            resolution: Resolution::default(),
             next_modifier_id: 1,
             next_choice_request_id: 1,
-            suspended_action: None,
-            suspended_action_state: None,
-            suspended_event_stack: vec![],
-            active_super_evolution_attack: None,
-            spellboost_pending: None,
-            pending_spellboost_player: 0,
-            pending_spellboost_source_card_id: 0,
-            pending_spellboost_source_entity_id: None,
-            emblem_batches: vec![],
-            next_emblem_batch_id: 1,
-            listener_batches: vec![],
-            next_listener_batch_id: 1,
-            emblem_expiration_batches: vec![],
-            next_emblem_expiration_batch_id: 1,
             events_emitted: 0,
             next_fid: 1,
             ensure_fixes: 0,
             entity_check_version: -1,
             departed: vec![],
             next_oid: 1,
-            detached: vec![],
             public_log: Default::default(),
+            public_tutors: Default::default(),
+            public_banished: Default::default(),
             turn_end_invocation_turn: None,
             record_events: false,
             next_event_seq: 0,
@@ -270,11 +239,15 @@ impl Engine {
 
     #[inline]
     pub fn current_player(&self) -> i64 {
-        self.state.active_player
+        self.state.active_player()
+    }
+    #[inline]
+    pub fn decision_player(&self) -> i64 {
+        self.state.pending_choice().map_or(self.current_player(), |r| r.player_index)
     }
     #[inline]
     pub fn turn(&self) -> i64 {
-        self.state.turn
+        self.state.turn()
     }
     #[inline]
     pub fn terminated(&self) -> bool {
@@ -289,7 +262,7 @@ impl Engine {
         &mut self.state.players[i as usize]
     }
 
-    pub fn allocate_choice_request_id(&mut self) -> i64 {
+    fn allocate_choice_request_id(&mut self) -> i64 {
         let id = self.next_choice_request_id;
         self.next_choice_request_id += 1;
         id
@@ -306,44 +279,29 @@ impl Engine {
         id
     }
 
-    pub fn fr(&self, fid: u64) -> &EffectFrame {
-        if let Some(f) = self.state.effect_stack.iter().rev().find(|f| f.fid == fid) {
-            return f;
-        }
-        match self.detached.iter().rev().find(|f| f.fid == fid) {
-            Some(f) => f,
-            None => internal!("frame {fid} vanished"),
-        }
+    #[cold]
+    #[inline(never)]
+    fn missing_frame(fid: u64) -> Box<EngineError> {
+        EngineError::invariant(format!("effect frame {fid} is no longer active"))
     }
-    pub fn frm(&mut self, fid: u64) -> &mut EffectFrame {
-        if let Some(i) = self.state.effect_stack.iter().rposition(|f| f.fid == fid) {
-            return &mut self.state.effect_stack[i];
-        }
-        match self.detached.iter_mut().rev().find(|f| f.fid == fid) {
-            Some(f) => f,
-            None => internal!("frame {fid} vanished"),
-        }
+    #[inline]
+    fn fr(&self, fid: u64) -> RuleResult<&EffectFrame> {
+        self.state.effect_stack.iter().rev().find(|f| f.fid == fid).ok_or_else(|| Self::missing_frame(fid))
     }
-    pub fn frame_alive(&self, fid: u64) -> bool {
-        self.state.effect_stack.iter().any(|f| f.fid == fid)
+    #[inline]
+    fn frm(&mut self, fid: u64) -> RuleResult<&mut EffectFrame> {
+        self.state.effect_stack.iter_mut().rev().find(|f| f.fid == fid).ok_or_else(|| Self::missing_frame(fid))
     }
-    pub fn pop_frame(&mut self) -> EffectFrame {
-        let f = self.state.effect_stack.pop().unwrap();
-        if self.detached.len() >= 64 {
-            self.detached.remove(0);
-        }
-        self.detached.push(f.clone());
-        f
+    pub fn state_version(&self) -> i64 {
+        self.state_version
     }
 
-    pub fn dict_get<'a>(v: &'a [(i64, Dict)], k: i64) -> Option<&'a Dict> {
-        v.iter().find(|(kk, _)| *kk == k).map(|(_, d)| d)
+    pub fn entity_check_version(&self) -> i64 {
+        self.entity_check_version
     }
-    pub fn dict_get_mut(v: &mut [(i64, Dict)], k: i64) -> Option<&mut Dict> {
-        v.iter_mut().find(|(kk, _)| *kk == k).map(|(_, d)| d)
-    }
-    pub fn dict_pop(v: &mut Vec<(i64, Dict)>, k: i64) -> Option<Dict> {
-        let i = v.iter().position(|(kk, _)| *kk == k)?;
-        Some(v.remove(i).1)
+
+    #[cfg(feature = "environment")]
+    pub(crate) fn invalidate_entity_ids(&mut self) {
+        self.entity_check_version = -1;
     }
 }

@@ -9,8 +9,20 @@ pub fn is_manual_target(k: TargetKind) -> bool {
     use TargetKind::*;
     matches!(
         k,
-        OwnUnit | EnemyUnit | AnyUnit | OwnUnitOrLeader | EnemyUnitOrLeader | AnyUnitOrLeader | OwnAmulet | EnemyAmulet
-            | AnyAmulet | OwnBoard | EnemyBoard | AnyBoard | OwnHand | OwnGraveyardCard
+        OwnUnit
+            | EnemyUnit
+            | AnyUnit
+            | OwnUnitOrLeader
+            | EnemyUnitOrLeader
+            | AnyUnitOrLeader
+            | OwnAmulet
+            | EnemyAmulet
+            | AnyAmulet
+            | OwnBoard
+            | EnemyBoard
+            | AnyBoard
+            | OwnHand
+            | OwnGraveyardCard
     )
 }
 
@@ -23,8 +35,16 @@ pub fn is_random_target(k: TargetKind) -> bool {
     use TargetKind::*;
     matches!(
         k,
-        RandomOwnUnit | RandomEnemyUnit | RandomAnyUnit | RandomEnemyUnitOrLeader | RandomAnyUnitOrLeader | RandomOwnBoard
-            | RandomEnemyBoard | RandomOwnHand | RandomEnemyHand | RandomOwnGraveyardCard
+        RandomOwnUnit
+            | RandomEnemyUnit
+            | RandomAnyUnit
+            | RandomEnemyUnitOrLeader
+            | RandomAnyUnitOrLeader
+            | RandomOwnBoard
+            | RandomEnemyBoard
+            | RandomOwnHand
+            | RandomEnemyHand
+            | RandomOwnGraveyardCard
     )
 }
 
@@ -32,8 +52,20 @@ pub fn is_all_target(k: TargetKind) -> bool {
     use TargetKind::*;
     matches!(
         k,
-        AllOwnUnits | AllEnemyUnits | AllEnemyUnitsAndLeader | AllUnits | AllOwnBoard | AllEnemyBoard | AllBoard
-            | AllOwnAmulets | AllEnemyAmulets | AllOwnEmblems | AllOwnHand | AllEnemyHand | AllOwnGraveyardCards | AllLeaders
+        AllOwnUnits
+            | AllEnemyUnits
+            | AllEnemyUnitsAndLeader
+            | AllUnits
+            | AllOwnBoard
+            | AllEnemyBoard
+            | AllBoard
+            | AllOwnAmulets
+            | AllEnemyAmulets
+            | AllOwnEmblems
+            | AllOwnHand
+            | AllEnemyHand
+            | AllOwnGraveyardCards
+            | AllLeaders
     )
 }
 
@@ -50,9 +82,23 @@ fn effect_unit_only(kind: EffectKind) -> bool {
     use EffectKind::*;
     matches!(
         kind,
-        DamageUnit | SummonCopy | SummonFromHand | GrantTurnEndDestroy | BuffUnit | AddKeyword | AddRandomKeywords
-            | GrantLastWords | GrantEffectDestroyImmunity | RemoveKeyword | SetStats | TransformBoardFromRandomOwnDeck
-            | EvolveUnit | SuperEvolveUnit | AddAttackRestriction | RemoveAttackRestriction | AddTargetingRestriction
+        DamageUnit
+            | SummonCopy
+            | SummonFromHand
+            | GrantTurnEndDestroy
+            | BuffUnit
+            | AddKeyword
+            | AddRandomKeywords
+            | GrantLastWords
+            | GrantEffectDestroyImmunity
+            | RemoveKeyword
+            | SetStats
+            | TransformBoardFromRandomOwnDeck
+            | EvolveUnit
+            | SuperEvolveUnit
+            | AddAttackRestriction
+            | RemoveAttackRestriction
+            | AddTargetingRestriction
             | RemoveTargetingRestriction
     )
 }
@@ -99,7 +145,12 @@ pub fn graveyard_candidates<'a>(op: &Op, controller: i64, players: &'a [PlayerSt
 }
 
 /// Returns (hand_owner, indices into that hand).
-pub fn hand_candidates(op: &Op, controller: i64, players: &[PlayerState], source_entity_id: Option<i64>) -> (i64, Vec<usize>) {
+pub fn hand_candidates(
+    op: &Op,
+    controller: i64,
+    players: &[PlayerState],
+    source_entity_id: Option<i64>,
+) -> (i64, Vec<usize>) {
     let owner = if matches!(op.target, TargetKind::RandomEnemyHand | TargetKind::AllEnemyHand) {
         1 - controller
     } else {
@@ -108,13 +159,16 @@ pub fn hand_candidates(op: &Op, controller: i64, players: &[PlayerState], source
     let hand = &players[owner as usize].hand;
     let unit_only = matches!(
         op.kind,
-        EffectKind::AddKeyword | EffectKind::GrantLastWords | EffectKind::GrantEffectDestroyImmunity | EffectKind::SummonFromHand
+        EffectKind::AddKeyword
+            | EffectKind::GrantLastWords
+            | EffectKind::GrantEffectDestroyImmunity
+            | EffectKind::SummonFromHand
     );
     let mut idx: Vec<usize> = hand
         .iter()
         .enumerate()
-        .filter(|(_, c)| source_entity_id.map_or(true, |s| c.entity_id != s))
-        .filter(|(_, c)| op.hand_filter.as_ref().map_or(true, |f| hand_filter_matches_hand(f, c)))
+        .filter(|(_, c)| source_entity_id != Some(c.entity_id))
+        .filter(|(_, c)| op.hand_filter.as_ref().is_none_or(|f| hand_filter_matches_hand(f, c)))
         .filter(|(_, c)| !unit_only || c.definition.is_follower)
         .map(|(i, _)| i)
         .collect();
@@ -127,11 +181,14 @@ pub fn hand_candidates(op: &Op, controller: i64, players: &[PlayerState], source
 
 fn is_unselectable_by_enemy_effects(e: &BoardCard, controller: i64, players: &[PlayerState]) -> bool {
     let protected = match e {
-        BoardCard::Unit(u) => u.cannot_be_enemy_targeted(),
+        BoardCard::Unit(u) => u.ambush_active || u.cannot_be_enemy_targeted(),
+        // A Crystallize mode has its own text. The follower's Aura
+        // (Worshipful Crusader) is not a keyword of that amulet.
         BoardCard::Amulet(a) => {
-            a.definition.has_ability(AbilityKeyword::EarthSigil)
-                || a.definition.has_ability(AbilityKeyword::Clue)
-                || a.definition.has_ability(AbilityKeyword::Aura)
+            a.definition.is_amulet
+                && (a.definition.has_ability(AbilityKeyword::EarthSigil)
+                    || a.definition.has_ability(AbilityKeyword::Clue)
+                    || a.definition.has_ability(AbilityKeyword::Aura))
         }
     };
     if !protected {
@@ -146,10 +203,7 @@ fn is_unselectable_by_enemy_effects(e: &BoardCard, controller: i64, players: &[P
 }
 
 pub fn enemy_has_forced_ability_target(controller: i64, players: &[PlayerState]) -> bool {
-    players[(1 - controller) as usize]
-        .board
-        .iter()
-        .any(|e| e.as_unit().map_or(false, |u| u.forces_enemy_ability_target()))
+    players[(1 - controller) as usize].board.iter().any(|e| e.as_unit().is_some_and(|u| u.forces_enemy_ability_target()))
 }
 
 /// `target_candidates`: returns entity ids in candidate order.
@@ -173,9 +227,12 @@ pub fn target_candidates(op: &Op, controller: i64, players: &[PlayerState], sour
     let enemy = &players[(1 - controller) as usize].board;
     let mut cands: Vec<&BoardCard> = match op.target {
         OwnUnit | OwnUnitOrLeader | RandomOwnUnit | AllOwnUnits => units(own),
-        EnemyUnit | EnemyUnitOrLeader | RandomEnemyUnit | RandomEnemyUnitOrLeader | AllEnemyUnits | AllEnemyUnitsAndLeader => {
-            units(enemy)
-        }
+        EnemyUnit
+        | EnemyUnitOrLeader
+        | RandomEnemyUnit
+        | RandomEnemyUnitOrLeader
+        | AllEnemyUnits
+        | AllEnemyUnitsAndLeader => units(enemy),
         AnyUnit | AnyUnitOrLeader | RandomAnyUnit | RandomAnyUnitOrLeader | AllUnits => cat(units(own), units(enemy)),
         OwnAmulet | AllOwnAmulets => amulets(own),
         EnemyAmulet | AllEnemyAmulets => amulets(enemy),
@@ -200,10 +257,10 @@ pub fn target_candidates(op: &Op, controller: i64, players: &[PlayerState], sour
             cands = enemy
                 .iter()
                 .filter(|e| {
-                    e.as_unit().map_or(false, |u| u.forces_enemy_ability_target())
+                    e.as_unit().is_some_and(|u| u.forces_enemy_ability_target())
                         && effect_compatible(e, op.kind)
-                        && op.board_filter.as_ref().map_or(true, |f| board_filter_matches_entity(f, e))
-                        && (!op.exclude_source || source_entity_id.map_or(true, |s| e.entity_id() != s))
+                        && op.board_filter.as_ref().is_none_or(|f| board_filter_matches_entity(f, e))
+                        && (!op.exclude_source || source_entity_id.is_none_or(|s| e.entity_id() != s))
                         && !is_unselectable_by_enemy_effects(e, controller, players)
                 })
                 .collect();
@@ -215,7 +272,7 @@ pub fn target_candidates(op: &Op, controller: i64, players: &[PlayerState], sour
 
 /// Keep every candidate tied at the requested extreme; `leftmost` keeps the
 /// first `count` candidates in board order.
-pub fn apply_candidate_extreme<'a>(c: Vec<&'a BoardCard>, extreme: Option<CandidateExtreme>, count: i64) -> Vec<&'a BoardCard> {
+pub fn apply_candidate_extreme(c: Vec<&BoardCard>, extreme: Option<CandidateExtreme>, count: i64) -> Vec<&BoardCard> {
     let ex = match extreme {
         None => return c,
         Some(e) => e,

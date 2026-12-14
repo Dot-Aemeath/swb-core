@@ -1,3 +1,5 @@
+#![cfg(feature = "environment")]
+
 //! The rule bundle under `data/` is the engine's own source of truth: these
 //! tests check it loads, agrees with the catalog and fixture decks, and that
 //! random legal play over the trainable pool runs to completion deterministically.
@@ -25,6 +27,26 @@ fn bundle() -> &'static swb_core::bundle::Bundle {
 }
 
 #[test]
+fn rule_identity_matches_the_canonical_payload() {
+    let mut doc = json("bundle.json");
+    let payload = doc.as_object_mut().unwrap();
+    for key in ["format", "upstream", "upstream_commit", "rules_sha256"] {
+        payload.remove(key);
+    }
+    let bytes = serde_json::to_vec(payload).unwrap();
+    assert_eq!(swb_core::obs_v4::sha256_hex(&bytes), bundle().rules_sha256);
+}
+
+#[test]
+fn cached_bundle_does_not_masquerade_as_another_file() {
+    let b = bundle();
+    let alias = load_bundle(&format!("{DATA}/./bundle.json")).unwrap();
+    assert!(std::ptr::eq(b, alias));
+    assert!(load_bundle(&format!("{DATA}/catalog.json")).is_err());
+    assert!(std::ptr::eq(b, bundle()));
+}
+
+#[test]
 fn load_bundle_and_catalog() {
     let b = bundle();
     assert_eq!(b.cards.len(), 982);
@@ -33,8 +55,8 @@ fn load_bundle_and_catalog() {
     let collectible: HashSet<i64> = ids(&catalog["collectible"]).into_iter().collect();
     let in_bundle: HashSet<i64> = b.cards.iter().filter(|c| c.is_collectible).map(|c| c.card_id).collect();
     assert_eq!(collectible, in_bundle, "catalog.collectible must list every collectible bundle card");
-    let excluded: HashSet<i64> = catalog["exclusions"].as_array().unwrap().iter()
-        .map(|e| e["card_id"].as_i64().unwrap()).collect();
+    let excluded: HashSet<i64> =
+        catalog["exclusions"].as_array().unwrap().iter().map(|e| e["card_id"].as_i64().unwrap()).collect();
     let trainable: HashSet<i64> = ids(&catalog["trainable"]).into_iter().collect();
     assert_eq!(trainable, &collectible - &excluded);
     for deck in json("decks/fixtures.json").as_array().unwrap() {

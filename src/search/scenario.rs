@@ -9,11 +9,11 @@
 use serde::Deserialize;
 
 use crate::bundle::{bundle, Card};
-use crate::env::{Env, CHOICE_OFFSET};
-use crate::kw::Rt;
+use crate::engine::Engine;
+use crate::env::Env;
 use crate::state::*;
 
-use super::plan::legal;
+use super::live::{make_unit, LiveUnit};
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct UnitSpec {
@@ -21,12 +21,15 @@ pub struct UnitSpec {
     pub card: Option<i64>,
     pub atk: i64,
     pub hp: i64,
+    /// False models a fresh summon. Storm, Rush and evolution still apply.
     #[serde(default = "yes")]
     pub can_attack: bool,
     #[serde(default)]
     pub kw: Vec<String>,
     #[serde(default)]
     pub evolved: bool,
+    #[serde(default)]
+    pub super_evolved: bool,
 }
 
 fn yes() -> bool {
@@ -79,10 +82,13 @@ fn vanilla_for(class_id: i64) -> Result<Card, String> {
     let mut best: Option<Card> = None;
     for &id in &b.vanilla_card_ids {
         if let Some(c) = b.card(id) {
-            if c.is_follower && (c.class_id == class_id || c.class_id == 0) {
-                if best.map_or(true, |x| (x.class_id != class_id && c.class_id == class_id) || c.card_id < x.card_id && x.class_id == c.class_id) {
-                    best = Some(c);
-                }
+            if c.is_follower
+                && (c.class_id == class_id || c.class_id == 0)
+                && best.is_none_or(|x| {
+                    (x.class_id != class_id && c.class_id == class_id) || c.card_id < x.card_id && x.class_id == c.class_id
+                })
+            {
+                best = Some(c);
             }
         }
     }
@@ -98,52 +104,35 @@ fn card(id: i64) -> Result<Card, String> {
 }
 
 fn apply_side(env: &mut Env, pi: i64, s: &SideSpec) -> Result<(), String> {
+    super::live::check_zone_sizes(s.hand.len(), s.board.len())?;
     let body = vanilla_for(s.class_id)?;
     let hand: Vec<Card> = s.hand.iter().map(|&i| card(i)).collect::<Result<_, _>>()?;
-    let deck: Vec<Card> = if s.deck.is_empty() { filler_deck(s.class_id)?[..20].to_vec() } else { s.deck.iter().map(|&i| card(i)).collect::<Result<_, _>>()? };
+    let deck: Vec<Card> = if s.deck.is_empty() {
+        filler_deck(s.class_id)?[..20].to_vec()
+    } else {
+        s.deck.iter().map(|&i| card(i)).collect::<Result<_, _>>()?
+    };
     let mut new_hand = vec![];
     for c in hand {
         let eid = env.core.state.allocate_entity_id();
-        new_hand.push(HandCard::new(c, eid));
+        new_hand.push(Engine::make_hand_card(c, eid, CardOrigin::Deck, None, &[]));
     }
     let mut new_board = vec![];
     for u in &s.board {
-        let c = match u.card {
-            Some(id) => card(id)?,
-            None => body,
+        let unit = LiveUnit {
+            card: u.card.unwrap_or(body.card_id),
+            atk: u.atk,
+            hp: u.hp,
+            summoned_this_turn: !u.can_attack,
+            evolved: u.evolved,
+            super_evolved: u.super_evolved,
+            kw: u.kw.clone(),
+            ..Default::default()
         };
-        let eid = env.core.state.allocate_entity_id();
-        let oid = env.core.new_oid();
-        let mut unit = Unit::summon(c, eid, CardOrigin::Deck, None).with_oid(oid);
-        unit.attack = u.atk;
-        unit.base_attack = u.atk;
-        unit.health = u.hp;
-        unit.max_health = u.hp;
-        unit.base_health = u.hp;
-        unit.summoned_this_turn = !u.can_attack;
-        unit.can_attack = u.can_attack;
-        unit.rush_only = false;
-        unit.attacks_remaining = 1;
-        unit.evolved = u.evolved;
-        for k in &u.kw {
-            let rt = Rt::from_name_normalized(k).ok_or_else(|| format!("unknown keyword {k}"))?;
-            unit.permanent_keywords |= rt.bit();
-            match rt {
-                Rt::Barrier => unit.barrier_charges = 1,
-                Rt::Ambush => unit.ambush_active = true,
-                Rt::Rush if !u.can_attack => {
-                    unit.can_attack = true;
-                    unit.rush_only = true;
-                }
-                Rt::Storm if !u.can_attack => unit.can_attack = true,
-                _ => {}
-            }
-        }
-        new_board.push(BoardCard::Unit(unit));
+        new_board.push(make_unit(env, &unit)?);
     }
     let p = env.core.pm(pi);
     p.hand = new_hand;
-    p.hand_entity_ids = p.hand.iter().map(|c| c.entity_id).collect();
     p.board = new_board;
     p.deck = deck.into_iter().map(DeckEntry::plain).collect();
     p.health = s.hp;
@@ -165,27 +154,14 @@ pub fn build(spec: &ScenarioSpec) -> Result<Env, String> {
     let deck_a = filler_deck(spec.me.class_id)?;
     let deck_b = filler_deck(spec.opp.class_id)?;
     let mut env = Env::new(deck_a, spec.me.class_id, deck_b, spec.opp.class_id, spec.seed);
-    env.core.cfg.starting_player = Some(0);
-    env.reset(spec.seed).map_err(|e| format!("{e:?}"))?;
-    for _ in 0..4 {
-        if env.core.state.phase != Phase::Mulligan {
-            break;
-        }
-        let acts = legal(&mut env);
-        let keep = CHOICE_OFFSET as u16;
-        let a = if acts.contains(&keep) { keep } else { *acts.first().ok_or("no mulligan action")? };
-        env.step(a as usize).map_err(|e| format!("{e:?}"))?;
-    }
+    super::live::prepare_position(&mut env, spec.seed, 0, spec.turn)?;
     let half = (spec.turn + 1) / 2;
-    env.core.state.turn = spec.turn;
-    env.core.state.active_player = 0;
-    env.core.state.phase = Phase::Main;
-    env.core.state.pending_choice = None;
     let mut me = spec.me.clone();
     me.turns_started = me.turns_started.or(Some(half));
     let mut opp = spec.opp.clone();
     opp.turns_started = opp.turns_started.or(Some(half));
     apply_side(&mut env, 0, &me)?;
     apply_side(&mut env, 1, &opp)?;
-    Ok(env.clone())
+    env.invalidate_decision();
+    Ok(env)
 }

@@ -83,15 +83,39 @@ pub struct CardDef {
     pub is_spell: bool,
     /// Dense index in `Bundle::cards`.
     pub index: u32,
+    /// Index of the first printing with this name. Never a presentation ID.
+    pub(crate) name_index: u32,
     pub has_listeners: bool,
     listener_event_words: [u64; LISTENER_EVENT_WORDS],
-    pub sb_reduction: i64,
-    pub cannot_play: bool,
+    pub(crate) passive: passives::Passives,
+    pub(crate) flags: RuleFlags,
 }
 
 const LISTENER_EVENT_WORDS: usize = EventType::ALL.len().div_ceil(64);
 
 pub type Card = &'static CardDef;
+
+/// References in the card text (e.g. granting Bane to a puppet) do not
+/// make the referenced ability an intrinsic ability of the card.
+pub fn ability_value_in(def: Card, keyword: &str) -> bool {
+    let Some(k) = crate::kw::ability_from_name(keyword) else { return false };
+    def.has_intrinsic_ability(k)
+}
+
+/// Dense identity used by public evidence. Two reserved codes distinguish
+/// absence from an unrecognized card. Feature vocabularies may be smaller.
+pub(crate) const PUBLIC_CARD_OFFSET: u32 = 2;
+impl CardDef {
+    #[inline]
+    pub fn public_token(&self) -> u16 {
+        (self.index + PUBLIC_CARD_OFFSET) as u16
+    }
+}
+
+mod index;
+mod passives;
+mod validate;
+pub(crate) use index::RuleFlags;
 
 impl CardDef {
     #[inline]
@@ -116,6 +140,7 @@ impl CardDef {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawCard {
     card_id: i64,
     card_set_id: i64,
@@ -137,6 +162,7 @@ struct RawCard {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawRule {
     card_id: i64,
     trigger: Trigger,
@@ -144,8 +170,11 @@ struct RawRule {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawBundle {
     format: String,
+    #[serde(default, rename = "upstream")]
+    _upstream: Option<serde::de::IgnoredAny>,
     upstream_commit: String,
     rules_sha256: String,
     cards: Vec<RawCard>,
@@ -168,6 +197,8 @@ pub struct Bundle {
     pub format: String,
     pub upstream_commit: String,
     pub rules_sha256: String,
+    /// Digest of the exact file read into this process, including metadata.
+    pub source_sha256: String,
     pub cards: Vec<CardDef>,
     pub card_index: HashMap<i64, u32>,
     /// `RuleBook._rules`, in insertion order per (card, trigger).
@@ -190,148 +221,8 @@ pub struct Bundle {
     empty: Ops,
 }
 
-static BUNDLE: OnceLock<Bundle> = OnceLock::new();
-
-pub fn bundle() -> &'static Bundle {
-    BUNDLE.get().expect("swb-core bundle not loaded; call load_bundle(path) first")
-}
-
-pub fn is_loaded() -> bool {
-    BUNDLE.get().is_some()
-}
-
-pub fn load_bundle(path: &str) -> Result<&'static Bundle, String> {
-    if let Some(b) = BUNDLE.get() {
-        return Ok(b);
-    }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    let raw: RawBundle = serde_json::from_str(&text).map_err(|e| format!("parse {path}: {e}"))?;
-    let b = build(raw)?;
-    let _ = BUNDLE.set(b);
-    Ok(bundle())
-}
-
-fn build(raw: RawBundle) -> Result<Bundle, String> {
-    if raw.format != "swb-core-bundle/1" {
-        return Err(format!("unsupported bundle format {}", raw.format));
-    }
-    let mut cards = Vec::with_capacity(raw.cards.len());
-    let mut card_index = HashMap::default();
-    for (i, c) in raw.cards.into_iter().enumerate() {
-        let mut abilities = 0u64;
-        for a in &c.abilities {
-            let k = AbilityKeyword::from_str_opt(a).ok_or_else(|| format!("unknown ability {a}"))?;
-            abilities |= k.bit();
-        }
-        let mut orig: Vec<&'static str> = c
-            .keywords
-            .iter()
-            .map(|k| -> &'static str {
-                let n = kw::normalize_name(k);
-                Box::leak(n.to_string().into_boxed_str())
-            })
-            .collect();
-        orig.sort();
-        orig.dedup();
-        let mut orig_rt: RtMask = 0;
-        for k in &orig {
-            if let Some(rt) = Rt::from_str_opt(k) {
-                orig_rt |= rt.bit();
-            }
-        }
-        card_index.insert(c.card_id, i as u32);
-        cards.push(CardDef {
-            is_follower: &*c.card_type == "随从",
-            is_amulet: &*c.card_type == "护符",
-            is_spell: &*c.card_type == "法术",
-            card_id: c.card_id,
-            card_set_id: c.card_set_id,
-            class_id: c.class_id,
-            class_name: c.class_name,
-            name: c.name,
-            cost: c.cost,
-            card_type: c.card_type,
-            attack: c.attack,
-            life: c.life,
-            keywords: c.keywords,
-            support_level: c.support_level,
-            is_collectible: c.is_collectible,
-            fanfare_effects: c.fanfare_effects,
-            ability_keywords: c.ability_keywords,
-            tribe_id: c.tribe_id,
-            tribe_name: c.tribe_name,
-            abilities,
-            orig_kw: orig,
-            orig_rt,
-            index: i as u32,
-            has_listeners: false,
-            listener_event_words: [0; LISTENER_EVENT_WORDS],
-            sb_reduction: 0,
-            cannot_play: false,
-        });
-    }
-    let mut rules = HashMap::default();
-    for r in raw.rules {
-        rules.insert((r.card_id, r.trigger), r.operations);
-    }
-    let mut emblem_defs = HashMap::default();
-    let mut emblem_order = Vec::new();
-    for (k, v) in raw.emblem_defs {
-        let key: Str = Str::leak(&k);
-        emblem_order.push(key.clone());
-        emblem_defs.insert(key, &*Box::leak(Box::new(v)));
-    }
-    let mut b = Bundle {
-        format: raw.format,
-        upstream_commit: raw.upstream_commit,
-        rules_sha256: raw.rules_sha256,
-        cards,
-        card_index,
-        rules,
-        countdowns: raw.countdowns.into_iter().collect(),
-        passives: raw.passives.into_iter().collect(),
-        play_modes: raw.play_modes.into_iter().collect(),
-        emblem_defs,
-        emblem_order,
-        fusion_defs: raw.fusion_defs.into_iter().collect(),
-        invocation_defs: raw.invocation_defs.into_iter().collect(),
-        activation_defs: raw.activation_defs.into_iter().collect(),
-        faith_defs: raw.faith_defs.into_iter().map(|(k, v)| (k, &*Box::leak(Box::new(v)))).collect(),
-        union_burst_defs: raw.union_burst_defs.into_iter().collect(),
-        listener_defs: raw
-            .listener_defs
-            .into_iter()
-            .map(|(k, v)| (k, v.into_iter().map(|d| &*Box::leak(Box::new(d))).collect()))
-            .collect(),
-        listener_events: [false; EventType::ALL.len()],
-        intrinsic_keyword_defs: raw
-            .intrinsic_keyword_defs
-            .into_iter()
-            .map(|(k, v)| (k, v.into_iter().map(|s| Str::leak(&s)).collect()))
-            .collect(),
-        vanilla_card_ids: raw.vanilla_card_ids,
-        empty: crate::types::empty_ops(),
-    };
-    for d in b.listener_defs.values().flatten() {
-        b.listener_events[d.event as usize] = true;
-    }
-    for i in 0..b.cards.len() {
-        let cid = b.cards[i].card_id;
-        let mut listener_event_words = [0; LISTENER_EVENT_WORDS];
-        for d in b.listeners_for(cid) {
-            let event = d.event as usize;
-            listener_event_words[event / 64] |= 1 << (event % 64);
-        }
-        let sb = b.spellboost_cost_reduction(cid);
-        let cp = b.cannot_be_played(cid);
-        let c = &mut b.cards[i];
-        c.has_listeners = listener_event_words.iter().any(|&word| word != 0);
-        c.listener_event_words = listener_event_words;
-        c.sb_reduction = sb;
-        c.cannot_play = cp;
-    }
-    Ok(b)
-}
+mod load;
+pub use load::{bundle, inspect_bundle, is_loaded, load_bundle, BundleReport};
 
 impl Bundle {
     pub fn card(&'static self, card_id: i64) -> Option<Card> {
@@ -341,7 +232,7 @@ impl Bundle {
         self.rules.get(&(card_id, trigger)).unwrap_or(&self.empty)
     }
     pub fn has_rule(&self, card_id: i64, trigger: Trigger) -> bool {
-        self.rules.get(&(card_id, trigger)).map_or(false, |o| !o.is_empty())
+        self.rules.get(&(card_id, trigger)).is_some_and(|o| !o.is_empty())
     }
     pub fn countdown_for(&self, card_id: i64) -> Option<i64> {
         self.countdowns.get(&card_id).copied()
@@ -376,57 +267,7 @@ impl Bundle {
     pub fn intrinsic_keywords_for(&self, card_id: i64) -> &[Str] {
         self.intrinsic_keyword_defs.get(&card_id).map_or(&[], |v| v.as_slice())
     }
-    fn passives_for(&self, card_id: i64) -> &[CardPassive] {
+    pub(crate) fn passives_for(&self, card_id: i64) -> &[CardPassive] {
         self.passives.get(&card_id).map_or(&[], |v| v.as_slice())
-    }
-    pub fn spellboost_cost_reduction(&self, card_id: i64) -> i64 {
-        self.passives_for(card_id)
-            .iter()
-            .find(|p| &*p.kind == "spellboost_cost_reduction")
-            .map_or(0, |p| p.amount)
-    }
-    pub fn attacks_per_turn(&self, card_id: i64) -> i64 {
-        self.passives_for(card_id)
-            .iter()
-            .filter(|p| &*p.kind == "attacks_per_turn")
-            .map(|p| p.amount)
-            .max()
-            .unwrap_or(1)
-    }
-    fn has_passive(&self, card_id: i64, kind: &str) -> bool {
-        self.passives_for(card_id).iter().any(|p| &*p.kind == kind)
-    }
-    pub fn cannot_be_played(&self, card_id: i64) -> bool {
-        self.has_passive(card_id, "cannot_be_played")
-    }
-    pub fn banish_on_leave(&self, card_id: i64) -> bool {
-        self.has_passive(card_id, "banish_on_leave")
-    }
-    pub fn cannot_be_destroyed_by_effects(&self, card_id: i64) -> bool {
-        self.has_passive(card_id, "cannot_be_destroyed_by_effects")
-    }
-    pub fn incoming_damage_replacement(&self, card_id: i64) -> Option<(i64, i64)> {
-        self.passives_for(card_id)
-            .iter()
-            .find(|p| &*p.kind == "incoming_damage_replacement")
-            .map(|p| (p.threshold.expect("incoming_damage_replacement passive lacks threshold"), p.amount))
-    }
-    pub fn forces_enemy_ability_target(&self, card_id: i64) -> bool {
-        self.has_passive(card_id, "forces_enemy_ability_target")
-    }
-    pub fn ignores_ward(&self, card_id: i64) -> bool {
-        self.has_passive(card_id, "ignores_ward")
-    }
-    /// `non_intrinsic_keywords` as runtime mask (values are runtime keywords).
-    pub fn non_intrinsic_keywords(&self, card_id: i64) -> Vec<Str> {
-        let mut v: Vec<Str> = self
-            .passives_for(card_id)
-            .iter()
-            .filter(|p| &*p.kind == "non_intrinsic_keyword")
-            .filter_map(|p| p.keyword.clone())
-            .collect();
-        v.sort();
-        v.dedup();
-        v
     }
 }

@@ -42,6 +42,7 @@ pub struct GameResult {
 #[derive(Default, Clone)]
 pub struct TurnMemory {
     turn: (i64, i64),
+    current: Option<(u64, u64)>,
     keys: std::collections::HashSet<u64>,
 }
 
@@ -49,14 +50,22 @@ impl TurnMemory {
     /// Records the current position; returns the earlier ones of this turn.
     pub fn visit(&mut self, env: &Env) -> std::collections::HashSet<u64> {
         let me = env.decision_player();
-        let turn = (env.core.turn(), env.core.state.active_player);
-        if turn != self.turn {
-            self.turn = turn;
-            self.keys.clear();
+        let turn = (env.core.turn(), env.core.state.active_player());
+        let id = env.decision_id();
+        if let Some((prior, key)) = self.current {
+            if id == prior && turn == self.turn {
+                return self.keys.clone();
+            }
+            if turn == self.turn && env.previous_decision.map(|x| x.0) == Some(prior) {
+                self.keys.insert(key);
+            } else {
+                // Same turn number in a different game or search branch.
+                self.keys.clear();
+            }
         }
-        let earlier = self.keys.clone();
-        self.keys.insert(public_key(env, me));
-        earlier
+        self.turn = turn;
+        self.current = Some((id, public_key(env, me)));
+        self.keys.clone()
     }
 }
 
@@ -85,6 +94,10 @@ pub fn play(spec: &GameSpec, sides: [&Side; 2]) -> GameResult {
     let mut memory = [TurnMemory::default(), TurnMemory::default()];
     let mut lines = [LineCache::default(), LineCache::default()];
     while !(env.core.terminated() || env.truncated) {
+        if sides.iter().any(|side| side.ev.cancelled()) {
+            r.error = Some("evaluation cancelled".into());
+            break;
+        }
         let seat = env.decision_player() as usize;
         let side = sides[seat];
         let visited = memory[seat].visit(&env);
@@ -98,6 +111,14 @@ pub fn play(spec: &GameSpec, sides: [&Side; 2]) -> GameResult {
             }
             None => {
                 let an = analyze_with(&mut env, &side.cfg, &side.belief, side.ev.as_ref(), k ^ seat as u64, &visited);
+                if side.ev.cancelled() {
+                    r.error = Some("evaluation cancelled".into());
+                    break;
+                }
+                if let Some(e) = an.error() {
+                    r.error = Some(e.to_string());
+                    break;
+                }
                 r.lethal_worlds[seat] += an.lethal_worlds as u64;
                 if an.all_lethal {
                     lines[seat].store(&env, &an.line, an.action);
@@ -114,32 +135,46 @@ pub fn play(spec: &GameSpec, sides: [&Side; 2]) -> GameResult {
             break;
         }
     }
-    r.winner = env.core.state.winner;
+    r.winner = env.core.state.winner();
     r.truncated = env.truncated;
     r.turns = env.core.turn();
     r
 }
 
-pub fn play_many(specs: &[GameSpec], sides: [&Side; 2], threads: usize) -> Vec<GameResult> {
-    let threads = threads.max(1).min(specs.len().max(1));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut out: Vec<Option<GameResult>> = vec![None; specs.len()];
-    let slots: Vec<std::sync::Mutex<&mut Option<GameResult>>> = out.iter_mut().map(std::sync::Mutex::new).collect();
-    std::thread::scope(|sc| {
-        for _ in 0..threads {
-            sc.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if i >= specs.len() {
-                    break;
-                }
-                let res = crate::env::guard(|| play(&specs[i], sides)).unwrap_or_else(|e| GameResult {
-                    error: Some(format!("panic: {e:?}")),
-                    ..Default::default()
-                });
-                **slots[i].lock().unwrap() = Some(res);
-            });
+/// A game has one writer. Ordered, single-assignment slots avoid a mutex,
+/// sorting large results, or coupling a failed game to the rest of the job.
+/// The calling thread also participates, even when no worker can be spawned.
+pub(super) fn run_games<T: Send + Sync>(n: usize, threads: usize, play: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    };
+
+    let threads = threads.min(n);
+    if threads <= 1 {
+        return (0..n).map(play).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let slots: Vec<OnceLock<T>> = (0..n).map(|_| OnceLock::new()).collect();
+    let worker = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some(slot) = slots.get(i) else { break };
+        slot.get_or_init(|| play(i));
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            if std::thread::Builder::new().spawn_scoped(scope, worker).is_err() {
+                break;
+            }
         }
+        worker();
     });
-    drop(slots);
-    out.into_iter().map(|r| r.unwrap_or_default()).collect()
+    slots.into_iter().enumerate().map(|(i, s)| s.into_inner().unwrap_or_else(|| play(i))).collect()
+}
+
+pub fn play_many(specs: &[GameSpec], sides: [&Side; 2], threads: usize) -> Vec<GameResult> {
+    run_games(specs.len(), threads, |i| {
+        crate::env::guard(|| play(&specs[i], sides))
+            .unwrap_or_else(|e| GameResult { error: Some(format!("panic: {e:?}")), ..Default::default() })
+    })
 }

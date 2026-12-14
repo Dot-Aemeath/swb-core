@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.pyd binary
+*.so binary
+data/*.json text eol=lf
+data/decks/*.json text eol=lf

@@ -1,7 +1,4 @@
-//! Keyword interning and the upstream `abilities.py` name tables.
-
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+//! Runtime keywords and the upstream `abilities.py` name tables.
 
 use crate::str_enum;
 
@@ -106,43 +103,22 @@ impl Rt {
 pub type RtMask = u16;
 
 pub fn rt_names_sorted(mask: RtMask) -> Vec<&'static str> {
-    let mut v: Vec<&'static str> = Rt::ALL
-        .iter()
-        .filter(|k| mask & k.bit() != 0)
-        .map(|k| k.as_str())
-        .collect();
+    let mut v: Vec<&'static str> = Rt::ALL.iter().filter(|k| mask & k.bit() != 0).map(|k| k.as_str()).collect();
     v.sort();
     v
 }
 
-/// Interned keyword string id (any string, normalized or not).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Kw(pub u16);
-
-struct Interner {
-    names: Vec<&'static str>,
-    ids: HashMap<&'static str, u16>,
-}
-
-fn interner() -> &'static Mutex<Interner> {
-    static I: OnceLock<Mutex<Interner>> = OnceLock::new();
-    I.get_or_init(|| Mutex::new(Interner { names: Vec::new(), ids: HashMap::new() }))
-}
+/// Free-form diagnostic keywords need no process-global index. Runtime
+/// gameplay uses the closed enums above.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Kw(std::sync::Arc<str>);
 
 impl Kw {
     pub fn intern(name: &str) -> Kw {
-        let mut g = interner().lock().unwrap();
-        if let Some(&id) = g.ids.get(name) {
-            return Kw(id);
-        }
-        let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
-        let id = g.names.len() as u16;
-        g.names.push(leaked);
-        g.ids.insert(leaked, id);
-        Kw(id)
+        Kw(name.into())
     }
-    pub fn name(self) -> &'static str {
-        interner().lock().unwrap().names[self.0 as usize]
+    pub fn name(&self) -> &str {
+        &self.0
     }
 }
 

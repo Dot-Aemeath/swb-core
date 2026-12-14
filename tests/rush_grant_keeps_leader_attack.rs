@@ -11,7 +11,7 @@ fn engine() -> Engine {
     let mammoth = b.card(MAMMOTH).unwrap();
     let cfg = GameConfig { starting_player: Some(0), enable_mulligan: false, ..GameConfig::official() };
     let mut e = Engine::new(vec![mammoth; 40], vec![mammoth; 40], 0, 0, 11, cfg);
-    e.reset(Some(11));
+    e.reset(Some(11)).unwrap();
     assert_eq!(e.current_player(), 0);
     e
 }
@@ -36,46 +36,42 @@ fn activate_guild_on(e: &mut Engine, target: i64) {
     let aid = e.state.allocate_entity_id();
     let oid = e.new_oid();
     e.pm(0).board.push(BoardCard::Amulet(Amulet::new(b.card(GUILD).unwrap(), aid, CardOrigin::Deck).with_oid(oid)));
-    e.apply(&Command::ActivateAmulet { player_index: 0, amulet_id: aid });
+    e.apply(&Command::ActivateAmulet { player_index: 0, amulet_id: aid }).unwrap();
     let mut n = 0;
-    while let Some(req) = e.state.pending_choice.as_ref() {
+    while let Some(req) = e.state.pending_choice() {
         assert!(n < 4, "choices failed to settle");
         let opt = req.options.iter().find(|o| o.entity_id == Some(target)).unwrap_or(&req.options[0]);
         let c = Command::Choose { player_index: req.player_index, option_id: opt.option_id.clone() };
-        e.apply(&c);
+        e.apply(&c).unwrap();
         n += 1;
     }
-    assert!(e.find_unit(target).has_rt(Rt::Rush), "guild must grant Rush to the chosen follower");
+    assert!(e.find_unit(target).unwrap().has_rt(Rt::Rush), "guild must grant Rush to the chosen follower");
 }
 
 #[test]
 fn granting_rush_to_old_follower_keeps_leader_attack() {
     let mut e = engine();
     let uid = push_unit(&mut e, true);
-    assert!(e.find_unit(uid).can_attack_leader());
+    assert!(e.find_unit(uid).unwrap().can_attack_leader());
     activate_guild_on(&mut e, uid);
-    let u = e.find_unit(uid);
+    let u = e.find_unit(uid).unwrap();
     assert!(!u.rush_only, "Rush must not restrict a follower that could already attack the leader");
     assert!(u.can_attack_leader());
     assert!(u.can_attack_units());
-    assert!(e
-        .legal_commands()
-        .contains(&Command::Attack { player_index: 0, attacker_id: uid, target_id: None }));
+    assert!(e.legal_commands().unwrap().contains(&Command::Attack { player_index: 0, attacker_id: uid, target_id: None }));
 }
 
 #[test]
 fn granting_rush_to_follower_that_entered_this_turn_is_followers_only() {
     let mut e = engine();
     let uid = push_unit(&mut e, false);
-    assert!(!e.find_unit(uid).can_attack);
+    assert!(!e.find_unit(uid).unwrap().can_attack);
     activate_guild_on(&mut e, uid);
-    let u = e.find_unit(uid);
+    let u = e.find_unit(uid).unwrap();
     assert!(u.can_attack_units());
     assert!(u.rush_only);
     assert!(!u.can_attack_leader());
-    assert!(!e
-        .legal_commands()
-        .contains(&Command::Attack { player_index: 0, attacker_id: uid, target_id: None }));
+    assert!(!e.legal_commands().unwrap().contains(&Command::Attack { player_index: 0, attacker_id: uid, target_id: None }));
 }
 
 #[test]
@@ -88,9 +84,12 @@ fn add_keyword_rush_state_transitions() {
     old.summoned_this_turn = false;
     old.can_attack = true;
     old.rush_only = false;
-    old.add_keyword(Rt::Rush, "until_end_of_turn", Some(0));
+    old.add_keyword(
+        Rt::Rush,
+        swb_core::state::ModifierLifetime::new(swb_core::types::ModifierDuration::UntilEndOfTurn, Some(0)).unwrap(),
+    );
     assert!(old.can_attack_leader());
-    old.expire_keywords("until_end_of_turn", 0);
+    old.expire_keywords(swb_core::types::ModifierDuration::UntilEndOfTurn, 0);
     assert!(old.can_attack_leader());
 
     // Old follower that already attacked: Rush restores nothing.
@@ -98,15 +97,15 @@ fn add_keyword_rush_state_transitions() {
     spent.summoned_this_turn = false;
     spent.can_attack = true;
     spent.consume_attack();
-    spent.add_keyword(Rt::Rush, "permanent", None);
+    spent.add_keyword(Rt::Rush, swb_core::state::ModifierLifetime::PERMANENT);
     assert!(!spent.can_attack && !spent.rush_only);
 
     // Fresh follower: Rush -> followers only; Storm then Rush -> leader allowed.
     let mut fresh = Unit::summon(mammoth, 3, CardOrigin::Deck, None);
-    fresh.add_keyword(Rt::Rush, "permanent", None);
+    fresh.add_keyword(Rt::Rush, swb_core::state::ModifierLifetime::PERMANENT);
     assert!(fresh.can_attack_units() && !fresh.can_attack_leader());
     let mut stormy = Unit::summon(mammoth, 4, CardOrigin::Deck, None);
-    stormy.add_keyword(Rt::Storm, "permanent", None);
-    stormy.add_keyword(Rt::Rush, "permanent", None);
+    stormy.add_keyword(Rt::Storm, swb_core::state::ModifierLifetime::PERMANENT);
+    stormy.add_keyword(Rt::Rush, swb_core::state::ModifierLifetime::PERMANENT);
     assert!(stormy.can_attack_leader());
 }

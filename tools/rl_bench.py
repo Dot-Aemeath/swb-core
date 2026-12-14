@@ -1,7 +1,7 @@
 """Training-path BatchEnv throughput benchmark.
 
 Uses the same random-legal-action workload described in the README:
-`step_rl_into` with obs_v3, oracle observations, and the anti-loop mask.
+`step_rl_into` or `step_rl_v4_into`, oracle observations and the anti-loop mask.
 
     python -B tools/rl_bench.py --envs 2048 --threads 16 --steps 1000
 """
@@ -21,15 +21,20 @@ CORE = Path(__file__).resolve().parents[1]
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--obs-format", choices=("v3", "v4"), default="v3")
     ap.add_argument("--envs", type=int, default=2048)
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--steps", type=int, default=1000)
     ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--memory", action="store_true", help="record process RSS outside timing (requires psutil)")
     ap.add_argument("--module-dir", type=Path, default=CORE / "python", help=argparse.SUPPRESS)
-    return ap.parse_args()
+    args = ap.parse_args()
+    if min(args.envs, args.threads, args.steps, args.repeat) <= 0:
+        ap.error("envs, threads, steps and repeat must be positive")
+    return args
 
 
-def run(envs: int, threads: int, steps: int, seed: int) -> dict:
+def run(envs: int, threads: int, steps: int, seed: int, obs_format: str = "v3", memory: bool = False) -> dict:
     import swb_core
 
     swb_core.load_bundle(str(CORE / "data" / "bundle.json"))
@@ -41,15 +46,31 @@ def run(envs: int, threads: int, steps: int, seed: int) -> dict:
         pairs.append((a["card_ids"], a["class_id"], b["card_ids"], b["class_id"]))
         seeds.append(i + 1)
 
+    usage = {}
+    if memory:
+        import psutil
+
+        process = psutil.Process()
+        usage["rss_before_batch"] = process.memory_info().rss
     env = swb_core.BatchEnv(pairs, seeds, threads)
     width = swb_core.ACTION_SIZE
-    obs = np.zeros(envs * swb_core.OBS_V3_SIZE, dtype=np.uint8)
-    oracle = np.zeros(envs * swb_core.ORACLE_OBS_SIZE, dtype=np.uint8)
+    if obs_format == "v4":
+        public, private = swb_core.OBS_V4_SIZE, swb_core.ORACLE_V4_SIZE
+        reset, step = env.reset_rl_v4_into, env.step_rl_v4_into
+    elif obs_format == "v3":
+        public, private = swb_core.OBS_V3_SIZE, swb_core.ORACLE_OBS_SIZE
+        reset, step = env.reset_rl_into, env.step_rl_into
+    else:
+        raise ValueError(f"invalid observation format {obs_format}")
+    obs = np.zeros(envs * public, dtype=np.uint8)
+    oracle = np.zeros(envs * private, dtype=np.uint8)
     mask = np.zeros(envs * width, dtype=np.uint8)
     rew = np.zeros(envs, dtype=np.float32)
     done = np.zeros(envs, dtype=np.uint8)
     dp = np.zeros(envs, dtype=np.uint8)
-    env.reset_rl_into(obs, oracle, mask, dp)
+    reset(obs, oracle, mask, dp)
+    if any(env.errors()):
+        raise RuntimeError("batch reset failed")
 
     rng = np.random.default_rng(seed)
     mask2 = mask.reshape(envs, width)
@@ -58,21 +79,38 @@ def run(envs: int, threads: int, steps: int, seed: int) -> dict:
     finished = 0
     engine_s = 0.0
     action_s = 0.0
+    audit_s = 0.0
+    errors = np.zeros(4, dtype=np.int64)
 
+    if memory:
+        usage["rss_before_steps"] = process.memory_info().rss
     t0 = time.perf_counter()
     for k in range(steps):
         ta = time.perf_counter()
         np.argmax(mask2 * tables[k % 8], axis=1, out=actions)
         action_s += time.perf_counter() - ta
         t1 = time.perf_counter()
-        env.step_rl_into(actions, obs, oracle, mask, rew, done, dp)
+        step(actions, obs, oracle, mask, rew, done, dp)
         engine_s += time.perf_counter() - t1
         finished += int(done.sum())
+        ta = time.perf_counter()
+        errs = np.bincount(np.frombuffer(bytes(env.errors()), dtype=np.uint8), minlength=4)
+        errors += errs
+        if errs[0] != envs:
+            raise RuntimeError(f"batch step {k + 1} failed {errs.tolist()}")
+        audit_s += time.perf_counter() - ta
 
     dt = time.perf_counter() - t0
     total = envs * steps
-    errs = np.bincount(np.frombuffer(bytes(env.errors()), dtype=np.uint8).astype(np.int64), minlength=4)
+    if memory:
+        info = process.memory_info()
+        usage["rss_after_steps"] = info.rss
+        usage["peak_working_set"] = getattr(info, "peak_wset", None)
     return {
+        **usage,
+        "obs_format": obs_format,
+        "error_check_seconds": audit_s,
+        "error_codes_all_steps": errors.tolist(),
         "envs": envs,
         "threads": env.threads,
         "steps": total,
@@ -91,7 +129,7 @@ def run(envs: int, threads: int, steps: int, seed: int) -> dict:
 def main() -> None:
     args = parse_args()
     sys.path.insert(0, str(args.module_dir))
-    print(json.dumps([run(args.envs, args.threads, args.steps, i) for i in range(args.repeat)], indent=2))
+    print(json.dumps([run(args.envs, args.threads, args.steps, i, args.obs_format, args.memory) for i in range(args.repeat)], indent=2))
 
 
 if __name__ == "__main__":

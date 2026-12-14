@@ -17,7 +17,7 @@ fn play_with_rally(card_id: i64, rally: i64) -> (Engine, i64) {
     let filler = b.card(90021120).unwrap(); // 铁甲骑士
     let cfg = GameConfig { starting_player: Some(0), enable_mulligan: false, ..GameConfig::official() };
     let mut e = Engine::new(vec![filler; 40], vec![filler; 40], 2, 2, 11, cfg);
-    e.reset(Some(11));
+    e.reset(Some(11)).unwrap();
     {
         let p = e.pm(0);
         p.mana = 10;
@@ -27,17 +27,16 @@ fn play_with_rally(card_id: i64, rally: i64) -> (Engine, i64) {
     }
     let id = e.state.allocate_entity_id();
     e.pm(0).hand.push(Engine::make_hand_card(card, id, CardOrigin::Deck, None, &[]));
-    e.pm(0).hand_entity_ids.push(id);
     let hand_index = e.p(0).hand.len() as i64 - 1;
-    e.apply(&Command::PlayCard { player_index: 0, hand_index, mode_id: "normal".into() });
-    assert!(e.state.pending_choice.is_none());
+    e.apply(&Command::PlayCard { player_index: 0, hand_index, mode_id: "normal".into() }).unwrap();
+    assert!(e.state.pending_choice().is_none());
     // Board starts empty, so the played follower is at index 0.
     let uid = e.p(0).board[0].entity_id();
     (e, uid)
 }
 
 fn unit_flags(e: &Engine, uid: i64) -> (bool, bool) {
-    let u = e.find_board_entity(Some(uid)).as_unit().unwrap();
+    let u = e.find_board_entity(Some(uid)).unwrap().as_unit().unwrap();
     (u.evolved, u.super_evolved)
 }
 
@@ -57,14 +56,14 @@ fn silent_gildaria_rally20_super_evolves() {
 #[test]
 fn attunement_gildaria_rally19_does_not_count_itself() {
     let (e, uid) = play_with_rally(ATTUNE_GILDARIA, 19);
-    assert_eq!(unit_flags(&e, uid).0, false);
+    assert!(!unit_flags(&e, uid).0);
     assert!(e.p(0).emblems.is_empty(), "no emblem below 协作20");
 }
 
 #[test]
 fn attunement_gildaria_rally20_evolves_and_gains_emblem() {
     let (e, uid) = play_with_rally(ATTUNE_GILDARIA, 20);
-    assert_eq!(unit_flags(&e, uid).0, true);
+    assert!(unit_flags(&e, uid).0);
     assert!(!e.p(0).emblems.is_empty());
 }
 
@@ -78,7 +77,7 @@ fn bunny_rally18_no_face_damage() {
 
 #[test]
 fn bunny_rally19_copy_summoned_by_fanfare_does_not_count() {
-    // Verified live (private-sword2 seq=303->304): Rally=19 -> both Bunny&Baron
+    // Verified live: Rally=19 -> both Bunny&Baron
     // and its fanfare copy enter (Rally 19->21), yet Rally_20 does NOT trigger.
     let (e, _) = play_with_rally(BUNNY_BARON, 19);
     assert_eq!(e.p(1).health, 20, "pre-play Rally 19 < 20 even after summoning copy");
@@ -97,14 +96,16 @@ fn bunny_rally20_deals_four_damage() {
 #[test]
 fn rally_spell_at_exact_threshold_still_counts_everything() {
     // Spells never enter the field, so no self-exclusion: 带来静寂的拔刀 at
-    // exactly 协作10 takes the Rally branch (X = own followers on board).
+    // exactly 协作10 deals 6 to the chosen enemy follower AND THEN X (= own
+    // followers on board) to all enemy followers (official server match
+    // 193714-377460.jsonl step 91).
     let b = load_bundle(concat!(env!("CARGO_MANIFEST_DIR"), "/data/bundle.json")).unwrap();
     let spell = b.card(10723310).unwrap();
     let knight = b.card(90021120).unwrap(); // 2/2
     let mammoth = b.card(10002120).unwrap(); // 10/10
     let cfg = GameConfig { starting_player: Some(0), enable_mulligan: false, ..GameConfig::official() };
     let mut e = Engine::new(vec![knight; 40], vec![knight; 40], 2, 2, 11, cfg);
-    e.reset(Some(11));
+    e.reset(Some(11)).unwrap();
     {
         let p = e.pm(0);
         p.mana = 10;
@@ -115,13 +116,17 @@ fn rally_spell_at_exact_threshold_still_counts_everything() {
         let id = e.state.allocate_entity_id();
         e.pm(0).board.push(BoardCard::Unit(Unit::summon(knight, id, CardOrigin::Deck, None).with_oid(id as u64)));
     }
-    let mid = e.state.allocate_entity_id();
-    e.pm(1).board.push(BoardCard::Unit(Unit::summon(mammoth, mid, CardOrigin::Deck, None).with_oid(mid as u64)));
+    let mid1 = e.state.allocate_entity_id();
+    e.pm(1).board.push(BoardCard::Unit(Unit::summon(mammoth, mid1, CardOrigin::Deck, None).with_oid(mid1 as u64)));
+    let mid2 = e.state.allocate_entity_id();
+    e.pm(1).board.push(BoardCard::Unit(Unit::summon(mammoth, mid2, CardOrigin::Deck, None).with_oid(mid2 as u64)));
     let id = e.state.allocate_entity_id();
     e.pm(0).hand.push(Engine::make_hand_card(spell, id, CardOrigin::Deck, None, &[]));
-    e.pm(0).hand_entity_ids.push(id);
     let hand_index = e.p(0).hand.len() as i64 - 1;
-    e.apply(&Command::PlayCard { player_index: 0, hand_index, mode_id: "normal".into() });
-    assert!(e.state.pending_choice.is_none(), "Rally branch has no target prompt");
-    assert_eq!(e.find_board_entity(Some(mid)).as_unit().unwrap().health, 8);
+    e.apply(&Command::PlayCard { player_index: 0, hand_index, mode_id: "normal".into() }).unwrap();
+    assert!(e.state.pending_choice().is_some(), "single-target 6 dmg still requires a target at Rally 10");
+    e.apply(&Command::Choose { player_index: 0, option_id: format!("entity:{mid1}").into() }).unwrap();
+    assert!(e.state.pending_choice().is_none());
+    assert_eq!(e.find_board_entity(Some(mid1)).unwrap().as_unit().unwrap().health, 2, "chosen target takes 6 + 2 AoE");
+    assert_eq!(e.find_board_entity(Some(mid2)).unwrap().as_unit().unwrap().health, 8, "other enemy follower takes 2 AoE");
 }

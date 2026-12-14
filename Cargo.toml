@@ -1,9 +1,9 @@
 [package]
 name = "swb-core"
-version = "0.1.0"
-edition = "2021"
-description = "High-performance Shadowverse: Worlds Beyond match engine in Rust, derived from SWB-RL"
+version = "2.1.0-rc.3"
 license = "MIT"
+edition = "2021"
+description = "Unofficial Shadowverse: Worlds Beyond match engine derived from SWB-RL"
 publish = false
 
 [lib]
@@ -11,24 +11,30 @@ name = "swb_core"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# `talloc`: install the thread-caching allocator in src/talloc.rs as the global
-# allocator. Turn default features off to use your own `#[global_allocator]`.
-default = ["talloc"]
-talloc = []
-python = ["dep:pyo3", "dep:numpy"]
+default = ["search", "thread-cache"]
+# Optional global allocator. Embedders can keep their own without patching swb-core.
+thread-cache = []
+environment = ["dep:rayon"]
+search = ["environment"]
+python = ["search", "dep:pyo3", "dep:numpy"]
 
 [dependencies]
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
-rayon = "1"
+rayon = { version = "1", optional = true }
 pyo3 = { version = "0.25", features = ["extension-module", "abi3-py312"], optional = true }
 numpy = { version = "0.25", optional = true }
+
+[dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "unwind"
 debug = 1
 
 [profile.test]
@@ -40,3 +46,23 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+
+[[example]]
+name = "bench"
+required-features = ["environment"]
+
+[[example]]
+name = "diff_trace"
+required-features = ["search"]
+
+[[example]]
+name = "check_matches"
+required-features = ["search"]
+
+[[example]]
+name = "workloads"
+required-features = ["search"]
+
+[[example]]
+name = "m1_positions"
+required-features = ["search"]

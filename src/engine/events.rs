@@ -1,27 +1,112 @@
-//! `_resolve_event_queue` and its suspension/resume.
+//! Ordered event dispatch. Both the immediate path and a nested answer
+//! enter the same stage machine. Each paused event owns its queue suffix.
+mod emit;
 
-use super::triggers::{val_unit, AbilityEvent};
+use super::triggers::AbilityEvent;
 use super::*;
 use crate::dict;
-use crate::val::{Dict, Val};
+use crate::val::Val;
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    Source,
+    Defender,
+    Listeners,
+    Emblems,
+    Complete,
+}
+
+#[derive(Clone)]
+pub(crate) struct PendingEvent {
+    event: GameEvent,
+    next: Stage,
+    remaining: VecDeque<GameEvent>,
+}
+
+impl PendingEvent {
+    pub(super) fn visit_refs(&self, visit: &mut impl FnMut(&Val)) {
+        for ev in std::iter::once(&self.event).chain(&self.remaining) {
+            for (_, v) in &ev.metadata.0 {
+                visit(v);
+            }
+        }
+    }
+
+    // The legacy diagnostic format labels the last stage completed.
+    pub(crate) fn snapshot(&self) -> Dict {
+        let label = match self.next {
+            Stage::Source => "faith_done",
+            // Only combat dispatches a defender. An evolution or attack
+            // choice goes directly from its source to the listeners.
+            Stage::Listeners if self.event.etype == EventType::CombatStarted => "target_done",
+            Stage::Defender | Stage::Listeners => "source_done",
+            Stage::Emblems => "listeners_done",
+            Stage::Complete => "emblems_done",
+        };
+        let pending = self.remaining.iter().cloned().map(|e| Val::Event(Box::new(e))).collect();
+        dict! {
+            "remaining_events"=>Val::List(pending),
+            "event"=>Val::Event(Box::new(self.event.clone())),
+            "source"=>self.event.ability_source().clone(),
+            "target"=>self.event.metadata.getv("target").clone(),
+            "ability_event"=>self.event.ability().map_or(Val::None,|a|Val::Enum(a.as_str())),
+            "phase"=>label,
+        }
+    }
+}
+
+impl GameEvent {
+    fn ability_source(&self) -> &Val {
+        let source = self.metadata.getv("source");
+        if source.is_none() {
+            self.metadata.getv("definition")
+        } else {
+            source
+        }
+    }
+
+    fn ability(&self) -> Option<AbilityEvent> {
+        let ability = AbilityEvent::for_event(self.etype)?;
+        if !matches!(self.etype, EventType::FollowerEvolved | EventType::FollowerSuperEvolved)
+            && self.metadata.get("trigger_abilities") == Some(&Val::Bool(false))
+        {
+            return None;
+        }
+        if self.etype == EventType::FollowerSummoned && self.metadata.getv("via").as_str() != Some("play") {
+            return None;
+        }
+        Some(ability)
+    }
+}
 
 impl Engine {
-    pub fn resolve_event_queue(&mut self) {
-        self.check_leader_death();
+    /// Standard settlement after a command, effect or timing window.
+    /// Some stages explicitly defer deaths and dispatch events only.
+    /// A new choice suspends work. It never counts as a settled turn.
+    #[inline]
+    pub fn settle(&mut self) -> RuleResult {
+        self.resolve_event_queue()?;
+        self.stabilize()?;
+        Ok(())
+    }
+
+    pub fn resolve_event_queue(&mut self) -> RuleResult {
+        self.check_leader_death()?;
         if self.card_listener_batch_active() {
-            return;
+            return Ok(());
         }
         loop {
             while let Some(ev) = {
                 if self.state.event_queue.front().is_some_and(|ev| ev.etype == EventType::AmuletDestroyed)
                     && self.state.effect_stack.iter().any(|frame| frame.amulet_activation)
                 {
-                    return;
+                    return Ok(());
                 }
                 if self.state.event_queue.is_empty() {
                     None
                 } else {
-                    self.step();
+                    self.step()?;
                     self.state.event_queue.pop_front()
                 }
             } {
@@ -29,86 +114,104 @@ impl Engine {
                     continue;
                 }
                 if ev.etype == EventType::FollowerDestroyed {
-                    self.resolve_super_evolution_attack_bonus(&ev);
+                    self.resolve_super_evolution_attack_bonus(ev.source_id)?;
                     if self.terminated() {
                         continue;
                     }
                 }
-                if self.event_is_enhanced_card_play(&ev) {
-                    self.advance_faiths_for_event(ev.player_index, FaithTrigger::CardEnhanced, &ev);
+                if self.state.players.get(ev.player_index as usize).is_some_and(|p| !p.faiths.is_empty()) {
+                    let trigger = match ev.etype {
+                        EventType::CardPlayed if self.event_is_enhanced_card_play(&ev) => Some(FaithTrigger::CardEnhanced),
+                        EventType::FollowerSummoned => Some(FaithTrigger::FollowerSummoned),
+                        EventType::AmuletDestroyed => Some(FaithTrigger::AmuletDestroyed),
+                        EventType::ModeSelected => Some(FaithTrigger::ModeSelected),
+                        _ if Self::event_counts_as_evolution(&ev) => Some(FaithTrigger::FollowerEvolved),
+                        _ => None,
+                    };
+                    if let Some(trigger) = trigger {
+                        self.advance_faiths_for_event(ev.player_index, trigger, &ev)?;
+                    }
                 }
-                if ev.etype == EventType::FollowerSummoned {
-                    self.advance_faiths_for_event(ev.player_index, FaithTrigger::FollowerSummoned, &ev);
+                if let Some(next) = self.dispatch_stages(&ev, Stage::Source)? {
+                    let remaining = std::mem::take(&mut self.state.event_queue);
+                    self.resolution.suspended_event_stack.push(PendingEvent { event: ev, next, remaining });
+                    return Ok(());
                 }
-                let counts_as_evolution = Self::event_counts_as_evolution(&ev);
-                if counts_as_evolution {
-                    self.advance_faiths_for_event(ev.player_index, FaithTrigger::FollowerEvolved, &ev);
-                }
-                if ev.etype == EventType::AmuletDestroyed {
-                    self.advance_faiths_for_event(ev.player_index, FaithTrigger::AmuletDestroyed, &ev);
-                }
-                if ev.etype == EventType::ModeSelected {
-                    self.advance_faiths_for_event(ev.player_index, FaithTrigger::ModeSelected, &ev);
-                }
-                let mut ability_event = AbilityEvent::for_event(ev.etype);
-                let trigger_keywords = ev.metadata.get("trigger_abilities") != Some(&Val::Bool(false));
-                if !trigger_keywords && !matches!(ev.etype, EventType::FollowerEvolved | EventType::FollowerSuperEvolved) {
-                    ability_event = None;
-                }
-                if ev.etype == EventType::FollowerSummoned && ev.metadata.get("via").and_then(|v| v.as_str()) != Some("play") {
-                    ability_event = None;
-                }
-                let mut source = ev.metadata.getv("source").clone();
-                if source.is_none() {
-                    source = ev.metadata.getv("definition").clone();
-                }
-                let target = ev.metadata.getv("target").clone();
-                if self.state.pending_choice.is_some() {
-                    self.save_event_continuation(ev, source, target, ability_event, "faith_done");
-                    return;
-                }
-                if let Some(ae) = ability_event {
-                    if !source.is_none() {
-                        if let Some(su) = val_unit(self, &source) {
-                            let tu = val_unit(self, &target);
-                            self.dispatch_ability(ae, &su, tu.as_ref(), ev.player_index, trigger_keywords, counts_as_evolution);
-                        }
-                        if self.state.pending_choice.is_some() {
-                            self.save_event_continuation(ev, source, target, ability_event, "source_done");
-                            return;
-                        }
-                        if ev.etype == EventType::CombatStarted {
-                            if let Some(tu) = val_unit(self, &target) {
-                                let su = val_unit(self, &source);
-                                self.dispatch_ability(ae, &tu, su.as_ref(), 1 - ev.player_index, true, false);
-                                if self.state.pending_choice.is_some() {
-                                    self.save_event_continuation(ev, source, target, ability_event, "target_done");
-                                    return;
+            }
+            if self.state.pending_choice().is_some()
+                || self.resolution.suspended_event_stack.is_empty()
+                || self.event_trigger_batch_active()
+            {
+                return Ok(());
+            }
+            let Some(mut frame) = self.resolution.suspended_event_stack.pop() else { return Ok(()) };
+            if let Some(next) = self.dispatch_stages(&frame.event, frame.next)? {
+                frame.next = next;
+                self.resolution.suspended_event_stack.push(frame);
+                return Ok(());
+            }
+            self.state.event_queue.append(&mut frame.remaining);
+        }
+    }
+
+    /// Return the next unexecuted stage if a trigger requested input.
+    fn dispatch_stages(&mut self, ev: &GameEvent, mut stage: Stage) -> RuleResult<Option<Stage>> {
+        loop {
+            if self.state.pending_choice().is_some() {
+                return Ok(Some(stage));
+            }
+            match stage {
+                Stage::Source => {
+                    stage = Stage::Listeners;
+                    // Other event types have listener rules only. They need
+                    // neither a board lookup nor an owned Unit snapshot.
+                    if matches!(
+                        ev.etype,
+                        EventType::AttackDeclared
+                            | EventType::CombatStarted
+                            | EventType::FollowerEvolved
+                            | EventType::FollowerSuperEvolved
+                    ) {
+                        if let Some(ability) = ev.ability() {
+                            let source = ev.ability_source();
+                            if !source.is_none() {
+                                self.dispatch_unit_event(ev, ability, source, ev.metadata.getv("target"), ev.player_index)?;
+                                if ev.etype == EventType::CombatStarted {
+                                    stage = Stage::Defender;
                                 }
                             }
                         }
                     }
                 }
-                self.dispatch_card_listeners(&ev);
-                if self.state.pending_choice.is_some() {
-                    self.save_event_continuation(ev, source, target, ability_event, "listeners_done");
-                    return;
+                Stage::Defender => {
+                    self.dispatch_unit_event(
+                        ev,
+                        AbilityEvent::BeforeCombat,
+                        ev.metadata.getv("target"),
+                        ev.ability_source(),
+                        1 - ev.player_index,
+                    )?;
+                    stage = Stage::Listeners;
                 }
-                if let Some(et) = Self::emblem_trigger_for_event(&ev) {
-                    let es = ev.emblem_sources.clone();
-                    self.dispatch_emblem_triggers(et, Some(ev.player_index), ev.source_id, Some(&ev.metadata), es.as_deref(), false);
-                    if self.state.pending_choice.is_some() {
-                        self.save_event_continuation(ev, source, target, ability_event, "emblems_done");
-                        return;
+                Stage::Listeners => {
+                    self.dispatch_card_listeners(ev)?;
+                    stage = Stage::Emblems;
+                }
+                Stage::Emblems => {
+                    if let Some(trigger) = Self::emblem_trigger_for_event(ev) {
+                        self.dispatch_emblem_triggers(
+                            trigger,
+                            Some(ev.player_index),
+                            ev.source_id,
+                            Some(&ev.metadata),
+                            ev.emblem_sources.as_deref(),
+                            false,
+                        )?;
                     }
+                    stage = Stage::Complete;
                 }
+                Stage::Complete => return Ok(None),
             }
-            if !self.suspended_event_stack.is_empty() && self.state.pending_choice.is_none() && !self.event_trigger_batch_active() {
-                if self.resume_event_queue() {
-                    continue;
-                }
-            }
-            break;
         }
     }
 
@@ -124,13 +227,13 @@ impl Engine {
         }
     }
 
-    fn resolve_super_evolution_attack_bonus(&mut self, ev: &GameEvent) {
-        let ctx = match &mut self.active_super_evolution_attack {
-            None => return,
+    pub(super) fn resolve_super_evolution_attack_bonus(&mut self, destroyed: Option<i64>) -> RuleResult {
+        let ctx = match &mut self.resolution.active_super_evolution_attack {
+            None => return Ok(()),
             Some(c) => c,
         };
-        if ctx.bonus_resolved || ev.source_id != Some(ctx.target_id) {
-            return;
+        if ctx.bonus_resolved || destroyed != Some(ctx.target_id) {
+            return Ok(());
         }
         ctx.bonus_resolved = true;
         let (controller, attacker_id, acid, tid) = (ctx.controller, ctx.attacker_id, ctx.attacker_card_id, ctx.target_id);
@@ -141,95 +244,9 @@ impl Engine {
         e.amount = 1;
         e.metadata = dict! {"attacker_card_id" => acid, "destroyed_follower_id" => tid};
         self.emit(e);
-        self.apply_damage(None, None, 1, DamageType::Effect, controller, Some(tp));
-        self.check_game_over();
-    }
-
-    fn save_event_continuation(&mut self, ev: GameEvent, source: Val, target: Val, ae: Option<AbilityEvent>, phase: &'static str) {
-        let remaining: Vec<Val> = self.state.event_queue.drain(..).map(|e| Val::Event(Box::new(e))).collect();
-        self.suspended_event_stack.push(dict! {
-            "remaining_events" => Val::List(remaining),
-            "event" => Val::Event(Box::new(ev)),
-            "source" => source,
-            "target" => target,
-            "ability_event" => match ae { Some(a) => Val::Enum(a.as_str()), None => Val::None },
-            "phase" => phase,
-        });
-    }
-
-    fn resume_event_queue(&mut self) -> bool {
-        let mut st: Dict = match self.suspended_event_stack.pop() {
-            Some(s) => s,
-            None => return false,
-        };
-        let mut phase: String = st.get("phase").and_then(|v| v.as_str()).unwrap().to_string();
-        let ev: GameEvent = match st.get("event") {
-            Some(Val::Event(e)) => (**e).clone(),
-            _ => unreachable!(),
-        };
-        let source = st.getv("source").clone();
-        let target = st.getv("target").clone();
-        let ae = match st.get("ability_event") {
-            Some(Val::Enum(s)) => AbilityEvent::from_str(s),
-            _ => None,
-        };
-        if phase == "faith_done" {
-            if let Some(a) = ae {
-                if !source.is_none() {
-                    if let Some(su) = val_unit(self, &source) {
-                        let tu = val_unit(self, &target);
-                        let tk = ev.metadata.get("trigger_abilities") != Some(&Val::Bool(false));
-                        let ce = Self::event_counts_as_evolution(&ev);
-                        self.dispatch_ability(a, &su, tu.as_ref(), ev.player_index, tk, ce);
-                    }
-                    if self.state.pending_choice.is_some() {
-                        st.set("phase", "source_done");
-                        self.suspended_event_stack.push(st);
-                        return false;
-                    }
-                }
-            }
-            phase = "source_done".into();
-        }
-        if phase == "source_done" && ev.etype == EventType::CombatStarted {
-            if let Some(tu) = val_unit(self, &target) {
-                let su = val_unit(self, &source);
-                if let Some(a) = ae {
-                    self.dispatch_ability(a, &tu, su.as_ref(), 1 - ev.player_index, true, false);
-                }
-                if self.state.pending_choice.is_some() {
-                    st.set("phase", "target_done");
-                    self.suspended_event_stack.push(st);
-                    return false;
-                }
-            }
-        }
-        if phase == "source_done" || phase == "target_done" {
-            self.dispatch_card_listeners(&ev);
-            if self.state.pending_choice.is_some() {
-                st.set("phase", "listeners_done");
-                self.suspended_event_stack.push(st);
-                return false;
-            }
-        }
-        if phase == "source_done" || phase == "target_done" || phase == "listeners_done" {
-            if let Some(et) = Self::emblem_trigger_for_event(&ev) {
-                let es = ev.emblem_sources.clone();
-                self.dispatch_emblem_triggers(et, Some(ev.player_index), ev.source_id, Some(&ev.metadata), es.as_deref(), false);
-                if self.state.pending_choice.is_some() {
-                    st.set("phase", "emblems_done");
-                    self.suspended_event_stack.push(st);
-                    return false;
-                }
-            }
-        }
-        if let Some(Val::List(rem)) = st.remove("remaining_events") {
-            for e in rem {
-                if let Val::Event(e) = e {
-                    self.state.event_queue.push_back(*e);
-                }
-            }
-        }
-        true
+        let dealer = combat::DamageSource { entity_id: Some(attacker_id), card_id: Some(acid) };
+        self.apply_damage_from(dealer, None, 1, DamageType::Effect, controller, None, Some(tp))?;
+        self.check_game_over()?;
+        Ok(())
     }
 }

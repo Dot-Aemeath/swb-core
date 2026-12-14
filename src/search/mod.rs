@@ -1,10 +1,11 @@
-//! SWB-Brain search teacher (owned by the main SWB-Brain session).
+//! Search and teacher policies for simulated matches.
 //!
 //! Turn-macro planning, lethal solving, information-set determinization and
 //! PIMC over determinized worlds, plus a batched leaf-evaluation interface for
 //! GPU value/policy networks. Search-internal; never on the differential path.
 
 pub mod arena;
+mod continuations;
 pub mod datagen;
 pub mod determinize;
 pub mod eval;
@@ -15,7 +16,6 @@ pub mod rng;
 pub mod scenario;
 pub mod teacher;
 
-#[cfg(feature = "python")]
-pub mod py;
+pub mod rollout;
 #[cfg(feature = "python")]
 pub mod serve;

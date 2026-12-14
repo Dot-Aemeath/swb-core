@@ -1,117 +1,115 @@
-# swb-core
+# swb-core 2.1.0-rc.3
 
-《影之诗：超凡世界》（Shadowverse: Worlds Beyond）的 Rust 对局引擎，带 Python 绑定和批量自博弈环境，用于强化学习训练和搜索。
+《影之诗：超凡世界》（Shadowverse: Worlds Beyond）的非官方 Rust 对局引擎。可以用两副固定套牌和一个种子复现一局，在某次选择处分出多条路线，也可以通过 Python 和 NumPy 批量运行对局。
 
-> [!WARNING]
-> **活跃开发提示**：本项目处于持续高频迭代阶段，引擎接口、规则包结构（`bundle.json`）、观察格式、动作编码及单卡规则实现随时可能发生**破坏性变更（Breaking Changes）**，且部分卡效仍在逐卡对照核验中。不保证向后兼容，生产或正式赛事场景请慎重使用并自行锁定 commit / 规则包哈希。
+**从 0.1.0 升级时请先读[迁移指南](docs/compatibility.md)。** Rust 接口和 Cargo 功能开关有破坏性变更。Python 仍然导入 `swb_core`，动作空间仍是 112 维。旧版 V3 观察末尾的 40 个保留字节现在承载公开信息，复用模型前请核对解码器。
 
-> [!IMPORTANT]
-> **非官方与版权声明**：本项目为独立社区开源研究项目，与 **Cygames, Inc.** 及《影之诗：超凡世界》（Shadowverse: Worlds Beyond）官方组织、开发或运营团队**无任何关联、合作或背书关系**。《影之诗：超凡世界》的游戏规则、卡牌名称、卡牌数值与文本等相关知识产权及版权均归 **Cygames, Inc.** 所有。
+## 从 2.0 升级
 
-## 来源
+本版为预发布版。Rust 调用方需要重新编译，重置、枚举合法动作和编码观察等操作现在会返回错误。可参考[独立宿主示例](examples/checked_host.rs)和[迁移清单](docs/compatibility.md)。
 
-本项目基于 [SWB-RL](https://github.com/jacklee12312/SWB-RL)（作者 jacklee12312，MIT License）改进和优化而来。最初的版本从 SWB-RL 的 Python 引擎逐位移植，RNG 调用顺序、状态指纹和 112 维动作掩码都和上游一致，并用逐步差分做过验收。之后经历了第 9、10 弹扩展、按客户端行为修正规则、新增观察格式、批量环境和搜索模块等改动，现在和上游的代码差异已经很大。
+- 使用 112 维动作接口时，每方最多有 9 张手牌和 5 个场位。超限局面会返回错误。需要自定义容量时使用 Rust 的 `Engine` 命令接口。
+- V4 根据当前历史记录统计双方的公开事件。手动编辑场景后请调用 `env.invalidate_decision()`。
+- Python 批处理遇到故障行时，请先读取 `errors()`、保存输入，再重置该行。读取已隔离的行会抛出 `RuntimeError`。
 
-许可证沿用上游的 MIT，见 [LICENSE](LICENSE)。
+## 从 0.1.0 升级
 
-## 性能
+- **规则结算**。命令经过合法性检查后进入结算。中途需要玩家选择时，引擎保存尚未完成的动作和事件，选择完成后从暂停处继续。用[维护指南](docs/architecture.md)追踪第一处分歧。
+- **构筑和分支**。可以按赛制和职业建立卡池，逐张检查候选牌。搜索可从同一个决策点分别尝试多个动作，核对各分支的后继状态。
+- **观察和搜索**。批处理支持 Compact、V3 和 V4。公开策略只读当前玩家可见的信息与合法掩码。隐藏信息采样、公开局面还原和策略回调的约束见[搜索与策略](docs/compatibility.md#搜索与策略)。
+- **按需编译**。只做规则校验时可以单独编译内核。批处理、搜索和 Python 扩展逐层开启。
 
-测试机器为 AMD Ryzen 7 7800X3D（8 核 16 线程），Windows 11。两边使用相同的 7 副 QR 牌组，每步从合法动作中随机选一个，不含网络推理。swb-core 走训练路径 `BatchEnv.step_rl_into`（obs_v3 + oracle + 防循环掩码），2048 局并行，跑 1000 步；SWB-RL 用 1 或 16 个独立进程，每个跑 30 秒。所有配置在同一时段交错测三轮，取中位数：
+随附的[规则包](data/bundle.json)包含 982 张卡和 1,277 条规则。[卡目录](data/catalog.json)列出 887 张可收集牌，[示例牌组](data/decks/fixtures.json)提供 7 副固定输入。实际回放仍有动作和结算差异，详见[验证范围与已知差异](docs/verification.md#验证范围与已知差异)。
 
-| 版本 | 1 线程 步/秒 | 16 线程 步/秒 | 16 线程 局/秒 |
-| --- | --- | --- | --- |
-| SWB-RL，obs v1 | 1,352 | 11,382 | 126 |
-| SWB-RL，obs v4.1 | 381 | 3,341 | 37 |
-| swb-core 上一版（`2f8c47b`） | 64,850 | 458,699 | 5,120 |
-| swb-core 当前 | 105,178 | 834,472 | 9,315 |
-| swb-core 当前，PGO 构建 | 124,286 | 908,130 | 10,137 |
+卡目录的 `trainable` 列表包含 886 张牌。初始牌组采样暂不纳入「帕梅拉的舞蹈」（10233310），因为回合结束时重设数值与较早的临时加成到期如何交互仍待核实。引擎保留该牌的实现，详见[卡目录中的排除记录](data/catalog.json)。
 
-- 当前版本比上一版快约 60%（同一轮内两两对比的中位数：1 线程 1.62 倍，16 线程 1.64 倍），16 线程约为 SWB-RL v4.1 的 250 倍。对局结果和上一版逐字节一致。
-- 提速来自四处：事件只分发给监听该事件的卡；死亡结算只复制将要离场的实体；线程缓存分配器 `src/talloc.rs`；观察哈希整段跳过全零字。
-- PGO 构建再快约 10–20%：上表测得 +18%（1 线程）和 +9%（16 线程），另做的 13 对交错配对测得 +16% 和 +21%。对局结果与普通构建一致。构建方法见下文。
-- 单核只算合法掩码、不编码观察时约 19 万步/秒（上一版约 10 万）；复制一个对局状态约 1 µs。
-- 16 线程的单轮波动最大约 20%。两边的观察格式不同，规则版本也不完全相同，所以只能看作量级对比。这些数字也不代表训练闭环的吞吐。
+## 快速开始
 
-## 数据
+在仓库根目录使用 stable Rust。首次构建需要取得 Cargo.lock 锁定的依赖。依赖已缓存时可以加 `--offline`。只验证规则包无需 Python。
 
-| 文件 | 内容 |
-| --- | --- |
-| `data/bundle.json` | 982 张卡的定义和结构化规则树（`swb-core-bundle/1`）。修改规则时直接编辑这个文件，`tests/bundle.rs` 负责校验。 |
-| `data/catalog.json` | 可收集卡（887 张）、训练排除名单及其规则、可训练卡（886 张）。 |
-| `data/decks/fixtures.json` | 7 副国际服 QR 固定牌组。 |
-
-卡牌名称和游戏内容的相关权利归原权利人所有。
-
-## 构成
-
-| 模块 | 内容 |
-| --- | --- |
-| `src/mt.rs` | 和 CPython 3.12 `random.Random` 逐位一致的 MT19937。 |
-| `src/bundle.rs` | 加载 `data/bundle.json`，直接解释其中的规则树。 |
-| `src/state.rs`、`src/val.rs` | 扁平状态。 |
-| `src/engine/` | 规则执行：命令分发、出牌、效果解释器、事件队列、触发与纹章、死亡结算、回合流程。 |
-| `src/fingerprint.rs` | 确定性状态指纹。 |
-| `src/env.rs` | 动作编码、合法掩码、墓地翻页和截断。 |
-| `src/obs.rs` | `uint8` 观察：obs_v2（896 B）、obs_v3（1024 B）和 oracle 观察（256 B）。 |
-| `src/batch.rs` | 常驻线程池批量环境，结果直接写入调用方的缓冲区。 |
-| `src/talloc.rs` | 线程缓存分配器：小块内存按尺寸分级，在线程本地缓存复用。 |
-| `src/search/` | 确定化、回合规划、PIMC 教师、跨对局 GPU 批量叶子评估、数据生成。 |
-| `src/py.rs` | pyo3 接口：单局 `Game` 和批量 `BatchEnv`。 |
-
-## 构建
-
-需要 stable Rust（开发时使用 1.97）和 Python 3.12。
-
-```powershell
-cargo build --release --features python
-Copy-Item target\release\swb_core.dll python\swb_core.pyd
+```sh
+cargo run --locked --no-default-features --example check_bundle -- data/bundle.json
+cargo test --locked
 ```
 
-Linux 上复制的是 `target/release/libswb_core.so` 到 `python/swb_core.so`。也可以用 `maturin build --release`。
+### 从 Python 执行第一步
 
-不带 `python` feature 的构建会覆盖同名的动态库，所以复制要紧跟在 Python 构建之后。
+使用 Python 3.12 和 NumPy。在虚拟环境中运行以下命令，然后从仓库根目录执行示例。示例直接读取仓库内的规则包和牌组。
 
-默认 feature `talloc` 会把 `src/talloc.rs` 装成全局分配器。在自己的 Rust 程序里依赖本 crate 并使用别的 `#[global_allocator]` 时，关掉默认 feature。
-
-### PGO 构建（可选）
-
-```powershell
-rustup component add llvm-tools-preview
-python -B tools\pgo_build.py
+```sh
+python -m pip install .
+python -B tools/selftest.py
 ```
-
-脚本先做插桩构建，跑一遍 RL、自对弈和教师搜索负载（`tools/pgo_workload.py`），再用采集到的 profile 重新编译，结果写到 `python\swb_core.pyd`（Linux 上是 `python/swb_core.so`），在上面的测试机上约 3–4 分钟。改动引擎代码后要重新跑：旧 profile 只会让速度变慢，不影响结果。
-
-## 测试与基准
-
-```powershell
-cargo test --release                     # bundle 与卡目录一致；2000 局随机构筑能跑完且可复现；MT19937 与 CPython 一致；分配器压力测试
-python -B tools\selftest.py              # pyo3 接口和 clone 独立性
-cargo run --release --example bench -- data\bundle.json data\decks\fixtures.json 3000
-python -B tools\batch_bench.py --envs 2048 --threads 16
-python -B tools\rl_bench.py --envs 2048 --threads 16 --steps 1000  # README 性能表口径
-```
-
-## Python 用法
 
 ```python
-import swb_core
-swb_core.load_bundle("data/bundle.json")
-g = swb_core.Game(deck_a_ids, class_a, deck_b_ids, class_b, seed)
-g.reset(seed)
-mask = g.mask()          # bytes[112]
-g.step(action)           # (reward, terminated, truncated)
-h = g.clone_game()       # memcpy 级复制
+import json
+from pathlib import Path
+import swb_core as sc
 
-env = swb_core.BatchEnv(pairs, seeds, threads=16)
-obs, mask = env.reset()  # uint8，扁平 [N*OBS_SIZE] / [N*112]
-obs, mask, rew, done, dp = env.step(actions_int64)
-# 零分配：预先分配 numpy 缓冲区，原地写入
-env.step_into(actions_int64, obs, mask, rew_f32, done_u8, dp_u8)
-# 训练路径：obs_v3 + oracle + 防循环掩码
-env.step_rl_into(actions, obs_v3, oracle, mask, reward, done, decision_player)
+print(sc.version(), sc.action_size())
+cards, rules, digest = sc.load_bundle(str(Path("data/bundle.json").resolve()))
+a, b = json.loads(Path("data/decks/fixtures.json").read_text(encoding="utf8"))[:2]
+g = sc.Game(a["card_ids"], a["class_id"], b["card_ids"], b["class_id"], 7)
+g.reset(7)
+reward, terminated, truncated = g.step(g.legal_actions()[0])
+print(cards, rules, digest, reward, terminated, truncated)
 ```
 
-## 许可证
+示例执行第一步。继续对局时，每一步都重新读取合法动作，遇到 `terminated` 或 `truncated` 就停止。切换规则包请启动新进程。批处理示例见 [rl_bench.py](tools/rl_bench.py)。
 
-MIT，见 [LICENSE](LICENSE)。
+## Rust 功能开关
+
+| Cargo 选项 | 可用功能 |
+| --- | --- |
+| `--no-default-features` | 规则包、状态、结算、指纹、卡池与构筑，无需 Rayon 或 Python |
+| `--no-default-features --features environment` | 上述功能及动作编码、观察、批处理和 Rayon |
+| `--no-default-features --features search` | 再加入搜索、还原、推演和公开信息采样 |
+| 默认 | `search` 与 `thread-cache`，后者设置进程全局分配器 |
+| `--features python` | 默认功能和 PyO3 扩展，Python 3.12 ABI |
+
+宿主使用自有分配器时关闭默认功能，显式选择 `search` 或 `python`。只运行内核测试时要选择相应测试目标，完整集成测试依赖环境和搜索层。
+
+## 一局从哪里开始
+
+1. 调用 [load_bundle](src/bundle/load.rs) 安装一次规则。增量构筑用 [DeckPool](src/deck/pool.rs) 和 [DeckDraft](src/deck.rs) 筛选候选，完整牌组用 `validate_constructed_deck` 或带卡池的 `pool.validate`。
+2. 用 [Engine::new](src/engine/mod.rs) 创建引擎，用 `reset(Some(seed))?` 开局。通过 `legal_commands()?` 读取合法命令并调用 `try_apply(&command)?`，或用 [Env](src/env.rs) 处理 `action-112-v2` 的掩码和动作。
+3. 暂停时只向 `decision_player()` 请求选择。回合归属看 `current_player()`。二者可不同。终局后由调用者重开，批处理按其接口约定自动重开。
+4. 调试时在动作边界调用 `validate_boundary()`，用 [check_matches](examples/check_matches.rs) 批量复查。同一个局面需要多个后继时可用 `Env::fork_step`。
+
+可运行示例见 [命令校验](tests/checked_commands.rs)、[分支核对](examples/check_matches.rs)、[公开搜索](tests/rollout_policy.rs) 和 [构筑](tests/deck_pool.rs)。
+
+## 报告规则问题
+
+先用[最小复现步骤](docs/architecture.md#做一个最小复现)找到第一处分歧。请附上引擎版本、规则包摘要、可公开的起始局面或合成牌组与种子、动作序列、预期结果和实际结果。涉及随机效果时，请标明哪些信息未知。请勿提交账号标识或含个人信息的原始日志。
+
+## 本地开发
+
+以下 PowerShell 命令适用于已有依赖缓存的 Windows 开发环境。手动构建的扩展与其他构建共享 DLL 文件名，构建完成后立即复制。运行测试前核对 `swb_core.__file__`，尤其是同时装有其他版本时。
+
+```powershell
+cargo build --offline --locked --release --features python --lib
+if ($LASTEXITCODE -ne 0) { throw "build failed" }
+New-Item -ItemType Directory -Force python | Out-Null
+Copy-Item -LiteralPath target/release/swb_core.dll -Destination python/swb_core.pyd
+$env:PYTHONPATH = (Resolve-Path python).Path
+python -B tools/selftest.py --module-dir python
+```
+
+## 可复现测量
+
+[验收步骤](docs/verification.md)包括独立构建、公开场面还原、逐步差分和配对比较。
+
+```powershell
+cargo run --offline --locked --release --example bench -- data/bundle.json data/decks/fixtures.json 5000
+cargo run --offline --locked --release --example workloads -- data/bundle.json 4
+python -B tools/rl_bench.py --envs 2048 --threads 1 --steps 1000
+python -B tools/rl_bench.py --envs 2048 --threads 16 --steps 1000
+```
+
+[compare](examples/compare.rs) 交错启动两个版本，保留预热、每轮结果和中位数。两边需要相同的规则包、编译参数、线程数、种子和工作量。先对照结果，再读吞吐。训练环境计时包含观察、掩码与重开，不包含网络训练。批处理基准从合法动作中随机选择，采用 V3 观察、oracle 输出和防循环掩码。搜索示例使用启发式估值，不衡量模型胜率。
+
+## 来源与许可
+
+项目源自 jacklee12312 的 [SWB-RL](https://github.com/jacklee12312/SWB-RL)。早期版本从 Python 移植到 Rust，后续独立演进。代码沿用 [MIT 许可证](LICENSE)，保留上游及贡献者署名。
+
+本项目与 Cygames, Inc. 及游戏运营团队无关联，未经官方背书。游戏名称、卡牌名称、文本等游戏内容的相关权利归各自权利人所有。代码许可证不授予第三方内容的使用权。

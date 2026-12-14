@@ -22,7 +22,7 @@ fn engine() -> Engine {
     let goblin = card(GOBLIN);
     let cfg = GameConfig { starting_player: Some(0), enable_mulligan: false, ..GameConfig::official() };
     let mut e = Engine::new(vec![goblin; 40], vec![goblin; 40], 0, 0, 11, cfg);
-    e.reset(Some(11));
+    e.reset(Some(11)).unwrap();
     assert_eq!(e.current_player(), 0);
     e.pm(0).health = 10;
     e.pm(1).health = 10;
@@ -50,7 +50,7 @@ fn drain_overkill_heals_full_combat_damage() {
     let mut e = engine();
     let bat = put(&mut e, 0, BAT, Some((5, 6)));
     let knight = put(&mut e, 1, KNIGHT, None);
-    e.apply(&Command::Attack { player_index: 0, attacker_id: bat, target_id: Some(knight) });
+    e.apply(&Command::Attack { player_index: 0, attacker_id: bat, target_id: Some(knight) }).unwrap();
     assert!(!e.p(1).board.iter().any(|c| c.entity_id() == knight), "1/1 must die");
     assert_eq!(e.p(0).health, 15, "5 combat damage into a 1/1 drains 5, not 1");
 }
@@ -63,7 +63,7 @@ fn drain_into_barrier_heals_nothing() {
     if let Some(BoardCard::Unit(u)) = e.pm(1).board.iter_mut().find(|c| c.entity_id() == goblin) {
         u.barrier_charges = 1;
     }
-    e.apply(&Command::Attack { player_index: 0, attacker_id: bat, target_id: Some(goblin) });
+    e.apply(&Command::Attack { player_index: 0, attacker_id: bat, target_id: Some(goblin) }).unwrap();
     assert_eq!(e.p(0).health, 10);
 }
 
@@ -72,7 +72,7 @@ fn defender_counter_damage_does_not_drain() {
     let mut e = engine();
     let fize = put(&mut e, 0, FIZE, None);
     let bat = put(&mut e, 1, BAT, Some((1, 6)));
-    e.apply(&Command::Attack { player_index: 0, attacker_id: fize, target_id: Some(bat) });
+    e.apply(&Command::Attack { player_index: 0, attacker_id: fize, target_id: Some(bat) }).unwrap();
     let f = e.p(0).board.iter().find(|c| c.entity_id() == fize).unwrap().as_unit().unwrap().health;
     assert_eq!(f, 3, "counter-damage itself is still dealt");
     assert_eq!(e.p(1).health, 10, "drain never triggers on the enemy's turn");
@@ -82,7 +82,7 @@ fn defender_counter_damage_does_not_drain() {
 fn drain_leader_attack_heals_damage_dealt() {
     let mut e = engine();
     let bat = put(&mut e, 0, BAT, Some((3, 1)));
-    e.apply(&Command::Attack { player_index: 0, attacker_id: bat, target_id: None });
+    e.apply(&Command::Attack { player_index: 0, attacker_id: bat, target_id: None }).unwrap();
     assert_eq!(e.p(1).health, 7);
     assert_eq!(e.p(0).health, 13);
 }
@@ -92,9 +92,9 @@ fn effect_damage_from_drain_follower_does_not_drain() {
     let mut e = engine();
     let bat = put(&mut e, 0, BAT, Some((3, 1)));
     let goblin = put(&mut e, 1, GOBLIN, Some((1, 9)));
-    e.apply_damage_full(Some(bat), None, 3, DamageType::Effect, 0, None, Some(1));
+    e.apply_damage_full(Some(bat), None, 3, DamageType::Effect, 0, None, Some(1)).unwrap();
     assert_eq!(e.p(1).health, 7);
     assert_eq!(e.p(0).health, 10, "leader path: ability damage must not drain");
-    e.apply_damage_full(Some(bat), Some(goblin), 3, DamageType::Effect, 0, Some(bat), None);
+    e.apply_damage_full(Some(bat), Some(goblin), 3, DamageType::Effect, 0, Some(bat), None).unwrap();
     assert_eq!(e.p(0).health, 10, "follower path: ability damage must not drain");
 }

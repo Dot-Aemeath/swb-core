@@ -1,3 +1,5 @@
+#![cfg(feature = "search")]
+
 //! Unified visibility across `public_known`, `hash::public_key`, and
 //! `determinize`:
 //! - Bounced deck followers (`origin == Deck, public_known == true`) keep
@@ -38,7 +40,7 @@ fn make_env(seed: u64) -> Env {
     let deck_b = vec![card(MAMMOTH); 40];
     let cfg = GameConfig { starting_player: Some(0), enable_mulligan: false, ..GameConfig::official() };
     let mut core = Engine::new(deck_a.clone(), deck_b.clone(), 3, 1, seed, cfg);
-    core.reset(Some(seed));
+    core.reset(Some(seed)).unwrap();
     core.pm(0).mana = 10;
     core.pm(0).max_mana = 10;
     let mut env = Env::new(deck_a, 3, deck_b, 1, seed);
@@ -55,12 +57,9 @@ fn rune_pool() -> Belief {
 #[test]
 fn bounced_deck_follower_stays_public_in_determinize_and_hash() {
     let mut env = make_env(31);
-    let uid = env
-        .core
-        .summon_follower_to_board(0, card(MAT_A), "play", None, CardOrigin::Deck, None, &[])
-        .unwrap();
+    let uid = env.core.summon_follower_to_board(0, card(MAT_A), "play", CardOrigin::Deck).unwrap();
     // Bounce deck-origin follower back to p0's hand.
-    env.core.execute_return_to_hand(Some(uid), 0);
+    env.core.execute_return_to_hand(Some(uid), 0).unwrap();
     let bounced = env.core.p(0).hand.last().unwrap();
     assert_eq!(bounced.card_id(), MAT_A);
     assert_eq!(bounced.origin, CardOrigin::Deck);
@@ -75,7 +74,7 @@ fn bounced_deck_follower_stays_public_in_determinize_and_hash() {
     let belief = rune_pool();
     let mut rng = Rng::new(77);
     for _ in 0..20 {
-        let w = determinize(&env, 1, &belief, &mut rng);
+        let w = determinize(&env, 1, &belief, &mut rng).unwrap();
         let c = w.core.p(0).hand.iter().find(|h| h.entity_id == bounced_eid).unwrap();
         assert_eq!(c.card_id(), MAT_A, "bounced card must keep identity after determinize");
         assert_eq!(public_key(&env, 1), public_key(&w, 1), "public_key invariant under determinize");
@@ -92,28 +91,27 @@ fn private_enemy_copy_hidden_from_hash_and_does_not_pollute_revealed_or_deck() {
     let mut env = make_env(32);
     // Give p1 a unique Forestcraft card in hand, and let p0 copy it via 救世的英姿.
     env.core.pm(1).hand.clear();
-    env.core.pm(1).hand_entity_ids.clear();
     let f_eid = env.core.state.allocate_entity_id();
-    let f_def = bundle().cards.iter().find(|c| c.is_collectible && c.class_id == 1 && c.is_follower).unwrap_or_else(|| card(FOREST_CARD));
+    let f_def = bundle()
+        .cards
+        .iter()
+        .find(|c| c.is_collectible && c.class_id == 1 && c.is_follower)
+        .unwrap_or_else(|| card(FOREST_CARD));
     let mut f_hc = Engine::make_hand_card(f_def, f_eid, CardOrigin::Deck, None, &[]);
     f_hc.stat_modifiers.push(StatModifier {
         modifier_id: env.core.allocate_modifier_id(),
         attack_delta: 4,
         health_delta: 4,
-        duration: "permanent",
-        expires_for_player: None,
+        lifetime: swb_core::state::ModifierLifetime::PERMANENT,
     });
     env.core.pm(1).hand.push(f_hc);
-    env.core.pm(1).hand_entity_ids.push(f_eid);
 
     env.core.pm(0).hand.clear();
-    env.core.pm(0).hand_entity_ids.clear();
     let s_eid = env.core.state.allocate_entity_id();
     let s_hc = Engine::make_hand_card(card(SAVIOR_SPELL), s_eid, CardOrigin::Deck, None, &[]);
     env.core.pm(0).hand.push(s_hc);
-    env.core.pm(0).hand_entity_ids.push(s_eid);
 
-    env.core.play_card(0, "normal");
+    env.core.play_card(0, "normal").unwrap();
     // Hand slot 0 is the private copy of f_def; slot 1 is the drawn deck card.
     let copy_idx = 0;
     assert_eq!(env.core.p(0).hand[copy_idx].card_id(), f_def.card_id);
@@ -125,11 +123,22 @@ fn private_enemy_copy_hidden_from_hash_and_does_not_pollute_revealed_or_deck() {
     let rev = revealed(&env, 0);
     assert_eq!(rev.get(&f_def.card_id), None);
 
-    // Changing the copied card's identity/cost must NOT change viewer 1's public_key!
+    // The face-down identity and any private cost changes are hidden.
+    // Savior's printed -1 is independently known to both players.
     let mut env_alt = env.clone();
     env_alt.core.pm(0).hand[copy_idx].definition = card(FUSER);
-    env_alt.core.pm(0).hand[copy_idx].cost_modifiers.clear();
+    let mid = env_alt.core.allocate_modifier_id();
+    env_alt.core.pm(0).hand[copy_idx].cost_modifiers.push(CostModifier {
+        modifier_id: mid,
+        mode: swb_core::types::CostChangeMode::Add,
+        amount: 2,
+        lifetime: swb_core::state::ModifierLifetime::PERMANENT,
+    });
     assert_eq!(public_key(&env, 1), public_key(&env_alt, 1), "private copy must not leak into public_key");
+    let mut no_discount = env.clone();
+    assert_eq!(no_discount.core.p(0).hand[copy_idx].public_cost_modifiers().count(), 1);
+    no_discount.core.pm(0).hand[copy_idx].cost_modifiers.clear();
+    assert_ne!(public_key(&env, 1), public_key(&no_discount, 1), "the public -1 cost is evidence");
 
     // Determinizing from viewer 1's perspective:
     // 1. keeps public_key identical,
@@ -138,7 +147,7 @@ fn private_enemy_copy_hidden_from_hash_and_does_not_pollute_revealed_or_deck() {
     //    card), not from p0's Runecraft pool, and keeps the public -1 cost change.
     let mut rng = Rng::new(88);
     for _ in 0..20 {
-        let w_oracle = determinize(&env, 1, &Belief::Oracle, &mut rng);
+        let w_oracle = determinize(&env, 1, &Belief::Oracle, &mut rng).unwrap();
         assert_eq!(public_key(&env, 1), public_key(&w_oracle, 1));
         assert!(
             w_oracle.core.p(0).deck.iter().all(|d| d.card.card_id == KEEP),
@@ -148,31 +157,32 @@ fn private_enemy_copy_hidden_from_hash_and_does_not_pollute_revealed_or_deck() {
     let belief = rune_pool();
     let cost = env.core.p(0).hand[copy_idx].current_cost();
     for _ in 0..20 {
-        let w_pool = determinize(&env, 1, &belief, &mut rng);
+        let w_pool = determinize(&env, 1, &belief, &mut rng).unwrap();
         assert_eq!(public_key(&env, 1), public_key(&w_pool, 1));
         let c = &w_pool.core.p(0).hand[copy_idx];
         assert_eq!(c.card_id(), f_def.card_id, "the copy can only be viewer 1's own card");
         assert_eq!(c.current_cost(), cost, "public cost change stays");
-        assert!(c.stat_modifiers.is_empty(), "the source's +4/+4 is not public slot runtime");
+        assert_eq!(c.public_stat_modifiers().count(), 0, "the source's +4/+4 is not public slot runtime");
+        let original = &env.core.p(1).hand[0];
+        assert_eq!((c.attack(), c.life()), (original.attack(), original.life()), "the only possible source has +4/+4");
     }
 
     // Without candidates (e.g. 星辉女神 copying an unseen card) the class pool is used.
     let mut env_unknown = env.clone();
     env_unknown.core.pm(0).hand[copy_idx].copy_source = None;
     for _ in 0..20 {
-        let w = determinize(&env_unknown, 1, &belief, &mut rng);
+        let w = determinize(&env_unknown, 1, &belief, &mut rng).unwrap();
         assert_eq!(w.core.p(0).hand[copy_idx].definition.class_id, 3, "drawn from the Runecraft pool");
     }
 }
 
 /// Regression: a world drawn for a private copy must not depend on which
-/// candidate was really copied. Two candidates, only one buffed: if the slot kept
-/// the source's runtime, worlds drawn for the buffed truth would carry +4/+4.
+/// candidate was really copied. Only the buffed candidate should have +4/+4
+/// when sampled, regardless of which card was present in the private slot.
 #[test]
 fn private_copy_world_independent_of_true_source() {
     let mut env = make_env(35);
     env.core.pm(1).hand.clear();
-    env.core.pm(1).hand_entity_ids.clear();
     let followers: Vec<Card> =
         bundle().cards.iter().filter(|c| c.is_collectible && c.class_id == 1 && c.is_follower).take(2).collect();
     let (buffed, plain) = (followers[0], followers[1]);
@@ -184,19 +194,15 @@ fn private_copy_world_independent_of_true_source() {
                 modifier_id: env.core.allocate_modifier_id(),
                 attack_delta: 4,
                 health_delta: 4,
-                duration: "permanent",
-                expires_for_player: None,
+                lifetime: swb_core::state::ModifierLifetime::PERMANENT,
             });
         }
         env.core.pm(1).hand.push(hc);
-        env.core.pm(1).hand_entity_ids.push(eid);
     }
     env.core.pm(0).hand.clear();
-    env.core.pm(0).hand_entity_ids.clear();
     let s_eid = env.core.state.allocate_entity_id();
     env.core.pm(0).hand.push(Engine::make_hand_card(card(SAVIOR_SPELL), s_eid, CardOrigin::Deck, None, &[]));
-    env.core.pm(0).hand_entity_ids.push(s_eid);
-    env.core.play_card(0, "normal");
+    env.core.play_card(0, "normal").unwrap();
     let idx = 0;
     let slot = env.core.p(0).hand[idx].clone();
     assert!(!slot.public_known);
@@ -216,19 +222,26 @@ fn private_copy_world_independent_of_true_source() {
                 modifier_id: 1,
                 attack_delta: 4,
                 health_delta: 4,
-                duration: "permanent",
-                expires_for_player: None,
+                lifetime: swb_core::state::ModifierLifetime::PERMANENT,
             });
         }
     }
     assert_eq!(public_key(&env, 1), public_key(&env_alt, 1));
     let belief = rune_pool();
+    let mut seen = [false; 2];
     for seed in 0..20 {
-        let w = determinize(&env, 1, &belief, &mut Rng::new(seed));
-        let w_alt = determinize(&env_alt, 1, &belief, &mut Rng::new(seed));
+        let w = determinize(&env, 1, &belief, &mut Rng::new(seed)).unwrap();
+        let w_alt = determinize(&env_alt, 1, &belief, &mut Rng::new(seed)).unwrap();
         assert_eq!(w.core.p(0).hand[idx], w_alt.core.p(0).hand[idx], "seed {seed}");
-        assert!(w.core.p(0).hand[idx].stat_modifiers.is_empty());
+        let c = &w.core.p(0).hand[idx];
+        let i = cands.iter().position(|&id| c.card_id() == id).unwrap();
+        seen[i] = true;
+        let original = &env.core.p(1).hand[i];
+        assert_eq!(c.public_stat_modifiers().count(), 0, "the sampled result stays private");
+        assert_eq!((c.attack(), c.life()), (original.attack(), original.life()), "seed {seed}");
+        assert_eq!(c.stat_modifiers.len(), usize::from(i == 0), "only the first source was buffed");
     }
+    assert!(seen.into_iter().all(|hit| hit));
 }
 
 #[test]
@@ -239,7 +252,7 @@ fn private_deck_copy_and_transform_redraw_from_viewer_deck() {
     let mut op = Op::new(EffectKind::CopyRandomEnemyDeckToHand, TargetKind::OwnLeader);
     op.amount = 1;
     let n_before = env.core.p(0).hand.len();
-    env.core.start_effects(card(KEEP), None, Ops::from(vec![OpRef::new(op)]), 0, "test", Default::default());
+    env.core.start_effects(card(KEEP), None, Ops::from(vec![OpRef::new(op)]), 0, "test", Default::default()).unwrap();
     let idx = n_before;
     let c = &env.core.p(0).hand[idx];
     assert_eq!(c.card_id(), MAMMOTH);
@@ -247,7 +260,7 @@ fn private_deck_copy_and_transform_redraw_from_viewer_deck() {
     assert!(private_non_deck_hand_indices(&env, 0).contains(&idx));
     let mut rng = Rng::new(5);
     for _ in 0..10 {
-        let w = determinize(&env, 1, &rune_pool(), &mut rng);
+        let w = determinize(&env, 1, &rune_pool(), &mut rng).unwrap();
         assert_eq!(w.core.p(0).hand[idx].card_id(), MAMMOTH, "p1's deck is all Mammoth");
         assert_eq!(public_key(&env, 1), public_key(&w, 1));
     }

@@ -19,9 +19,9 @@ fn setup() -> (Engine, OpRef, u64) {
     assert_eq!(grant.kind, EffectKind::GrantEffectDestroyImmunity);
     let cfg = GameConfig { starting_player: Some(0), enable_mulligan: false, ..GameConfig::official() };
     let mut e = Engine::new(vec![mammoth; 40], vec![mammoth; 40], 0, 0, 31, cfg);
-    e.reset(Some(31));
-    let idx = e.queue_effects(jasper, None, Ops::default(), 0, "进化时", StartOpts::default());
-    let fid = e.state.effect_stack[idx].fid;
+    e.reset(Some(31)).unwrap();
+    let idx = e.queue_effects(jasper, None, Ops::default(), 0, "进化时", StartOpts::default()).unwrap();
+    let fid = e.state.effect_stack()[idx].fid;
     (e, grant, fid)
 }
 
@@ -39,27 +39,27 @@ fn board_grant_does_not_panic_and_blocks_effect_destroy() {
     let control = push_unit(&mut e, 0);
     let target = push_unit(&mut e, 0);
     // Before the fix this panics with EngineError::Internal("AttributeError: ... 'name'").
-    e.execute_effect(&grant, fid, Some(target));
-    assert!(e.find_unit(target).effect_destroy_immunity);
-    assert!(!e.find_unit(control).effect_destroy_immunity);
-    assert!(!e.attempt_effect_destroy_unit(target, 1, None, None));
-    assert!(e.find_unit(target).health > 0);
-    assert!(e.attempt_effect_destroy_unit(control, 1, None, None));
-    assert_eq!(e.find_unit(control).health, 0);
+    e.execute_effect(&grant, fid, Some(target)).unwrap();
+    assert!(e.find_unit(target).unwrap().effect_destroy_immunity);
+    assert!(!e.find_unit(control).unwrap().effect_destroy_immunity);
+    assert!(!e.attempt_effect_destroy_unit(target, 1, None, None).unwrap());
+    assert!(e.find_unit(target).unwrap().health > 0);
+    assert!(e.attempt_effect_destroy_unit(control, 1, None, None).unwrap());
+    assert_eq!(e.find_unit(control).unwrap().health, 0);
 }
 
-// Exercises the combat.rs hunk; drop this test if only the exec6.rs hunk is adopted.
+// Combat must honor the immunity granted by the operation.
 #[test]
 fn board_grant_after_silence_still_protects() {
     let (mut e, grant, fid) = setup();
     let target = push_unit(&mut e, 0);
-    e.find_unit_mut(target).remove_all_abilities();
-    e.execute_effect(&grant, fid, Some(target));
-    assert!(e.find_unit(target).printed_abilities_removed);
-    assert!(!e.attempt_effect_destroy_unit(target, 1, None, None));
+    e.find_unit_mut(target).unwrap().remove_all_abilities();
+    e.execute_effect(&grant, fid, Some(target)).unwrap();
+    assert!(e.find_unit(target).unwrap().printed_abilities_removed);
+    assert!(!e.attempt_effect_destroy_unit(target, 1, None, None).unwrap());
     // A silence after the grant still removes it.
-    e.find_unit_mut(target).remove_all_abilities();
-    assert!(e.attempt_effect_destroy_unit(target, 1, None, None));
+    e.find_unit_mut(target).unwrap().remove_all_abilities();
+    assert!(e.attempt_effect_destroy_unit(target, 1, None, None).unwrap());
 }
 
 #[test]
@@ -68,7 +68,6 @@ fn hand_grant_unchanged() {
     let (mut e, grant, fid) = setup();
     let id = e.state.allocate_entity_id();
     e.pm(0).hand.push(Engine::make_hand_card(b.card(MAMMOTH).unwrap(), id, CardOrigin::Deck, None, &[]));
-    e.pm(0).hand_entity_ids.push(id);
-    e.execute_effect(&grant, fid, Some(id));
+    e.execute_effect(&grant, fid, Some(id)).unwrap();
     assert!(e.p(0).hand.last().unwrap().effect_destroy_immunity);
 }

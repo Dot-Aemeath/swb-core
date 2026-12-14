@@ -1,145 +1,138 @@
-//! `_stabilize`, death batches, last words, banish, game over.
+//! Resolve departures to quiescence. A nested effect can remove a card
+//! immediately. Its Last Words wait behind the current window.
+mod window;
+pub use window::DeathWindow;
 
 use super::combat::death_cause_get;
 use super::*;
-use crate::val::ObjRef;
 use crate::dict;
 use crate::kw::AbilityKeyword;
+use crate::val::ObjRef;
 use crate::val::{Dict, Val};
-use crate::internal;
 
 impl Engine {
-    pub fn event_trigger_batch_active(&self) -> bool {
-        if self.suspended_event_stack.is_empty() {
+    pub(in crate::engine) fn event_trigger_batch_active(&self) -> bool {
+        if self.resolution.suspended_event_stack.is_empty() {
             return false;
         }
         self.state.effect_stack.iter().any(|f| f.emblem_batch_id.is_some() || f.listener_batch_id.is_some())
     }
 
     #[inline]
-    pub fn has_active_effect_ops(&self) -> bool {
+    pub(in crate::engine) fn has_active_effect_ops(&self) -> bool {
         self.state.effect_stack.iter().any(|f| (f.next_index as usize) < f.operations.len())
     }
 
-    pub fn begin_last_words_deferral(&mut self) {
-        if self.defer_last_words || !self.deferred_death_batches.is_empty() {
-            internal!("last-words deferral is already active");
+    pub fn begin_last_words_deferral(&mut self) -> RuleResult {
+        if self.resolution.defer_last_words || !self.resolution.deferred_death_batches.is_empty() {
+            return Err(EngineError::invariant("last-words deferral is already active"));
         }
-        self.defer_last_words = true;
+        self.resolution.defer_last_words = true;
+        Ok(())
     }
-    pub fn abort_last_words_deferral(&mut self) {
-        self.defer_last_words = false;
-        self.deferred_death_batches.clear();
+    pub(in crate::engine) fn abort_last_words_deferral(&mut self) {
+        self.resolution.defer_last_words = false;
+        self.resolution.deferred_death_batches.clear();
+        self.resolution.deferred_departures.clear();
+        self.resolution.deferred_start_summons = None;
     }
-    pub fn flush_deferred_death_batches(&mut self) -> bool {
-        while self.suspended_batch.is_some() || !self.deferred_death_batches.is_empty() {
-            if self.suspended_batch.is_none() {
-                let (b, lw) = self.deferred_death_batches.remove(0);
-                self.suspended_batch = Some(b);
-                self.suspended_lw_records = lw;
-            }
-            self.stabilize();
-            if self.state.pending_choice.is_some() {
-                return false;
-            }
-            if self.suspended_batch.is_some() {
-                internal!("deferred last-words batch did not make progress");
-            }
-        }
-        true
+    /// Close the deferral window even if a later choice interrupts delivery.
+    pub fn end_last_words_deferral(&mut self) -> RuleResult<bool> {
+        self.resolution.defer_last_words = false;
+        self.flush_deferred_death_batches()
     }
 
-    pub fn stabilize(&mut self) {
-        self.check_leader_death();
-        if self.stabilizing || self.state.pending_choice.is_some() || self.event_trigger_batch_active() {
-            return;
-        }
-        self.stabilizing = true;
-        // Python's try/finally resets the flag even on early return.
-        if self.suspended_record.is_some() {
-            self.resume_death_batch();
-        }
-        while self.suspended_batch.is_some() {
-            self.continue_batch_lws();
-            if self.state.pending_choice.is_some() {
-                self.stabilizing = false;
-                return;
+    /// Scenario hook. Grants are attached to the next waiting record only.
+    pub fn grant_next_deferred_last_words(&mut self, ops: Ops) -> bool {
+        self.resolution.deferred_death_batches.front_mut().is_some_and(|window| window.grant_next(ops))
+    }
+
+    fn flush_deferred_death_batches(&mut self) -> RuleResult<bool> {
+        while self.resolution.suspended_batch.is_some() || !self.resolution.deferred_death_batches.is_empty() {
+            if self.resolution.suspended_batch.is_none() {
+                self.resolution.suspended_batch = self.resolution.deferred_death_batches.pop_front();
+            }
+            self.stabilize()?;
+            if self.state.pending_choice().is_some() {
+                return Ok(false);
+            }
+            if self.resolution.suspended_batch.is_some() {
+                return Err(EngineError::invariant("deferred last-words batch did not make progress"));
             }
         }
-        self.do_stabilize();
-        self.stabilizing = false;
+        Ok(true)
+    }
+
+    pub fn stabilize(&mut self) -> RuleResult {
+        self.stabilize_after_combat(None)?;
+        Ok(())
+    }
+
+    pub(super) fn stabilize_after_combat(&mut self, combat: Option<super::combat::AfterCombat>) -> RuleResult {
+        self.check_leader_death()?;
+        if self.state.pending_choice().is_some() || self.event_trigger_batch_active() {
+            return Ok(());
+        }
+        if self.resolution.stabilizing {
+            // An effect inside a death batch has the same leave-play boundaries
+            // as an ordinary effect. A destroyed listener cannot see the next
+            // summon, occupy a slot or receive a later buff. Never resume or
+            // replace the outer batch here. Its nested last words wait in FIFO.
+            if !self.terminated()
+                && !self.state.effect_stack.is_empty()
+                && !self.state.effect_stack.iter().any(|f| f.defer_stabilize)
+                && self.state.players.iter().any(|p| p.board.iter().any(BoardCard::pending_death))
+            {
+                self.do_stabilize(true, None)?;
+            }
+            return Ok(());
+        }
+        self.resolution.stabilizing = true;
+        while let Some(window) = self.resolution.suspended_batch.take() {
+            self.run_last_words(window)?;
+            if self.state.pending_choice().is_some() {
+                self.resolution.stabilizing = false;
+                return Ok(());
+            }
+        }
+        self.do_stabilize(false, combat)?;
+        self.resolution.stabilizing = false;
         if !self.terminated()
-            && !self.defer_last_words
+            && !self.resolution.defer_last_words
             && self.state.effect_stack.is_empty()
-            && self.state.pending_choice.is_none()
+            && self.state.pending_choice().is_none()
             && !self.event_trigger_batch_active()
-            && !self.deferred_death_batches.is_empty()
+            && !self.resolution.deferred_death_batches.is_empty()
         {
-            self.flush_deferred_death_batches();
+            self.flush_deferred_death_batches()?;
         }
+        Ok(())
     }
 
-    fn resume_death_batch(&mut self) {
-        let record = self.suspended_record.take().unwrap();
-        let md = match &self.suspended_batch {
-            Some(b) => self.death_event_metadata(b, &record),
-            None => dict! {"card_id" => record.card_id},
-        };
-        let mut ev = GameEvent::new(EventType::LastWordsComplete, record.owner);
-        ev.source_id = Some(record.entity_id);
-        ev.metadata = md;
-        self.emit(ev);
-    }
-
-    fn continue_batch_lws(&mut self) {
-        let batch = self.suspended_batch.clone().unwrap();
-        let mut lw = self.suspended_lw_records.clone();
-        while !lw.is_empty() {
-            let record = lw[0].clone();
-            self.suspended_lw_records = lw[1..].to_vec();
-            let depth = self.state.effect_stack.len();
-            self.execute_last_words(&record, &batch);
-            self.continue_effects_depth(Some(depth));
-            if self.state.pending_choice.is_some() {
-                self.suspended_record = Some(record);
-                self.suspended_batch = Some(batch);
-                self.stabilizing = false;
-                return;
-            }
-            let mut ev = GameEvent::new(EventType::LastWordsComplete, record.owner);
-            ev.source_id = Some(record.entity_id);
-            ev.metadata = self.death_event_metadata(&batch, &record);
-            self.emit(ev);
-            lw = self.suspended_lw_records.clone();
-        }
-        let mut ev = GameEvent::new(EventType::DeathBatchEnd, self.current_player());
-        ev.metadata = self.death_batch_event_metadata(&batch);
-        self.emit(ev);
-        self.resolve_event_queue();
-        self.suspended_batch = None;
-    }
-
-    fn do_stabilize(&mut self) {
+    fn do_stabilize(&mut self, nested: bool, mut combat: Option<super::combat::AfterCombat>) -> RuleResult {
         loop {
-            self.step();
-            let (batch, banish_replacements) = self.collect_death_batch();
-            if batch.records.is_empty() {
+            self.step()?;
+            let (batch, banish_replacements) = self.collect_death_batch()?;
+            let Some(batch) = batch else {
+                if let Some(drain) = combat.take().and_then(|c| c.drain) {
+                    self.resolve_drain(drain);
+                }
                 if banish_replacements > 0 {
-                    self.resolve_event_queue();
-                    if self.state.pending_choice.is_some() {
-                        return;
+                    self.resolve_event_queue()?;
+                    if self.state.pending_choice().is_some() {
+                        return Ok(());
                     }
                     continue;
                 }
                 break;
-            }
+            };
             hist_mut(&mut self.state.death_queue).push(batch.clone());
+            let window = DeathWindow::new(batch, self.current_player());
             let mut ev = GameEvent::new(EventType::DeathBatchStart, self.current_player());
-            ev.metadata = self.death_batch_event_metadata(&batch);
+            ev.metadata = window.summary();
             self.emit(ev);
-            let ordered = self.death_batch_ordered_records(&batch);
-            for r in &ordered {
-                let mut md = self.death_event_metadata(&batch, r);
+            for (index, r) in window.ordered().enumerate() {
+                let mut md = window.metadata(index);
                 md.set("definition", Val::Card(r.definition));
                 if &*r.card_type == "护符" {
                     let mut ev = GameEvent::new(EventType::AmuletDestroyed, r.owner);
@@ -158,62 +151,64 @@ impl Engine {
                 ev.metadata = md;
                 self.emit(ev);
             }
-            let lw: Vec<DeathRecord> = ordered.into_iter().filter(|r| r.allows_last_words).collect();
-            self.resolve_event_queue();
-            if self.terminated() {
-                return;
-            }
-            let defer_lw = self.defer_last_words || !self.state.effect_stack.is_empty();
-            if self.state.pending_choice.is_some() {
-                if defer_lw {
-                    self.deferred_death_batches.push((batch, lw));
-                } else {
-                    self.suspended_batch = Some(batch);
-                    self.suspended_lw_records = lw;
+            if let Some(after) = combat.take() {
+                // Removal, super-evolution blow, Drain, then triggered effects.
+                // Pre-combat kills still resolve via the FollowerDestroyed
+                // event. The attack context awards its blow only once.
+                if window.ordered().any(|r| r.entity_id == after.target) {
+                    self.resolve_super_evolution_attack_bonus(Some(after.target))?;
                 }
-                return;
+                if let Some(drain) = after.drain {
+                    self.resolve_drain(drain);
+                }
             }
-            if defer_lw {
-                self.deferred_death_batches.push((batch, lw));
+            self.resolve_event_queue()?;
+            if self.terminated() {
+                return Ok(());
+            }
+            if nested || self.resolution.defer_last_words || !self.state.effect_stack.is_empty() {
+                self.resolution.deferred_death_batches.push_back(window);
+                if self.state.pending_choice().is_some() {
+                    return Ok(());
+                }
                 continue;
             }
-            self.suspended_batch = Some(batch);
-            self.suspended_lw_records = lw;
-            self.continue_batch_lws();
-            if self.state.pending_choice.is_some() {
-                return;
+            if self.state.pending_choice().is_some() {
+                self.resolution.suspended_batch = Some(window);
+                return Ok(());
+            }
+            self.run_last_words(window)?;
+            if self.state.pending_choice().is_some() {
+                return Ok(());
             }
         }
         if !self.has_active_effect_ops() {
-            self.check_game_over();
+            self.check_game_over()?;
         }
+        Ok(())
     }
 
-    fn collect_death_batch(&mut self) -> (DeathBatch, i64) {
+    fn collect_death_batch(&mut self) -> RuleResult<(Option<DeathBatch>, i64)> {
         let mut records = vec![];
         let mut banish_replacements = 0;
         let batch_id = self.state.death_queue.len() as i64 + 1;
         for pi in 0..2i64 {
             // Keep the original board positions while snapshotting only entities that will leave.
-            let snapshot: Vec<_> = self.p(pi).board.iter().enumerate().filter_map(|(pos, entity)| {
-                match entity {
-                    BoardCard::Unit(u) if u.health <= 0 => Some((pos, entity.clone())),
-                    BoardCard::Amulet(a) if a.pending_destroy => Some((pos, entity.clone())),
-                    _ => None,
-                }
-            }).collect();
+            let snapshot: Vec<_> = self
+                .p(pi)
+                .board
+                .iter()
+                .enumerate()
+                .filter(|(_, entity)| entity.pending_death())
+                .map(|(pos, entity)| (pos, entity.clone()))
+                .collect();
             for &(pos, ref entity) in &snapshot {
                 match entity {
                     BoardCard::Unit(u) if u.health <= 0 => {
-                        let cause = match death_cause_get(&self.death_causes, u.entity_id) {
-                            Some(c) => {
-                                self.death_causes.retain(|(k, _)| *k != u.entity_id);
-                                c
-                            }
-                            None => DeathCause::ZeroHealth,
-                        };
+                        let cause =
+                            death_cause_get(&self.resolution.death_causes, u.entity_id).unwrap_or(DeathCause::ZeroHealth);
                         if self.banishes_on_leave(entity) {
-                            self.banish_board_entity(u.entity_id, pi, Some(cause));
+                            self.banish_board_entity(u.entity_id, pi, Some(cause))?;
                             banish_replacements += 1;
                             continue;
                         }
@@ -248,14 +243,23 @@ impl Engine {
                         let token = is_token(u.definition, Some(origin)) || so == Some(CardOrigin::Token);
                         let idx = self.board_index(pi, u.entity_id).unwrap();
                         self.remove_board_at(pi, idx);
-                        self.send_to_graveyard_full(pi, u.definition, cause.as_str(), Some(u.entity_id), derived, origin, token, so);
+                        self.send_to_graveyard_full(
+                            pi,
+                            u.definition,
+                            cause.as_str(),
+                            Some(u.entity_id),
+                            derived,
+                            origin,
+                            token,
+                            so,
+                        );
                         self.record_destroyed_follower(pi, u.definition, cause, derived, token, origin, so);
                         records.push(record);
                     }
                     BoardCard::Amulet(a) if a.pending_destroy => {
                         let cause = if Self::is_earth_sigil_amulet(entity) && a.earth_sigil_count == 0 {
                             DeathCause::EarthSigilDepleted
-                        } else if a.countdown.map_or(false, |c| c <= 0) {
+                        } else if a.countdown.is_some_and(|c| c <= 0) {
                             DeathCause::CountdownExpired
                         } else {
                             DeathCause::EffectDestroy
@@ -286,202 +290,107 @@ impl Engine {
                         let token = is_token(a.definition, Some(origin)) || so == Some(CardOrigin::Token);
                         let idx = self.board_index(pi, a.entity_id).unwrap();
                         self.remove_board_at(pi, idx);
-                        self.send_to_graveyard_full(pi, a.definition, cause.as_str(), Some(a.entity_id), derived, origin, token, so);
-                        let mode = rb().modes_for(a.definition.card_id).iter().find(|m| Some(&m.mode_id) == a.play_mode_id.as_ref());
+                        self.send_to_graveyard_full(
+                            pi,
+                            a.definition,
+                            cause.as_str(),
+                            Some(a.entity_id),
+                            derived,
+                            origin,
+                            token,
+                            so,
+                        );
+                        let mode = rb()
+                            .modes_for(a.definition.card_id)
+                            .iter()
+                            .find(|m| Some(&m.mode_id) == a.play_mode_id.as_ref());
                         let sc = match mode {
                             Some(m) => m.countdown,
                             None => rb().countdown_for(a.definition.card_id),
                         };
-                        self.record_destroyed_amulet(pi, a.definition, cause, derived, token, origin, so, a.play_mode_id.clone(), sc);
+                        self.record_destroyed_amulet(
+                            pi,
+                            a.definition,
+                            cause,
+                            derived,
+                            token,
+                            origin,
+                            so,
+                            a.play_mode_id.clone(),
+                            sc,
+                        );
                         records.push(record);
                     }
                     _ => {}
                 }
             }
         }
-        (DeathBatch { records, batch_id }, banish_replacements)
+        Ok(((!records.is_empty()).then(|| DeathBatch { records: records.into(), batch_id }), banish_replacements))
     }
 
-    fn lw_order_key(&self, r: &DeathRecord) -> (i64, i64, i64) {
-        (if r.owner == self.state.active_player { 0 } else { 1 }, r.owner, r.board_position)
-    }
-    pub fn death_batch_ordered_records(&self, b: &DeathBatch) -> Vec<DeathRecord> {
-        let mut v = b.records.clone();
-        v.sort_by_key(|r| self.lw_order_key(r));
-        v
-    }
-    fn death_record_order_index(&self, ordered: &[DeathRecord], r: &DeathRecord) -> i64 {
-        ordered.iter().position(|c| c.entity_id == r.entity_id).map_or(-1, |i| i as i64)
-    }
-    fn death_batch_composition(b: &DeathBatch) -> (i64, i64, Val) {
-        let mut tf = 0;
-        let mut ta = 0;
-        let mut owners = vec![];
-        for owner in 0..2i64 {
-            let recs: Vec<&DeathRecord> = b.records.iter().filter(|r| r.owner == owner).collect();
-            let fc = recs.iter().filter(|r| &*r.card_type != "护符").count() as i64;
-            let ac = recs.iter().filter(|r| &*r.card_type == "护符").count() as i64;
-            tf += fc;
-            ta += ac;
-            owners.push(Val::Dict(dict! {
-                "owner" => owner,
-                "record_count" => recs.len() as i64,
-                "follower_count" => fc,
-                "amulet_count" => ac,
-            }));
-        }
-        (tf, ta, Val::List(owners))
-    }
-    pub fn death_batch_event_metadata(&self, b: &DeathBatch) -> Dict {
-        let ordered = self.death_batch_ordered_records(b);
-        let (tf, ta, oc) = Self::death_batch_composition(b);
-        let summaries: Vec<Val> = ordered
-            .iter()
-            .map(|r| {
-                Val::Dict(dict! {
-                    "batch_order_index" => self.death_record_order_index(&ordered, r),
-                    "owner" => r.owner,
-                    "entity_id" => r.entity_id,
-                    "card_id" => r.card_id,
-                    "card_type" => Val::Str(r.card_type.clone()),
-                    "board_position" => r.board_position,
-                    "cause" => r.cause.as_str(),
-                    "allows_last_words" => r.allows_last_words,
-                    "keywords" => Val::List(r.effective_keywords.iter().map(|k| Val::Str(k.clone())).collect()),
-                })
-            })
-            .collect();
-        dict! {
-            "batch_id" => b.batch_id,
-            "count" => b.records.len() as i64,
-            "batch_record_count" => b.records.len() as i64,
-            "active_player" => self.state.active_player,
-            "follower_count" => tf,
-            "amulet_count" => ta,
-            "owner_counts" => oc,
-            "ordered_records" => Val::List(summaries),
-        }
-    }
-    pub fn death_event_metadata(&self, b: &DeathBatch, r: &DeathRecord) -> Dict {
-        let (tf, ta, oc) = Self::death_batch_composition(b);
-        let ordered = self.death_batch_ordered_records(b);
-        dict! {
-            "card_id" => r.card_id,
-            "cause" => r.cause.as_str(),
-            "batch_id" => b.batch_id,
-            "batch_order_index" => self.death_record_order_index(&ordered, r),
-            "batch_record_count" => b.records.len() as i64,
-            "batch_follower_count" => tf,
-            "batch_amulet_count" => ta,
-            "batch_owner_counts" => oc,
-            "active_player" => self.state.active_player,
-            "owner" => r.owner,
-            "card_type" => Val::Str(r.card_type.clone()),
-            "board_position" => r.board_position,
-            "keywords" => Val::List(r.effective_keywords.iter().map(|k| Val::Str(k.clone())).collect()),
-            "attack" => r.attack,
-            "health" => r.health,
-            "evolved" => r.evolved,
-            "super_evolved" => r.super_evolved,
-        }
-    }
-
-    pub fn source_snapshot_from_death_record(r: &DeathRecord) -> SourceStateSnapshot {
-        SourceStateSnapshot {
-            entity_id: r.entity_id,
-            controller: r.owner,
-            card_id: r.card_id,
-            card_type: r.card_type.clone(),
-            attack: r.attack,
-            health: r.health,
-            evolved: r.evolved,
-            super_evolved: r.super_evolved,
-            effective_keywords: r.effective_keywords.iter().map(|k| -> &'static str { leak_str(k) }).collect(),
-        }
-    }
-
-    fn execute_last_words(&mut self, r: &DeathRecord, b: &DeathBatch) {
-        self.step();
-        let mut ev = GameEvent::new(EventType::LastWordsStart, r.owner);
-        ev.source_id = Some(r.entity_id);
-        ev.metadata = self.death_event_metadata(b, r);
-        self.emit(ev);
-        let mut ops: Vec<OpRef> = if r.allows_printed_last_words {
-            rb().operations_for(r.card_id, Trigger::LastWords).to_vec()
-        } else {
-            vec![]
-        };
-        for g in &r.granted_last_words {
-            ops.extend(g.iter().cloned());
-        }
-        if ops.is_empty() && r.allows_printed_last_words && &*r.card_type == "护符" {
-            ops = rb().operations_for(r.card_id, Trigger::CountdownExpired).to_vec();
-        }
-        if !ops.is_empty() {
-            self.queue_effects(
-                r.definition,
-                Some(r.entity_id),
-                ops.into(),
-                r.owner,
-                "谢幕曲",
-                StartOpts { source_snapshot: Some(Self::source_snapshot_from_death_record(r)), ..Default::default() },
-            );
-        }
-    }
-
-    /// A leader at 0 health has lost and nothing brings it back (user-confirmed
-    /// game behaviour): the game ends at the first resolution boundary after the
-    /// damage, before any trigger, last words or remaining effect text runs.
-    /// Damage dealt inside one operation (e.g. 残虐的炸裂 hitting both leaders)
-    /// lands before this check, so `check_game_over`'s simultaneous-death rule
-    /// still applies to it.
-    pub fn check_leader_death(&mut self) {
+    pub(in crate::engine) fn check_leader_death(&mut self) -> RuleResult {
         if !self.terminated() && (self.p(0).health <= 0 || self.p(1).health <= 0) {
-            self.check_game_over();
+            self.check_game_over()?;
         }
+        Ok(())
     }
 
-    pub fn check_game_over(&mut self) {
-        let dead: Vec<i64> = (0..2).filter(|&i| self.p(i).health <= 0).collect();
-        if !dead.is_empty() {
-            self.state.winner = if dead.len() == 2 {
-                Some(1 - self.state.active_player)
-            } else {
-                Some(1 - dead[0])
-            };
-            self.state.phase = Phase::Finished;
+    pub(in crate::engine) fn check_game_over(&mut self) -> RuleResult {
+        let winner = match (self.p(0).health <= 0, self.p(1).health <= 0) {
+            (true, true) => Some(1 - self.state.active_player()),
+            (true, false) => Some(1),
+            (false, true) => Some(0),
+            (false, false) => None,
+        };
+        if let Some(winner) = winner {
+            self.state.finish(winner)?;
         }
         // Upstream checks `not self.logs[-1].startswith(...)`; with text logs
         // disabled (training mode) that is always true, so GAME_ENDED is
         // emitted on every call once the match is over.
         if self.terminated() {
             let mut ev = GameEvent::new(EventType::GameEnded, self.current_player());
-            ev.metadata = dict! {"winner" => self.state.winner};
+            ev.metadata = dict! {"winner" => self.state.winner()};
             self.emit(ev);
-            self.resolve_event_queue();
+            self.resolve_event_queue()?;
         }
+        Ok(())
     }
 
-    pub fn is_earth_sigil_amulet(e: &BoardCard) -> bool {
+    pub(in crate::engine) fn is_earth_sigil_amulet(e: &BoardCard) -> bool {
         matches!(e, BoardCard::Amulet(a) if a.definition.has_ability(AbilityKeyword::EarthSigil))
     }
 
-    pub fn banishes_on_leave(&self, e: &BoardCard) -> bool {
-        rb().banish_on_leave(e.definition().card_id) && !matches!(e, BoardCard::Unit(u) if u.printed_abilities_removed)
+    pub(in crate::engine) fn banishes_on_leave(&self, e: &BoardCard) -> bool {
+        e.definition().passive.banish_on_leave && !matches!(e, BoardCard::Unit(u) if u.printed_abilities_removed)
     }
 
-    pub fn banish_board_entity(&mut self, eid: i64, owner: i64, replaced: Option<DeathCause>) {
+    pub fn banish_board_entity(&mut self, eid: i64, owner: i64, replaced: Option<DeathCause>) -> RuleResult {
+        self.banish_board_entity_with_cause(eid, owner, replaced, None)?;
+        Ok(())
+    }
+
+    pub(in crate::engine) fn banish_board_entity_with_cause(
+        &mut self,
+        eid: i64,
+        owner: i64,
+        replaced: Option<DeathCause>,
+        banish_cause: Option<&'static str>,
+    ) -> RuleResult {
         let idx = match self.board_index(owner, eid) {
-            None => return,
+            None => return Ok(()),
             Some(i) => i,
         };
         let entity = self.remove_board_at(owner, idx);
         let def = entity.definition();
-        self.pm(owner).banished.push(def);
+        hist_mut(&mut self.pm(owner).banished).push(def);
         let snap = Val::Board(ObjRef::of(&entity));
         let mut md = dict! {"source" => snap.clone()};
         if let Some(c) = replaced {
             md.set("replaced_leave_cause", c.as_str());
+        }
+        if let Some(cause) = banish_cause {
+            md.set("cause", cause);
         }
         let mut ev = GameEvent::new(EventType::CardBanished, owner);
         ev.source_id = Some(eid);
@@ -507,28 +416,15 @@ impl Engine {
         let ops = rb().operations_for(def.card_id, Trigger::Banished).clone();
         let removed = matches!(&entity, BoardCard::Unit(u) if u.printed_abilities_removed);
         if !ops.is_empty() && !removed {
-            self.queue_effects(def, Some(eid), ops, owner, "消失时", StartOpts::default());
+            self.queue_effects(def, Some(eid), ops, owner, "消失时", StartOpts::default())?;
         }
+        Ok(())
     }
 
-    pub fn execute_banish(&mut self, target_id: Option<i64>, _fid: u64) {
-        let eid = self.find_board_entity(target_id).entity_id();
-        let owner = self.entity_owner(eid);
-        self.banish_board_entity(eid, owner, None);
+    pub(in crate::engine) fn execute_banish(&mut self, target_id: Option<i64>, _fid: u64) -> RuleResult {
+        let eid = self.find_board_entity(target_id)?.entity_id();
+        let owner = self.entity_owner(eid)?;
+        self.banish_board_entity(eid, owner, None)?;
+        Ok(())
     }
-}
-
-pub fn leak_str(s: &str) -> &'static str {
-    // Keyword strings come from a small closed set; intern them.
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-    static SET: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
-    let m = SET.get_or_init(|| Mutex::new(HashSet::new()));
-    let mut g = m.lock().unwrap();
-    if let Some(&x) = g.get(s) {
-        return x;
-    }
-    let l: &'static str = Box::leak(s.to_string().into_boxed_str());
-    g.insert(l);
-    l
 }

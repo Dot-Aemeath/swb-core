@@ -1,6 +1,7 @@
 //! Stress tests for the thread-caching global allocator (`swb_core::talloc`).
-//! With the default `talloc` feature the crate installs it as `#[global_allocator]`,
-//! so everything here runs on it.
+//! Link swb_core explicitly so the test program uses its global allocator.
+#![cfg(feature = "thread-cache")]
+extern crate swb_core;
 
 use std::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
 use std::sync::mpsc;
@@ -31,7 +32,7 @@ fn sizes_alignment_zeroed_and_realloc() {
         let align = 1usize << (lcg(&mut x) % 7); // 1..=64
         let layout = Layout::from_size_align(size, align).unwrap();
         unsafe {
-            let p = if lcg(&mut x) % 2 == 0 { alloc(layout) } else { alloc_zeroed(layout) };
+            let p = if lcg(&mut x).is_multiple_of(2) { alloc(layout) } else { alloc_zeroed(layout) };
             assert!(!p.is_null());
             assert_eq!(p as usize % align, 0);
             fill(p, size, 7);
@@ -44,7 +45,9 @@ fn sizes_alignment_zeroed_and_realloc() {
         }
     }
     unsafe {
-        for size in [1usize, 15, 16, 17, 511, 512, 513, 1024, 1025, 4096, 4097, 100_000] {
+        for size in
+            [1usize, 15, 16, 17, 511, 512, 513, 1024, 1025, 2048, 2049, 2512, 2560, 2561, 3072, 3073, 4096, 4097, 100_000]
+        {
             let l = Layout::from_size_align(size, 8).unwrap();
             let p = alloc(l);
             fill(p, size, 1);

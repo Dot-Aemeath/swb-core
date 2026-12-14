@@ -15,7 +15,7 @@ fn flag_countdown_after(mode_id: &'static str, mana: i64) -> Option<i64> {
     let filler = b.card(90021120).unwrap(); // 铁甲骑士
     let cfg = GameConfig { starting_player: Some(0), enable_mulligan: false, ..GameConfig::official() };
     let mut e = Engine::new(vec![filler; 40], vec![filler; 40], 2, 2, 11, cfg);
-    e.reset(Some(11));
+    e.reset(Some(11)).unwrap();
     {
         let p = e.pm(0);
         p.mana = mana;
@@ -28,11 +28,10 @@ fn flag_countdown_after(mode_id: &'static str, mana: i64) -> Option<i64> {
     e.pm(0).board.push(BoardCard::Amulet(a));
     let id = e.state.allocate_entity_id();
     e.pm(0).hand.push(Engine::make_hand_card(jailer, id, CardOrigin::Deck, None, &[]));
-    e.pm(0).hand_entity_ids.push(id);
     let hand_index = e.p(0).hand.len() as i64 - 1;
-    e.apply(&Command::PlayCard { player_index: 0, hand_index, mode_id: mode_id.into() });
-    assert!(e.state.pending_choice.is_none());
-    e.find_board_entity(Some(fid)).as_amulet().unwrap().countdown
+    e.apply(&Command::PlayCard { player_index: 0, hand_index, mode_id: mode_id.into() }).unwrap();
+    assert!(e.state.pending_choice().is_none());
+    e.find_board_entity(Some(fid)).unwrap().as_amulet().unwrap().countdown
 }
 
 #[test]
