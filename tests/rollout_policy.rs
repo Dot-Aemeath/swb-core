@@ -52,7 +52,7 @@ impl RolloutPolicy for Probe {
         assert_eq!(b.layout, self.format);
         assert_eq!(b.observations.len(), b.rows * b.layout.width());
         assert_eq!(b.masks.len(), if self.masks { b.rows * ACTION_SIZE } else { 0 });
-        assert!(b.masks.chunks_exact(ACTION_SIZE).all(|row| row.contains(&1) && row.iter().all(|&x| x <= 1)));
+        assert!(b.masks.as_chunks::<ACTION_SIZE>().0.iter().all(|row| row.contains(&1) && row.iter().all(|&x| x <= 1)));
         let mut logits = Vec::with_capacity(b.rows * ACTION_SIZE);
         let mut values = vec![];
         for row in b.observations.chunks_exact(b.layout.width()) {

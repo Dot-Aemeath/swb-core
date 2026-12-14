@@ -89,10 +89,10 @@ pub(super) fn prepare(
         }
         logits = policy.predict(observations, need.iter().map(|&i| roots[i].acts.as_slice()))?.logits;
     }
-    let mut rows = logits.chunks_exact(ACTION_SIZE);
+    let mut rows = logits.as_chunks::<ACTION_SIZE>().0.iter();
     let mut decisions = Vec::with_capacity(roots.len());
     for p in roots {
-        let scores =
+        let scores: &[f32] =
             if p.acts.len() > 1 && p.shared_win.is_none() { rows.next().ok_or("missing root policy row")? } else { &[] };
         decisions.push(candidates::select(p, scores, cfg)?);
     }

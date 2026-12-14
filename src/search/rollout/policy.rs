@@ -102,7 +102,7 @@ impl<'a> Policy<'a> {
         let mut masks = Vec::new();
         if self.masks {
             masks.resize(rows * ACTION_SIZE, 0);
-            for (row, legal) in masks.chunks_exact_mut(ACTION_SIZE).zip(actions) {
+            for (row, legal) in masks.as_chunks_mut::<ACTION_SIZE>().0.iter_mut().zip(actions) {
                 for &a in legal {
                     row[a as usize] = 1;
                 }

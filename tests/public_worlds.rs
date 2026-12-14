@@ -862,7 +862,7 @@ fn super_evolve_fool_decks_over_forty_do_not_encode_the_next_draw() {
     assert!(first4 == second4, "v4 identifies the 41st card");
     let mut expected: Vec<_> = e.core.p(0).deck.iter().map(|d| d.card.index as u16 + 1).collect();
     expected.sort_unstable();
-    let ids = |slice: &[u8]| slice.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
+    let ids = |slice: &[u8]| slice.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect::<Vec<_>>();
     assert_eq!(ids(&first3[896..976]), expected[..40]);
     let off = swb_core::obs_v4::V4_DECK_OFF;
     assert_eq!(ids(&first4[off..off + 80]), expected[..40].iter().map(|v| v + 1).collect::<Vec<_>>());

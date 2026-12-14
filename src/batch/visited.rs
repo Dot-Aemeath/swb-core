@@ -32,8 +32,8 @@ pub(super) fn obs_hash(bytes: &[u8]) -> u64 {
         let mut v2 = XXH64_P2;
         let mut v3 = 0;
         let mut v4 = 0u64.wrapping_sub(XXH64_P1);
-        let mut chunks = bytes.chunks_exact(32);
-        for c in &mut chunks {
+        let (chunks, tail) = bytes.as_chunks::<32>();
+        for c in chunks {
             v1 = xxh64_round(v1, u64le(&c[0..]));
             v2 = xxh64_round(v2, u64le(&c[8..]));
             v3 = xxh64_round(v3, u64le(&c[16..]));
@@ -48,7 +48,7 @@ pub(super) fn obs_hash(bytes: &[u8]) -> u64 {
         h = xxh64_merge_round(h, v2);
         h = xxh64_merge_round(h, v3);
         h = xxh64_merge_round(h, v4);
-        rest = chunks.remainder();
+        rest = tail;
     } else {
         h = XXH64_P5;
     }

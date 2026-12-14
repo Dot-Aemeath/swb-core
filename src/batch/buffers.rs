@@ -130,7 +130,7 @@ impl Bufs<'_> {
         let mut oracle = self.oracle.map(|v| v.chunks_exact_mut(rw));
         let mut players = self.players;
         for (i, ((s, obs), mask)) in
-            slots.iter_mut().zip(self.obs.chunks_exact_mut(ow)).zip(self.mask.chunks_exact_mut(ACTION_SIZE)).enumerate()
+            slots.iter_mut().zip(self.obs.chunks_exact_mut(ow)).zip(self.mask.as_chunks_mut::<ACTION_SIZE>().0).enumerate()
         {
             let mut or = oracle.as_mut().and_then(Iterator::next);
             s.last_truncated = false;

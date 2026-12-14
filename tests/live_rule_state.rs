@@ -552,8 +552,12 @@ fn successive_michelles_report_only_the_old_pair_with_an_extra_barrier() {
             let mut bytes = [0; OBS_V3_SIZE];
             encode_v3(&env.core, viewer, &mut bytes).unwrap();
             let start = 104 + viewer as usize * 60;
-            let slots: Vec<_> =
-                bytes[start..start + 60].chunks_exact(12).map(|row| (row[7] & 16 != 0, row[10], row[11])).collect();
+            let slots: Vec<_> = bytes[start..start + 60]
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .map(|row| (row[7] & 16 != 0, row[10], row[11]))
+                .collect();
             assert_eq!(slots, [(true, 0, 1), (true, 0, 1), (true, 0, 0), (true, 0, 0), (false, 0, 0)]);
         }
     }
