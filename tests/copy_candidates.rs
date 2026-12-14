@@ -531,6 +531,22 @@ fn check_possible(e: &Env, seat: i64, check: impl Fn(&swb_core::state::HandCard)
 }
 
 #[test]
+fn copied_hand_discount_uses_the_same_health_before_an_end_heal() {
+    let mut e = base(MONKEY, &[10954120]);
+    e.step(PLAY_OFFSET).unwrap();
+    e.core
+        .summon_follower_to_board(0, bundle().card(10153110).unwrap(), "test", swb_core::state::CardOrigin::Generated)
+        .unwrap();
+    e.core.pm(0).health = 11;
+    e.step(END_TURN).unwrap();
+    assert_eq!(e.core.p(0).health, 13);
+    check_possible(&e, 1, |h| {
+        assert_eq!(h.card_id(), 10954120);
+        assert_eq!(h.current_cost(), 7);
+    });
+}
+
+#[test]
 fn the_copied_killing_blow_receives_the_owners_end_discount() {
     for (id, hp, combo, amount) in
         [(90014320, 20, 0, 1), (10954120, 12, 0, 1), (10954120, 13, 0, 0), (10913310, 19, 2, 1), (10913310, 19, 1, 0)]

@@ -174,6 +174,7 @@ impl Engine {
                         let mut ctx = self.ectx(owner);
                         if ev.etype == EventType::TurnEnded && ev.player_index == owner {
                             ctx.combo_override = ev.metadata.int("cards_played_this_turn");
+                            ctx.health_override = Self::end_hand_health(&ev.metadata, eid);
                         }
                         if evaluate_conditions_without_target(&d.conditions, &ctx) != Partial::True {
                             continue;

@@ -7,6 +7,11 @@ use crate::eval::{evaluate_conditions_without_target, Partial};
 use crate::val::Val;
 
 impl Engine {
+    pub(super) fn end_hand_health(metadata: &Dict, entity: i64) -> Option<i64> {
+        metadata.int("end_next_entity").filter(|&next| entity < next)?;
+        metadata.int("end_health")
+    }
+
     pub(super) fn listener_scope_matches(
         owner: i64,
         d: &CardListenerDefinition,
@@ -201,6 +206,9 @@ impl Engine {
                 ctx.source_spellboost_count = sb;
                 if b.event == EventType::TurnEnded && b.player == owner {
                     ctx.combo_override = b.metadata.int("cards_played_this_turn");
+                    if zone == ListenerZone::Hand {
+                        ctx.health_override = Self::end_hand_health(&b.metadata, eid);
+                    }
                 }
                 if evaluate_conditions_without_target(&d.conditions, &ctx) != Partial::True {
                     continue;

@@ -41,6 +41,8 @@ pub struct EvalContext<'a> {
     pub follower_entries: &'a [FollowerEntryRecord],
     /// `combo_override`: combo snapshot carried by `turn_ended` listeners.
     pub combo_override: Option<i64>,
+    /// Controller health when an existing hand card became eligible at turn end.
+    pub health_override: Option<i64>,
     /// From `EffectFrame::rally_override`: pre-play Rally snapshot used by a
     /// played follower's fanfare (excludes both the follower and copies summoned
     /// during the same fanfare).
@@ -73,6 +75,7 @@ impl<'a> EvalContext<'a> {
             destroyed_followers: &[],
             follower_entries: &[],
             combo_override: None,
+            health_override: None,
             rally_override: None,
         }
     }

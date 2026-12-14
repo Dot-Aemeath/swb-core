@@ -127,9 +127,9 @@ pub fn evaluate_condition(cond: &Condition, ctx: Option<&EvalContext>) -> bool {
                 Some(tg) => cond.card_type.as_deref() == Some(tg.effective_card_type()),
             }
         }
-        C::ControllerHealthAtMost => player.health <= cond.value,
-        C::ControllerHealthAtLeast => player.health >= cond.value,
-        C::ControllerHealthGreaterThanOpponent => player.health > opponent.health,
+        C::ControllerHealthAtMost => ctx.health_override.unwrap_or(player.health) <= cond.value,
+        C::ControllerHealthAtLeast => ctx.health_override.unwrap_or(player.health) >= cond.value,
+        C::ControllerHealthGreaterThanOpponent => ctx.health_override.unwrap_or(player.health) > opponent.health,
         C::OpponentHealthAtMost => opponent.health <= cond.value,
         C::OpponentHealthAtLeast => opponent.health >= cond.value,
         C::ControllerBoardCountAtLeast => player.board.len() as i64 >= cond.value,

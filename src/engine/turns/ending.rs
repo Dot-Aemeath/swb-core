@@ -10,15 +10,23 @@ pub(super) enum Record {
     Effect(Frozen),
 }
 
+/// Only cards already in hand can use the pre-crest health total.
+/// Hand entries receive fresh entity ids, including draws in this window.
+#[derive(Clone, Copy)]
+pub(super) struct HandWindow {
+    pub(super) health: i64,
+    pub(super) next_entity: i64,
+}
+
 #[derive(Clone)]
 pub(super) enum End {
     Begin,
     Refund,
     Freeze,
-    Records(VecDeque<Record>),
-    LastWords,
-    Invoke,
-    TurnEnded,
+    Records(VecDeque<Record>, HandWindow),
+    LastWords(HandWindow),
+    Invoke(HandWindow),
+    TurnEnded(HandWindow),
     Expire,
     Switch,
 }
@@ -39,14 +47,15 @@ impl Engine {
                 Freeze
             }
             Freeze => {
+                let hand = HandWindow { health: self.p(pi).health, next_entity: self.state.next_entity_id };
                 let records = self.collect_turn_end_records(pi)?;
                 self.begin_last_words_deferral()?;
                 self.dispatch_emblem_triggers("turn_end", Some(pi), None, None, None, true)?;
-                Records(records)
+                Records(records, hand)
             }
-            Records(mut rest) => {
+            Records(mut rest, hand) => {
                 match rest.pop_front() {
-                    None => return Ok(Some(LastWords)),
+                    None => return Ok(Some(LastWords(hand))),
                     Some(Record::Listener(r)) => {
                         self.dispatch_listener_records(&self.turn_end_event(pi), vec![r])?;
                         if self.state.pending_choice().is_none() && !self.terminated() {
@@ -55,24 +64,29 @@ impl Engine {
                     }
                     Some(Record::Effect(source)) => source.run(self, "回合结束")?,
                 }
-                Records(rest)
+                Records(rest, hand)
             }
-            LastWords => {
+            LastWords(hand) => {
                 if self.end_last_words_deferral()? {
-                    Invoke
+                    Invoke(hand)
                 } else {
-                    LastWords
+                    LastWords(hand)
                 }
             }
-            Invoke => {
+            Invoke(hand) => {
                 self.invoke_turn_end_cards(pi)?;
                 self.settle()?;
-                TurnEnded
+                TurnEnded(hand)
             }
-            TurnEnded => {
+            TurnEnded(hand) => {
                 // Board listeners ran above. Hand listeners see the combo
                 // and protection of this turn, before expiration.
-                self.emit(self.turn_end_event(pi));
+                let mut event = self.turn_end_event(pi);
+                if hand.health != self.p(pi).health {
+                    event.metadata.set("end_health", hand.health);
+                    event.metadata.set("end_next_entity", hand.next_entity);
+                }
+                self.emit(event);
                 self.settle()?;
                 Expire
             }

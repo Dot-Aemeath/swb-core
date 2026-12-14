@@ -7,6 +7,51 @@ use swb_core::env::{Env, END_TURN, PLAY_OFFSET};
 use swb_core::search::live::{build, view};
 
 #[test]
+fn colonel_last_words_cannot_cancel_an_eligible_hand_discount() {
+    load_bundle(concat!(env!("CARGO_MANIFEST_DIR"), "/data/bundle.json")).unwrap();
+    for (hp, cost, expected) in [(11, 6, 5), (11, 7, 6), (12, 6, 5), (13, 6, 6), (10, 6, 5)] {
+        let mut e = build(
+            &serde_json::from_value(json!({
+                "first":1,"turn":20,
+                "me":{"class_id":5,"turns_started":10,"hp":hp,"deck":[10001110],
+                      "hand":[10954120],"hand_info":[{"cost":cost}],
+                      "emblems":[{"id":"istyndet_vs_mitilykket"}],
+                      "board":[{"kind":"unit","card":10952110,"atk":4,"hp":6}]},
+                "opp":{"class_id":1,"turns_started":10,"deck_count":5,
+                       "board":[{"kind":"unit","card":10001110,"atk":2,"hp":2}]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(e.core.p(0).hand[0].cost(), cost);
+        e.step(END_TURN).unwrap();
+        assert!(e.core.p(0).board.is_empty());
+        assert_eq!(e.core.p(0).health, hp + 2);
+        assert_eq!(e.core.p(0).hand[0].cost(), expected, "hp={hp}, cost={cost}");
+    }
+}
+
+#[test]
+fn a_card_drawn_after_an_end_heal_does_not_inherit_earlier_health() {
+    load_bundle(concat!(env!("CARGO_MANIFEST_DIR"), "/data/bundle.json")).unwrap();
+    let mut e = build(
+        &serde_json::from_value(json!({
+            "first":0,"turn":15,
+            "me":{"class_id":5,"turns_started":8,"hp":11,"hand":[10954120],"deck":[10954120],
+                  "board":[{"kind":"unit","card":10153110,"atk":1,"hp":1},
+                           {"kind":"unit","card":10704120,"atk":1,"hp":3}]},
+            "opp":{"class_id":2,"turns_started":7,"deck_count":5}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    e.step(END_TURN).unwrap();
+    let p = e.core.p(0);
+    assert_eq!(p.health, 13);
+    assert_eq!((p.hand[0].cost(), p.hand[1].cost()), (7, 8));
+}
+
+#[test]
 fn a_hand_listener_survives_an_end_draw_without_triggering_twice() {
     load_bundle(concat!(env!("CARGO_MANIFEST_DIR"), "/data/bundle.json")).unwrap();
     for cid in [10954120, 10913310] {

@@ -41,10 +41,10 @@ impl Turn {
                 End::Begin => "begin",
                 End::Refund => "refund",
                 End::Freeze => "freeze",
-                End::Records(_) => "records",
-                End::LastWords => "last_words",
-                End::Invoke => "invoke",
-                End::TurnEnded => "transition",
+                End::Records(..) => "records",
+                End::LastWords(_) => "last_words",
+                End::Invoke(_) => "invoke",
+                End::TurnEnded(_) => "transition",
                 End::Expire => "post_turn_ended",
                 End::Switch => "post_expiry",
             },
@@ -67,7 +67,9 @@ impl Turn {
     pub(in crate::engine) fn snapshot(&self) -> Dict {
         let mut d = dict! {"player_index"=>self.owner,"phase"=>self.label()};
         match &self.window {
-            Window::End(End::Records(rs)) => {
+            Window::End(End::Records(rs, hand)) => {
+                d.set("end_health", hand.health);
+                d.set("end_next_entity", hand.next_entity);
                 let values = rs
                     .iter()
                     .map(|r| match r {
@@ -76,6 +78,10 @@ impl Turn {
                     })
                     .collect();
                 d.set("remaining_records", Val::List(values));
+            }
+            Window::End(End::LastWords(hand) | End::Invoke(hand) | End::TurnEnded(hand)) => {
+                d.set("end_health", hand.health);
+                d.set("end_next_entity", hand.next_entity);
             }
             Window::End(_) => {}
             Window::Start(stage) => match stage {
