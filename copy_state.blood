@@ -205,7 +205,9 @@ priv fn record_copy_exit(mut p:Player,i:u64,tok:u64,paid:u8) {
     for j in 0..p.copy_pool.count[k].to_u64() {
         let c=unpack_face(p.copy_pool,mut at)
         if c.token.to_u64()!=tok { continue }
-        if paid!=255 && (p.copy_pool.price_unknown&copy_bit(k))==0 && copy_price(c)!=paid.to_u64() { continue }
+        let delta=h.known_more.to_i64()+h.timed_more.to_i64()-h.known_less.to_i64()-h.timed_less.to_i64()
+        if paid!=255 && (p.copy_pool.price_unknown&copy_bit(k))==0 &&
+            natural(copy_price(c).to_i64()+delta)!=paid.to_u64() { continue }
         if j<64 { low=low|(1<<j) }
         else { high=high|(1<<(j-64)) }
     }

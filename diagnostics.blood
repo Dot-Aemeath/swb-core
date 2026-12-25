@@ -1,0 +1,58 @@
+namespace swb
+
+// Explicit, read-only boundary inspection. The hot mask path deliberately
+// does not allocate a map or try to repair entries during diagnosis.
+priv struct BoundaryIssue {
+    fault:str=""
+    seat:u64=2
+    entity:u64=0
+    queued:u64=0
+    phase:u8=0
+}
+
+priv fn record_identity(mut seen:Map<u64,bool>,id:u64) ->bool {
+    if id==0 || (seen.lookup(id) ?? false) { return false }
+    seen.insert(id,true)
+    true
+}
+
+priv fn inspect_boundary(g:Battle) ->BoundaryIssue {
+    let r=g.request
+    if r.count!=0 {
+        if r.seat>1 || r.count>r.options.len() { return BoundaryIssue {fault:"ChoicePhase"} }
+        for i in 0..r.count {
+            for j in 0..i {
+                if r.options[i]==r.options[j] && r.objects[i]==r.objects[j] { return BoundaryIssue {fault:"ChoiceOptions"} }
+            }
+        }
+        for i in 0..g.flow.top {
+            let f=g.flow.stack[i]
+            if f.tag==JOB_TURN && f.seat.to_u64()!=g.active() {
+                return BoundaryIssue {fault:"TurnOwner",seat:r.seat.to_u64(),phase:f.phase}
+            }
+            if f.tag==JOB_PROGRAM && f.pc.to_u64()>=PROGRAM.len() { return BoundaryIssue {fault:"EffectCursor"} }
+        }
+        if !request_current(g) { return BoundaryIssue {fault:"ChoiceSource"} }
+    } else if g.flow.written!=g.flow.read || g.flow.top!=0 {
+        return BoundaryIssue {fault:"PendingResolution",queued:g.flow.written-g.flow.read}
+    }
+    let seen:Map<u64,bool>=Map.new()
+    for s in 0..2 {
+        let p:view Player=g.players[s]
+        for j in 0..p.cards+p.count {
+            let id=if j<p.cards { p.held[j].entity.to_u64() } else { p.board[j-p.cards].entity.to_u64() }
+            if !record_identity(mut seen,id) { return BoundaryIssue {fault:"EntityIdentity",seat:s,entity:id} }
+        }
+        for j in 0..p.count {
+            let u=p.board[j]
+            if p.perm[j].amulet!=0 { continue }
+            if u.attack!=natural(u.raw_attack.to_i64()) || u.hp>u.max_hp {
+                return BoundaryIssue {fault:"UnitStats",seat:s,entity:u.entity.to_u64()}
+            }
+            if u.remaining>u.capacity || (u.ready!=0 && u.remaining==0) {
+                return BoundaryIssue {fault:"AttackBudget",seat:s,entity:u.entity.to_u64()}
+            }
+        }
+    }
+    BoundaryIssue {}
+}

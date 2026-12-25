@@ -235,6 +235,7 @@ priv fn restore_copy_constraints(mut g:Battle,s:u64,r:LiveSide,own:bool) ->bool 
             let prev_k:i64=-1
             for kb in c.known_before {
                 if kb.len()!=2 || kb[0]<=prev_k || kb[0]<0 || kb[0].to_u64()>=w || live_id(kb[1])==0 { return false }
+                g.players[s].history.before_transform[kb[0].to_u64()]=live_id(kb[1]).to_u16()
                 prev_k=kb[0]
             }
         }
@@ -304,6 +305,7 @@ priv fn restore_copy_constraints(mut g:Battle,s:u64,r:LiveSide,own:bool) ->bool 
             h.copy_group=group_ids[anchor]
         } else {
             h.copy_kind=if c.transformed { 3 } else { 1 }
+            if !c.from_viewer && !c.from_opponent && c.candidates.len()>1 && !c.transformed { h.copy_kind=5 }
             if !c.from_viewer && !c.from_opponent && c.candidates.len()==1 {
                 let tok=live_id(c.candidates[0])
                 if tok==0 { return false }
@@ -320,6 +322,9 @@ priv fn restore_copy_constraints(mut g:Battle,s:u64,r:LiveSide,own:bool) ->bool 
                     pack_face(mut g.players[s].copy_pool,k,face)
                 }
                 h.copy_group=grp
+                if h.copy_kind==5 && c.spellboost>0 {
+                    boost_copy_pool(mut g.players[s],k,c.spellboost.to_u64())
+                }
             }
         }
         if c.anonymous_width is .Some(w) { h.anonymous_width=byte(w) }
@@ -426,12 +431,14 @@ priv fn restore_hand_links(mut g:Battle,s:u64,r:LiveSide) ->bool {
         else if slots!=expected_slots { return false }
     }
     g.players[s].history.fusion_links=1
+    if !load_links(mut g.players[s].history.links,r.hand_links) { return false }
     true
 }
 
 priv fn live_copies_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
     let own=s==viewer
     let p:view Player=g.players[s]
+    emit_links(p.history.links,mut r)
     for i in 0..p.history.ndiscounts.to_u64() {
         r.unplaced_copy_discounts.push(p.history.discounts[i].to_i64())
     }
@@ -452,7 +459,13 @@ priv fn live_copies_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
             cost_modifiers:wire_prices(h.public_cost,h.baseline,reset,g,viewer),
             stat_modifiers:wire_stats(h.public_atk,h.public_hp),
         }
-        if h.anonymous_width!=0 { row.anonymous_width=.Some(h.anonymous_width.to_u64()) }
+        if h.anonymous_width!=0 {
+            row.anonymous_width=.Some(h.anonymous_width.to_u64())
+            for j in 0..std.num.min(h.anonymous_width.to_u64(),9) {
+                let tok=p.history.before_transform[j].to_u64()
+                if tok!=0 { row.known_before.push([j.to_i64(),(BOOK[tok].packed>>32).to_i64()]) }
+            }
+        }
         if h.copy_link!=0 {
             let target=h.copy_link.to_u64()-1
             let mapped=for m in 0..k {
@@ -488,7 +501,14 @@ priv fn live_copies_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
                 if h.copy_kind==2 {
                     row.group=.Some(group_anchor[grp])
                 }
-                if own {
+                if h.copy_kind==5 {
+                    let at=p.copy_pool.begin[grp].to_u64()
+                    for _ in 0..p.copy_pool.count[grp].to_u64() {
+                        let face=unpack_face(p.copy_pool,mut at)
+                        row.candidates.push((BOOK[face.token.to_u64()].packed>>32).to_i64())
+                    }
+                    row.spellboost=p.held[i].public_boost.to_i64()
+                } else if own {
                     row.from_opponent=true
                 } else {
                     row.from_viewer=true

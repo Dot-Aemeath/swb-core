@@ -337,6 +337,17 @@ priv fn restore_deck_changes(mut h:History,items:[std.json.Value]) ->bool {
             let .Some(cid)=jval_i64(cv) else { return false }
             let tok=live_id(cid)
             if tok==0 || through<=0 || through.to_u64()>idx { return false }
+            // The shown draw consumes the newest still-compatible insertion.
+            let j=through.to_u64()
+            while j!=0 {
+                j-=1
+                let c=h.changes[j]
+                if c.kind==OP_REPLACE_DECK || (c.kind==OP_TRANSFORM_DECK_CARDS && c.first.to_u64()==tok) { break }
+                if c.kind==OP_ADD_CARD_TO_DECK && c.amount==0 && public_insertion(h,c,tok) {
+                    h.changes[j].amount=1
+                    break
+                }
+            }
             public_deck_note(mut h,DeckChange {kind:DECK_REVEAL,first:tok.to_u16(),count:byte(through.to_u64())})
         } else {
             return false

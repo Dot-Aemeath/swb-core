@@ -60,6 +60,7 @@ priv fn projected_hand(h: CardState, shown: bool) -> CardState {
     if shown || h.copy_kind != 0 { visible.public_evo = h.public_evo }
     if shown {
         visible.origin = if h.origin == 5 { 4 } else if h.origin == 6 { 0 } else { h.origin }
+        visible.uncertainty=h.uncertainty
         visible.fusion = h.fusion
         visible.fused_at = h.fused_at
         visible.atk = h.public_atk
@@ -73,7 +74,7 @@ priv fn projected_hand(h: CardState, shown: bool) -> CardState {
         visible.public_flags = h.public_flags
         visible.display = h.display
     } else {
-        visible.origin = if h.origin == 4 || h.origin == 5 { 4 } else { 0 }
+        visible.origin = if h.copy_kind == 3 { 4 } else { 0 }
     }
     visible
 }
@@ -213,6 +214,7 @@ priv fn projection_for(root: Battle, me: u64) -> Battle {
             visible.board[i].concealed = 0
             visible.perm[i].transformed = 0
         }
+        if visible.board[i].id>=90000000 { visible.board[i].generated=1 }
         visible.board[i].source_token = 0
     }
     copy_history_search(p.history, mut visible.history, p.activities)
@@ -289,7 +291,7 @@ priv fn projection_for(root: Battle, me: u64) -> Battle {
             visible.created[i] = bit8(if orig == 6 { is_tok }
                 else if orig == 8 { false }
                 else if orig == 1 || orig == 3 || orig == 4 || orig == 5 || orig == 7 { true }
-                else { (p.created[j]!=0) || is_tok })
+                else { p.created[j]!=0 })
         }
     }
     g.players[opp] = visible.clone()
@@ -853,6 +855,7 @@ priv fn req_accepts_word(h: History, r: EvidenceReq, word: u64) -> bool {
 // on the sampled pool without ever reading the real hidden deck (Rust deck.rs).
 priv fn replay_public_deck_changes(
     p: Player,
+    links:LinkRow,
     hidden_deck: [u64],
     deck_at: u64,
     total_count: u64,
@@ -958,7 +961,11 @@ priv fn replay_public_deck_changes(
             }
             if avail.is_empty() { continue }
             let missing = rng.below((c.count.to_u64() + 1).to_u32()) >= avail.len()
-            if c.mode == 0 && c.first == 0 {
+            let linked=linked_exit(links,LINK_RETURN+op_i)
+            let tracked=for li in links.slots.to_u64()..links.size.to_u64() {
+                if links.exits[li].to_u64()==LINK_RETURN+op_i { break true }
+            } else { false }
+            if linked==0 && ((tracked && reqs.is_empty()) || (c.mode == 0 && c.first == 0)) {
                 if !missing {
                     let pick = avail[rng.below(avail.len().to_u32())]
                     slot_from[pick] = op_i + 1
@@ -978,6 +985,7 @@ priv fn replay_public_deck_changes(
                     if t != 0 && match_entry(c.filter, BOOK[t.to_u64()].packed) { cands.push(t) }
                 }
             }
+            if linked!=0 { cands=[linked] }
             let valid_s: Vec<u64> = []
             let valid_tok: Vec<u16> = []
             let any_forced = false
@@ -1016,7 +1024,7 @@ priv fn replay_public_deck_changes(
                 }
                 valid_s = fs
                 valid_tok = ft
-            } else if missing {
+            } else if missing && linked==0 {
                 continue
             }
             if !valid_s.is_empty() {
@@ -1912,13 +1920,28 @@ priv fn determinize_battle_with_deck(
     if opp_class > 7 { return false }
     if !sample_hand_positions(mut out.players[opp], mut rng) { return false }
     place_anonymous_transform(mut out.players[opp], mut rng)
+    let width=for i in 0..out.players[opp].cards {
+        let w=out.players[opp].held[i].anonymous_width
+        if w!=0 { break w.to_u64() }
+    } else { 0 }
+    let ordinal:u64=0
+    for i in 0..out.players[opp].cards {
+        if ordinal>=width || out.players[opp].shown[i]!=0 { continue }
+        let t=out.players[opp].history.before_transform[ordinal]
+        if t!=0 && out.players[opp].held[i].anonymous_width==0 {
+            install_sample(mut out.players[opp],i,BOOK[t.to_u64()].packed)
+        }
+        ordinal+=1
+    }
     if !sample_known_effects(mut out.players[opp], mut rng) { return false }
 
+    let links=choose_links(mut out,opp,mut rng)
     // Partition hidden hand slots into deck-drawn vs private copies.
     let hidden_deck: Vec<u64> = []
     for i in 0..out.players[opp].cards {
         if (out.players[opp].shown[i]!=0) { continue }
         let h = out.players[opp].held[i]
+        if out.players[opp].hand[i]!=0 || paired_peer(links,i)<9 { continue }
         if h.copy_kind == 0 && h.known_copy == 0 && h.copy_history == 0 {
             hidden_deck.push(i)
         }
@@ -2110,6 +2133,7 @@ priv fn determinize_battle_with_deck(
     if total_count > 0 {
         replay_public_deck_changes(
             out.players[opp],
+            links,
             hidden_deck,
             deck_at,
             total_count,
@@ -2223,9 +2247,17 @@ priv fn determinize_battle_with_deck(
         }
     }
     for k in 0..std.num.min(priv_banish, 16) {
-        out.players[opp].history.exile[k] = sampled_ids[banish_at + k]
+        let linked=linked_exit(links,LINK_BANISH+k)
+        out.players[opp].history.exile[k] = if linked!=0 { linked } else { sampled_ids[banish_at + k] }
     }
 
+    for i in 0..out.players[opp].cards {
+        let peer=paired_peer(links,i)
+        if peer<9 && out.players[opp].hand[peer]!=0 {
+            let word=out.players[opp].hand[peer]
+            install_sample(mut out.players[opp],i,word)
+        }
+    }
     // Install private copy slots (after deck slots so leftmost peer links resolve).
     sample_private_copies(mut out, viewer, belief, mut rng)
     // Condition hidden fusion materials on visible transforming fusion results.

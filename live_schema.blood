@@ -150,7 +150,7 @@ priv fn emit_LiveCopyRuntime(r:LiveCopyRuntime,mut out:str) {
     out.push("}")
 }
 
-@derive(Copy, std.Json)
+@repr(C) @derive(Copy, std.Json)
 priv struct HandUncertainty {
     discount:u16=0
     surcharge:u16=0

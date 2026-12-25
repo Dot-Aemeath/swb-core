@@ -57,6 +57,9 @@ priv fn capture_foreign_deck(mut g:Battle,s:u64) ->u8 {
 
 priv fn attach_peer(mut p:Player,slot:u64,source:u64) {
     if slot>=p.cards || (p.shown[slot]!=0) { return }
+    if p.held[source].anonymous_width!=0 {
+        forget_runtime(mut p.held[slot])
+    }
     if p.held[slot].copy_kind==0 { p.held[slot].copy_kind=4 }
     p.held[slot].copy_link=byte(source+1)
     p.has_copies=1

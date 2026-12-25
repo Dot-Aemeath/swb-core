@@ -22,6 +22,8 @@ priv fn copy_history_search(src: History, mut dst: History, activities: u64) {
     dst.truncated = src.truncated
     dst.reveals = src.reveals
     dst.nreturns = src.nreturns
+    dst.before_transform=src.before_transform
+    dst.links = src.links.clone()
     dst.fusion_links = src.fusion_links
     dst.ndiscounts = src.ndiscounts
     dst.draw_group = src.draw_group

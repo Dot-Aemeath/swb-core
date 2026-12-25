@@ -185,7 +185,7 @@ priv fn replace_hand(mut p:Player,i:u64,new_card:u64,retain:bool) {
     if p.hand_watch!=0 && hand_listener(old) { p.hand_watch-=1 }
     if hand_listener(new_card>>32) { p.hand_watch+=1 }
     p.revision+=1
-    let was_token=(h.source_token!=0) || (old>=90000000 && (p.created[i]!=0) && h.origin==0)
+    let was_token=h.origin==7 || (h.source_token!=0) || (old>=90000000 && (p.created[i]!=0) && h.origin==0)
     p.held[i]=CardState { entity:h.entity,origin:4,revision:p.revision,source_token:bit8(was_token),
         fusion:if retain { h.fusion } else { 0 } }
     p.hand[i]=new_card

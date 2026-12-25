@@ -337,6 +337,7 @@ priv fn execute_instruction(mut g:Battle,job:Frame) {
         return
     }
     if op.kind==OP_TRANSFORM && (op.target==T_ALL_OWN_HAND || op.target==T_RANDOM_OWN_HAND) {
+        if op.target==T_ALL_OWN_HAND { retire_uncertain_costs(mut g.players[f.seat.to_u64()],op.filter) }
         forget_candidates(mut g.players[f.seat.to_u64()])
     }
     if (op.target==T_ALL_OWN_HAND || op.target==T_ALL_ENEMY_HAND) && op.filter!=0 &&
@@ -395,6 +396,10 @@ priv fn execute_instruction(mut g:Battle,job:Frame) {
         }
     }
     let s=f.seat.to_u64()
+    if op.target==T_OWN_HAND && c.n!=0 && (op.kind==OP_CHANGE_COST || op.kind==OP_SPELLBOOST_HAND) {
+        let amount=natural(numeric(g,f,op.amount_expr,op.amount,0))
+        record_hand_uncertainty(mut g.players[s],op,amount)
+    }
     if op.kind==OP_DISTRIBUTE_DAMAGE {
         let n=natural(numeric(g,f,op.amount_expr,op.amount,0))
         distribute(mut g,s,n,(op.flags&F_INCLUDE_LEADER)!=0)

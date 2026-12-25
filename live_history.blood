@@ -232,7 +232,7 @@ priv fn restore_history(mut g:Battle,s:u64,r:LiveSide,own:bool) ->bool {
 
 priv fn destroy_view(item:LedgerEntry,amulet:bool,flags:u8,own:bool,reanimated:bool=false) ->LiveDestroyed {
     let id=BOOK[item.token.to_u64()].packed>>32
-    let token=(flags&if amulet { 32 } else { 16 })!=0 && (own || id>=90000000)
+    let token=if own { (flags&if amulet { 32 } else { 144 })!=0 } else { id>=90000000 }
     let concealed=(flags&if amulet { 128 } else { 64 })!=0
     let derived=(!own && id>=90000000) || ((flags&if amulet { 64 } else { 32 })!=0 && (own || !concealed))
     let code=if amulet { (flags&15)+1 } else { item.source }
@@ -299,7 +299,7 @@ priv fn live_history_view(g:Battle,s:u64,own:bool,mut r:LiveSide) {
         let row=LiveGraveInfo {slot:j,cause:live_cause(reason),private_copy:own && (item.kind&1)!=0,
             from_token:own && (item.kind&4)!=0}
         if (item.kind&2)!=0 && (own || (item.kind&1)==0) { row.origin=.Some("transformed") }
-        else if (item.flags&32)!=0 && (own || (item.kind&1)==0 || id>=90000000) {
+        else if (!own && id>=90000000) || ((item.flags&32)!=0 && (own || (item.kind&1)==0)) {
             row.origin=.Some(if id>=90000000 { "token" } else { "generated" })
         }
         r.graveyard_info.push(row)

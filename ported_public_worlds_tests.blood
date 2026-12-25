@@ -368,7 +368,8 @@ priv fn ppw_mark_private_copy(mut g: Battle, seat: u64, slot: u64, candidates: [
     g.players[seat].shown[slot] = 0
     g.players[seat].created[slot] = 1
     g.players[seat].held[slot].origin = 2
-    g.players[seat].held[slot].copy_kind = 1
+    // Rust mark_private_copy supplies a public candidate set (no candidate owner).
+    g.players[seat].held[slot].copy_kind = 5
     g.players[seat].held[slot].copy_group = grp
     g.players[seat].has_copies = 1
 }

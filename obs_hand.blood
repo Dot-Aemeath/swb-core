@@ -156,6 +156,7 @@ priv fn could_match(p:Player,j:u64,tok:u64) ->bool {
 // A public spell can transform hidden cards. Do not preserve a discount
 // based on the absence of a private transform in the actual hand.
 priv fn visible_boost(mut p:Player,n:u64) {
+    retire_uncertain_boosts(mut p,n)
     let boosted:u16=0
     for i in 0..p.cards {
         let h=p.held[i]
@@ -165,12 +166,12 @@ priv fn visible_boost(mut p:Player,n:u64) {
             let group=h.copy_group.to_u64()
             let perm_delta=h.known_more.to_i64()-h.known_less.to_i64()
             let timed_delta=h.timed_more.to_i64()-h.timed_less.to_i64()
-            fold_copy_price(mut h)
+            if group!=0 && p.copy_pool.count[group]!=0 { fold_copy_price(mut h) }
             h.public_boost=byte(h.public_boost.to_u64()+n)
             p.held[i]=h
             if group!=0 && (boosted&copy_bit(group))==0 {
                 boosted=boosted|copy_bit(group)
-                if perm_delta!=0 || timed_delta!=0 { fold_copy_pool_price(mut p,group,perm_delta,timed_delta,0) }
+                if perm_delta!=0 || timed_delta!=0 { fold_copy_pool_price(mut p,group,perm_delta,timed_delta,h.reset_at.to_u64()) }
                 boost_copy_pool(mut p,group,n)
             }
         } else if h.tutor_source!=0 || h.public_cost!=0 || h.known_copy!=0 || h.copy_history!=0 || h.deck_step!=0 {
@@ -267,4 +268,69 @@ priv fn fold_copy_price(mut h:CardState) {
     h.timed_less=0
     h.timed_more=0
     h.public_cost=0
+}
+
+priv fn boost_transform_limit(id:u64) ->u64 {
+    let r=definition(id).reactions.to_u64()
+    while r!=0 {
+        let rx=REACTIONS[r]
+        if rx.zone==ZONE_HAND && rx.event==EV_SPELLBOOSTED && rx.condition!=0 && rx.body!=0 &&
+            PROGRAM[rx.body.to_u64()].kind==OP_TRANSFORM {
+            let e=EXPRESSIONS[rx.condition.to_u64()]
+            if e.kind==X_SOURCE_SPELLBOOST_COUNT_AT_LEAST { return natural(e.value.to_i64()) }
+        }
+        if rx.more==0 { break }
+        r+=1
+    }
+    0
+}
+
+priv fn retire_uncertain_boosts(mut p:Player,amount:u64) {
+    for j in 0..p.cards {
+        let h=p.held[j]
+        if p.shown[j]==0 || h.uncertainty.extra_boosts==0 { continue }
+        let limit=boost_transform_limit(p.hand[j]>>32)
+        let low=h.public_boost.to_u64()+amount
+        if low<limit && limit<=low+h.uncertainty.extra_boosts.to_u64() {
+            p.shown[j]=0
+            forget_runtime(mut p.held[j])
+        }
+    }
+}
+
+priv fn record_hand_uncertainty(mut p:Player,op:Instruction,amount:u64) {
+    let cap:u64=65535
+    for i in 0..p.cards {
+        let id=p.hand[i]>>32
+        if p.shown[i]==0 || !match_entry(op.filter,definition(id).packed) { continue }
+        let u=p.held[i].uncertainty
+        if op.kind==OP_SPELLBOOST_HAND {
+            if boost_transform_limit(id)==0 { continue }
+            u.extra_boosts=std.num.min(cap,u.extra_boosts.to_u64()+amount).to_u16()
+        } else if op.mode==COST_ADD { u.surcharge=std.num.min(cap,u.surcharge.to_u64()+amount).to_u16() }
+        else if op.mode==COST_SUBTRACT { u.discount=std.num.min(cap,u.discount.to_u64()+amount).to_u16() }
+        p.held[i].uncertainty=u
+    }
+    if op.kind==OP_SPELLBOOST_HAND { retire_uncertain_boosts(mut p,0) }
+}
+
+priv fn retire_uncertain_costs(mut p:Player,filter:u16) {
+    if filter==0 { return }
+    let f=FILTERS[filter.to_u64()]
+    if f.lower==0 && f.upper==0 { return }
+    for i in 0..p.cards {
+        if p.shown[i]==0 { continue }
+        let h=p.held[i]
+        let u=h.uncertainty
+        if u.discount==0 && u.surcharge==0 { continue }
+        let tok=book_index(p.hand[i]>>32)
+        let base=(BOOK[tok].packed&127).to_i64()+h.public_cost.to_i64()
+        let low=natural(base-u.discount.to_i64())
+        let high=natural(base+u.surcharge.to_i64())
+        let first=std.num.max(low,f.lower.to_u64())
+        if first<=high && match_card(f,tok,first) && (low<first || (f.upper!=0 && high>=f.upper.to_u64())) {
+            p.shown[i]=0
+            forget_runtime(mut p.held[i])
+        }
+    }
 }

@@ -357,7 +357,7 @@ priv fn m1_replay_prefix(root: Battle, prefix: [u64], at_root: bool, mut out: Ba
     if prefix.is_empty() { return false }
     copy_battle_search(root, mut out, true)
     let first = prefix[0]
-    if !out.mask().contains(first) { return false }
+    if first>=112 || !out.mask().contains(first) { return false }
     apply_legal(mut out, first)
     for k in 1..prefix.len() {
         if out.winner != 2 || decide(out) != 0 { return false }

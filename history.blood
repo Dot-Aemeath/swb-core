@@ -4,6 +4,8 @@ namespace swb
 // wraparound. The low 16 bits hold the V2 token, followed by flags and turn.
 @repr(C)
 priv struct History {
+    before_transform:[u16;9]=[0;9]
+    links:HandLinks=HandLinks {}
     // Observation windows stay fixed. The public snapshot additionally
     // needs earlier event order and the price of each individual play.
     initial:u16=0

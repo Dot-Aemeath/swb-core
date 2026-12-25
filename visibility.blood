@@ -52,6 +52,7 @@ priv fn forget_ambiguous(mut p:Player,tok:u64) {
 
 priv fn reveal_exit(mut p:Player,i:u64,paid:u8) {
     let tok=token(p.hand[i]>>32)
+    if reveal_paired(mut p,i,tok,paid) { return }
     let known=p.shown[i]
     if (p.has_copies!=0) {
         if keep_grant_or_copy(mut p,i,tok) {
@@ -80,8 +81,9 @@ priv fn reveal_exit(mut p:Player,i:u64,paid:u8) {
         }
         if drop { p.history.fusion_links=0 }
     }
+    let was_shown=p.shown[i]!=0
     conceal_exit(mut p,i)
-    if (p.shown[i]==0) && !only_copy_group(p,i) { forget_ambiguous(mut p,tok) }
+    if !was_shown && (p.shown[i]==0) && !only_copy_group(p,i) { forget_ambiguous(mut p,tok) }
     let discounted=(p.shown[i]==0) && spend_copy_price(mut p,i,tok,paid)
     if (known==0) && !discounted && p.held[i].copy_kind==0 && p.held[i].copy_history==0 && p.held[i].known_copy==0 {
         public_deck_reveal(mut p,tok,p.held[i].deck_step)
@@ -187,7 +189,7 @@ priv fn private_origin(p:Player,i:u64) ->bool {
     if h.origin>=4 { return h.origin==5 || (p.shown[i]==0) }
     if h.origin==1 || h.origin==3 { return false }
     if (p.created[i]==0) || p.hand[i]>>32>=90000000 { return false }
-    if h.origin==2 { return true }
+    if h.origin==2 && p.shown[i]==0 { return true }
     let tok=token(p.hand[i]>>32)
     for j in 0..p.cards {
         if (p.shown[j]==0) && could_match(p,j,tok) { return true }

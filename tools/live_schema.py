@@ -220,6 +220,8 @@ def generate():
         if name in ("LiveUnit", "LiveAmulet"):
             continue
         derive = "@derive(Copy, std.Json)" if name in copy_structs else "@derive(std.Json)"
+        if name == "HandUncertainty":
+            derive = "@repr(C) " + derive
         dst.extend([derive, f"priv struct {name} {{"])
         for field, (ty, default, _) in record.items():
             dst.append(f"    {field}:{ty}" + ("="+default if default else ""))

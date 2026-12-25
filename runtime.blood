@@ -26,6 +26,7 @@ priv fn locate(g:Battle,obj:u32) -> u64 {
 
 @repr(C) @derive(Copy)
 priv struct CardState {
+    uncertainty:HandUncertainty=HandUncertainty {}
     entity:u32=0
     revision:u16=0
     baseline:i16=0

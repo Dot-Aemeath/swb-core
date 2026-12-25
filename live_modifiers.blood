@@ -11,6 +11,8 @@ priv fn live_expiry(duration:str,owner:Option<i64>,turn:u64) ->Option<u8> {
     if duration!="until_end_of_turn" && duration!="until_end_of_opponent_turn" &&
         duration!="until_end_of_controller_turn" && duration!="until_start_of_next_turn" &&
         duration!="until_start_of_controller_next_turn" { return .None }
+    if duration=="until_end_of_opponent_turn" { return .Some(byte(turn+1)) }
+    if duration=="until_end_of_turn" { return .Some(byte(turn)) }
     .Some(byte(turn+seat.to_u64()))
 }
 

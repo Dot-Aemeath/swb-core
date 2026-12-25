@@ -45,6 +45,7 @@ priv fn add_copy(mut g:Battle,s:u64,word:u64,src:u32,shown:bool) ->u32 {
     if j<9 || area(src)==0 { h.origin=2 }
     if j<9 && t!=s {
         forget_runtime(mut h)
+        h.source_token=0
         h.copy_kind=1
         g.players[s].has_copies=1
     }

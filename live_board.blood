@@ -290,6 +290,7 @@ priv fn board_origin(u:Unit,a:Permanent,own:bool) ->Option<str> {
         if (u.concealed!=0) { return if own { .Some("private_transform") } else { .None } }
         return .Some("transformed")
     }
+    if !own && u.id>=90000000 { return .Some("token") }
     if (u.generated!=0) {
         if u.id>=90000000 { return .Some("token") }
         if (u.concealed==0) || own { return .Some("generated") }

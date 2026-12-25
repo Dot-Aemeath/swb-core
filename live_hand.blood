@@ -40,7 +40,7 @@ priv fn live_public_origin(h:CardState,created:bool,id:u64) ->Option<str> {
     if h.origin==4 { return .Some("transformed") }
     if h.origin==8 { return .Some("unknown") }
     let default_tok=id>=90000000
-    if h.origin==0 && !created { return .Some("deck") }
+    if h.origin==6 || (h.origin==0 && !created) { return .Some("deck") }
     if h.origin==7 && !default_tok { return .Some("token") }
     if h.origin==2 && default_tok { return .Some("generated") }
     .None
@@ -135,6 +135,7 @@ priv fn recover_known(mut p:Player,r:LiveKnownRuntime,turn:u64,own:bool) ->bool 
     h.public_atk=k.atk
     h.public_hp=k.hp
     h.public_flags=byte(bit_if(r.last_words_removed,2))
+    h.uncertainty=r.uncertainty ?? HandUncertainty {}
     h.public_boost=r.spellboost.to_u8()
     h.public_evo=r.evolutions.to_u8()
     if !own {
@@ -302,10 +303,12 @@ priv fn live_hand_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
             r.known_hand.push(LiveKnownHand {slot:k,card})
             let origin=live_public_origin(p.held[i],(p.created[i]!=0),id)
             let union_bonus=if (p.shown[i]!=0) { p.held[i].gauge.to_i64() } else { 0 }
-            if origin is .Some(_) || h.public_atk!=0 || h.public_hp!=0 || !cost_modifiers.is_empty() ||
+            let u=p.held[i].uncertainty
+            let uncertain=u.surcharge!=0 || u.discount!=0 || u.extra_boosts!=0
+            if uncertain || origin is .Some(_) || h.public_atk!=0 || h.public_hp!=0 || !cost_modifiers.is_empty() ||
                 h.public_boost!=0 || h.public_evo!=0 || union_bonus!=0 || h.public_ability!=0 ||
                 h.random_public!=0 || (h.public_flags&2)!=0 {
-                r.known_runtime.push(LiveKnownRuntime {slot:k,card,origin,cost_modifiers,
+                r.known_runtime.push(LiveKnownRuntime {slot:k,card,origin,cost_modifiers,uncertainty:if uncertain { .Some(u) } else { .None },
                     stat_modifiers:wire_stats(h.public_atk,h.public_hp),spellboost:h.public_boost.to_i64(),
                     evolutions:h.public_evo.to_i64(),union_bonus,kw:live_keywords(h.public_ability),
                     one_of_kw:live_keywords(h.random_public),last_words_removed:(h.public_flags&2)!=0})

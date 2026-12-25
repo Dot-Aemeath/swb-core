@@ -77,8 +77,8 @@ priv fn permanent_key(g:Battle,hash:u64,s:u64,j:u64,viewer:u64) ->u64 {
     let hidden=viewer!=2 && viewer!=s && (u.concealed!=0)
     h=combine_key(h,fields(u.attack,u.hp,u.max_hp,a.minus.to_u64()))
     let flags=bit_if((u.ready!=0),1)|bit_if((u.rush!=0),2)|bit_if((u.spent!=0),4)|bit_if((u.evolved!=0),8)|
-        bit_if((u.super!=0),16)|bit_if(u.entered!=0,32)|bit_if(u.super_at.to_u64()==g.turn,64)|
-        bit_if((u.temporary_attacks!=0),128)|bit_if(!hidden && (u.generated!=0),256)|
+        bit_if((u.super!=0),16)|bit_if(u.entered!=0 && a.amulet==0,32)|bit_if(u.super_at.to_u64()==g.turn,64)|
+        bit_if((u.temporary_attacks!=0),128)|bit_if((viewer<2 && viewer!=s && u.id>=90000000) || (!hidden && u.generated!=0),256)|
         bit_if((viewer==s || viewer==2) && (u.source_token!=0),512)
     h=combine_key(h,fields(u.kw,u.given.to_u64(),flags,u.capacity.to_u64()|(u.remaining.to_u64()<<8)))
     let status=bit_if((a.amulet!=0),1)|bit_if((a.reanimated!=0),2)|bit_if((a.transformed!=0) && !hidden,4)|
@@ -179,10 +179,12 @@ priv fn ledger_key(hash:u64,item:LedgerEntry,opp:bool,grave:bool) ->u64 {
             else {
                 if concealed && (info&16)==0 { info=info&223 }
                 if BOOK[item.token.to_u64()].collectible!=0 { info=info&239 }
+                if BOOK[item.token.to_u64()].packed>>32>=90000000 { info=info|48 }
             }
         } else if kind==CARD_FOLLOWER.to_u64() {
             let concealed=(info&64)!=0
             info=info&63
+            if item.token!=0 && BOOK[item.token.to_u64()].packed>>32>=90000000 { info=info|48 }
             if concealed && (info&16)==0 { info=info&31 }
         } else {
             let concealed=(info&128)!=0

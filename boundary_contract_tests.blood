@@ -1,0 +1,110 @@
+namespace swb
+
+test "lib::engine::identity::tests::sparse_imported_ids_do_not_size_the_bitset" {
+    let seen:Map<u64,bool>=Map.new()
+    let ids:[u64;6]=[1,63,64,255,256,9223372036854775807]
+    for id in ids {
+        assert record_identity(mut seen,id)
+        assert !record_identity(mut seen,id)
+    }
+    assert seen.len()==6
+}
+
+test "diagnostics::identifies_the_second_zone_without_repairing_the_input" {
+    let l=port_checked(0,false)
+    assert inspect_boundary(l.state).fault==""
+    let id=l.state.players[0].held[0].entity
+    l.state.players[1].held[0].entity=id
+    for _ in 0..2 {
+        let issue=inspect_boundary(l.state)
+        assert issue.fault=="EntityIdentity" && issue.seat==1 && issue.entity==id.to_u64()
+        assert l.state.players[1].held[0].entity==id && l.ensure_fixes==0
+    }
+}
+
+test "diagnostics::distinguishes_source_from_wrong_seat_or_ambiguous_requests" {
+    let g=port_pause(0,0,false)
+    assert inspect_boundary(g).fault==""
+    g.request.seat=2
+    assert inspect_boundary(g).fault=="ChoicePhase"
+    g.request.seat=0
+    g.request.options[2]=g.request.options[0]
+    g.request.objects[2]=g.request.objects[0]
+    g.request.count+=1
+    assert inspect_boundary(g).fault=="ChoiceOptions"
+    g.request.count-=1
+    g.request.seat=1
+    assert inspect_boundary(g).fault=="ChoiceSource"
+}
+
+test "diagnostics::separates_impossible_stats_from_bad_attack_budgets" {
+    let g=port_pause_base(0)
+    g.trace.enabled=1
+    assert summon_via(mut g,0,definition(FIXTURE_MAMMOTH).packed,0,true,1)!=0
+    let issue=inspect_boundary(g)
+    assert issue.fault=="PendingResolution" && issue.queued>0
+    drive(mut g)
+    assert inspect_boundary(g).fault==""
+    g.players[0].board[0].attack+=1
+    assert inspect_boundary(g).fault=="UnitStats"
+    g.players[0].board[0].attack-=1
+    g.players[0].board[0].remaining=0
+    g.players[0].board[0].ready=1
+    assert inspect_boundary(g).fault=="AttackBudget"
+}
+
+test "lib::turn_boundary_tests::diagnose_a_premature_handoff_at_each_ending_pause" {
+    for s in 0..2 {
+        for phase in 0..3 {
+            let g=port_pause(s,phase,false)
+            assert inspect_boundary(g).fault==""
+            let broken=g.clone()
+            assert set_scenario_order(mut broken,g.first.to_i64(),(1-s).to_i64(),g.turn.to_i64())
+            let issue=inspect_boundary(broken)
+            assert issue.fault=="TurnOwner" && issue.seat==s
+            assert issue.phase==if phase==2 { 3 } else { 1 }
+            let top=g.flow.top-1
+            let old=g.flow.stack[top].pc
+            g.flow.stack[top].pc=65535
+            assert inspect_boundary(g).fault=="EffectCursor"
+            g.flow.stack[top].pc=old
+            g.flow.stack[top].id+=1
+            assert inspect_boundary(g).fault=="ChoiceSource"
+        }
+    }
+}
+
+test "lib::state::lifetime::tests::typed_lifetime_rejects_impossible_seats_and_survives_both_perspectives" {
+    let durations:Vec<str>=["permanent","while_source_in_play","until_end_of_turn","until_end_of_opponent_turn",
+        "until_end_of_controller_turn","until_start_of_next_turn","until_start_of_controller_next_turn"]
+    for duration in durations {
+        for n in 0..5 {
+            let seat:Option<i64>=if n==0 { .None } else { .Some(n.to_i64()-2) }
+            let ok=if duration=="permanent" { n==0 }
+                else { n==2 || n==3 || (n==0 && duration=="while_source_in_play") }
+            let value=live_expiry(duration,seat,11)
+            assert (value is .Some(_))==ok
+            if value is .Some(exp) && exp!=0 {
+                for active in 0..2 {
+                    let .Some(a)=live_expiring_seat(exp,11,active,0) else { assert false
+                        return }
+                    let .Some(b)=live_expiring_seat(exp,11,active,1) else { assert false
+                        return }
+                    assert a+b==1 && 1-b==a
+                }
+            }
+        }
+    }
+}
+
+test "lib::search::rollout::sequencing::tests::invalid_root_is_an_error_but_a_superseded_suffix_is_a_partial_line" {
+    let root=port_checked(0,false).state
+    let child=root.clone()
+    let empty:Vec<u64>=[]
+    assert !m1_replay_prefix(root,empty,false,mut child)
+    assert !m1_replay_prefix(root,[112],false,mut child)
+    assert child.turn==root.turn
+    let turn=root.turn
+    assert !m1_replay_prefix(root,[0,0],false,mut child)
+    assert root.turn==turn && child.turn==turn+1 && decide(child)==1
+}

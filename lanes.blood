@@ -242,6 +242,8 @@ priv fn reset_player_in_place(mut p:Player,seat:u64,first:u64,left:u64) {
     p.history.truncated=0
     p.history.reveals=0
     p.history.nreturns=0
+    p.history.before_transform=[0;9]
+    p.history.links=HandLinks {}
     p.history.fusion_links=0
     p.history.ndiscounts=0
     p.history.draw_group=0
