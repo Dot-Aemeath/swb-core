@@ -10,7 +10,9 @@ priv fn transform_board(mut g:Battle,s:u64,j:u64,card:u64) {
     u.entered=byte(g.turn)
     u.entity=old.entity
     u.generated=1
-    u.source_token=bit8((old.source_token!=0) || ((old.generated!=0) && old.id>=90000000 && (g.players[s].perm[j].transformed==0)))
+    // A form seen across the table has no known root; it is still derived.
+    u.source_token=if old.source_token==0 && g.players[s].perm[j].transformed!=0 { ANCESTOR_OTHER }
+        else { ancestor(old.source_token,old.id,(old.generated!=0)) }
     g.players[s].history.auxiliary+=1
     u.serial=(g.players[s].history.entered+g.players[s].history.auxiliary).to_u32()
     if old.listens!=0 { g.players[s].listeners-=1 }
@@ -112,7 +114,7 @@ priv fn same_name(mut g:Battle,f:Frame,op:Instruction,obj:u32) {
                 remove_board(mut g,s,i,3)
                 continue
             }
-            if u.hp>0 && (a.immune==0) && !protected_from_destroy(g,s,u) { mark_dead(mut g,s,i,4) }
+            if u.hp>0 && (a.immune==0) && !protected_from_destroy(g,s,i) { mark_dead(mut g,s,i,4) }
         }
         i+=1
     }

@@ -1,0 +1,427 @@
+namespace swb
+
+// Native Blood rule-bundle verification, canonical JSON digesting, strict
+// schema/field checking, passive compilation, and key uniqueness validation.
+// Runs independently of the precompiled BOOK/PROGRAM tables so candidate
+// bundles are validated before any match can consume them.
+
+priv struct BundleReport {
+    source_sha256: str = ""
+    rules_sha256: str = ""
+    cards_len: u64 = 0
+    rules_len: u64 = 0
+    operations: u64 = 0
+    max_depth: u64 = 0
+    kinds: Map<str, u64> = Map.new()
+    depths: Map<u64, u64> = Map.new()
+}
+
+priv struct BundleCache {
+    path: str = ""
+    source_sha256: str = ""
+    rules_sha256: str = ""
+    cards_len: u64 = 0
+    rules_len: u64 = 0
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let m = std.num.min(na, nb)
+    for i in 0..m {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca != cb { return ca < cb }
+    }
+    na < nb
+}
+
+priv fn canonical_json_into(v: std.json.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => out.push_str(std.json.encode(value)),
+        .Str { value } => out.push_str(std.json.encode(value)),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                canonical_json_into(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            let n = keys.len()
+            let order: Vec<u64> = Vec.with_capacity(n)
+            for i in 0..n { order.push(i) }
+            // Insertion sort on indices by lexicographical UTF-8 key order (matches Rust BTreeMap).
+            for i in 1..n {
+                let idx = order[i]
+                let key = keys[idx]
+                let j = i
+                while j > 0 && str_less(key, keys[order[j - 1]]) {
+                    order[j] = order[j - 1]
+                    j -= 1
+                }
+                order[j] = idx
+            }
+            out.push_byte('{')
+            for i in 0..n {
+                if i > 0 { out.push_byte(',') }
+                let idx = order[i]
+                out.push_str(std.json.encode(keys[idx]))
+                out.push_byte(':')
+                canonical_json_into(values[idx], mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn bundle_payload_digest(doc: std.json.Value) -> Option<str> {
+    let .Object { keys, values } = doc else { return .None }
+    let n = keys.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k = keys[i]
+        if k == "format" || k == "upstream" || k == "upstream_commit" || k == "rules_sha256" { continue }
+        order.push(i)
+    }
+    let m = order.len()
+    for i in 1..m {
+        let idx = order[i]
+        let key = keys[idx]
+        let j = i
+        while j > 0 && str_less(key, keys[order[j - 1]]) {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = idx
+    }
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    buf.push_byte('{')
+    for i in 0..m {
+        if i > 0 { buf.push_byte(',') }
+        let idx = order[i]
+        buf.push_str(std.json.encode(keys[idx]))
+        buf.push_byte(':')
+        canonical_json_into(values[idx], mut buf)
+    }
+    buf.push_byte('}')
+    let hash = std.crypto.sha256(buf.view_of())
+    .Some(std.enc.hex_32(hash))
+}
+
+priv fn known_op_field(k: str) -> bool {
+    k == "allow_duplicate_targets" || k == "amount" || k == "amount_expr" ||
+        k == "bind_successful_targets" || k == "board_filter" || k == "candidate_extreme" ||
+        k == "card_id" || k == "card_ids" || k == "choose_count" || k == "choose_one_options" ||
+        k == "condition_target_key" || k == "conditions" || k == "deck_filter" ||
+        k == "deck_filter_cost_expr" || k == "distinct_card_names" || k == "duration" ||
+        k == "earth_rite_operations" || k == "else_operations" || k == "emblem_id" ||
+        k == "emblem_remove_mode" || k == "empty_deck_outcome" || k == "exclude_attack_target" ||
+        k == "exclude_source" || k == "exclude_target_key" || k == "faith_ability_id" ||
+        k == "faith_id" || k == "faith_operations" || k == "faith_stacking" || k == "faith_trigger" ||
+        k == "granted_operations" || k == "graveyard_card_type" || k == "graveyard_cost_max" ||
+        k == "graveyard_cost_min" || k == "graveyard_follower_only" || k == "hand_filter" ||
+        k == "highest_base_cost_only" || k == "history_filter" || k == "include_leader" ||
+        k == "keyword" || k == "keywords" || k == "kind" || k == "leader_damage_mode" ||
+        k == "mode" || k == "necromancy_operations" || k == "optional_operations" ||
+        k == "optional_prompt" || k == "random_choice_history_key" || k == "random_choice_options" ||
+        k == "random_distribution_operations" || k == "repeat_operations" ||
+        k == "requires_full_target_count" || k == "requires_target" || k == "restriction" ||
+        k == "secondary_amount" || k == "secondary_expr" || k == "set_attack" || k == "set_health" ||
+        k == "shuffle" || k == "simultaneous_with_next" || k == "summon_mode_id" || k == "target" || k == "target_count" ||
+        k == "target_count_expr" || k == "target_key" || k == "then_operations" ||
+        k == "turn_end_ability_timing" || k == "turn_end_banish_timing" || k == "turn_end_destroy_timing"
+}
+
+priv fn validate_value_expr_json(v: std.json.Value) -> Option<str> {
+    let .Object { keys, values } = v else { return .Some("value expression must be object") }
+    let .Some(tval) = jval_field(v, "type") else { return .Some("missing value expression type") }
+    let .Some(kind) = jval_str(tval) else { return .Some("value expression type must be string") }
+    if kind == "negate" {
+        let .Some(inner) = jval_field(v, "value") else {
+            let .Some(list_v) = jval_field(v, "values") else { return .Some("negate requires operand") }
+            let .List { items } = list_v else { return .Some("negate values must be list") }
+            if items.len() != 1 { return .Some("negate requires exactly one operand") }
+            return validate_value_expr_json(items[0])
+        }
+        return validate_value_expr_json(inner)
+    }
+    if kind == "add" || kind == "sub" || kind == "mul" || kind == "min" || kind == "max" {
+        if jval_field(v, "values") is .Some(list_v) {
+            let .List { items } = list_v else { return .Some("values must be list") }
+            for i in 0..items.len() {
+                if validate_value_expr_json(items[i]) is .Some(err) { return .Some(err) }
+            }
+        }
+    }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "left" || k == "right" {
+            if validate_value_expr_json(values[i]) is .Some(err) { return .Some(err) }
+        }
+    }
+    .None
+}
+
+priv fn validate_condition_json(v: std.json.Value) -> Option<str> {
+    let .Object { keys: _, values: _ } = v else { return .Some("condition must be object") }
+    let .Some(tval) = jval_field(v, "type") else { return .Some("missing condition type") }
+    let .Some(kind) = jval_str(tval) else { return .Some("condition type must be string") }
+    if kind == "compare" {
+        let .Some(op_v) = jval_field(v, "operator") else { return .Some("compare missing operator") }
+        let .Some(op) = jval_str(op_v) else { return .Some("compare operator must be string") }
+        if op != "<" && op != "<=" && op != "==" && op != "!=" && op != ">" && op != ">=" {
+            return .Some("invalid compare operator: $op")
+        }
+        let .Some(lv) = jval_field(v, "left") else { return .Some("compare missing left") }
+        let .Some(rv) = jval_field(v, "right") else { return .Some("compare missing right") }
+        if validate_value_expr_json(lv) is .Some(err) { return .Some(err) }
+        if validate_value_expr_json(rv) is .Some(err) { return .Some(err) }
+    }
+    if jval_field(v, "conditions") is .Some(cs) {
+        if cs is .List { items } {
+            for i in 0..items.len() {
+                if validate_condition_json(items[i]) is .Some(err) { return .Some(err) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn condition_tracks_progress_json(v: std.json.Value) -> bool {
+    if jval_field(v, "type") is .Some(tv) {
+        if jval_str(tv) is .Some(kind) {
+            if kind == "listener_activation_count_equals" || kind == "listener_activation_count_at_least" {
+                return true
+            }
+        }
+    }
+    if jval_field(v, "conditions") is .Some(cs) {
+        if cs is .List { items } {
+            for i in 0..items.len() {
+                if condition_tracks_progress_json(items[i]) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn op_tracks_progress_json(v: std.json.Value) -> bool {
+    if jval_field(v, "conditions") is .Some(cs) {
+        if cs is .List { items } {
+            for i in 0..items.len() {
+                if condition_tracks_progress_json(items[i]) { return true }
+            }
+        }
+    }
+    let .Object { keys, values } = v else { return false }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "then_operations" || k == "else_operations" || k == "optional_operations" ||
+            k == "repeat_operations" || k == "earth_rite_operations" || k == "necromancy_operations" ||
+            k == "granted_operations" || k == "faith_operations" {
+            if values[i] is .List { items } {
+                for j in 0..items.len() { if op_tracks_progress_json(items[j]) { return true } }
+            }
+        } else if k == "choose_one_options" || k == "random_choice_options" {
+            if values[i] is .List { items } {
+                for j in 0..items.len() {
+                    let opt = items[j]
+                    if jval_field(opt, "conditions") is .Some(ocs) {
+                        if ocs is .List { items: citems } {
+                            for ci in 0..citems.len() { if condition_tracks_progress_json(citems[ci]) { return true } }
+                        }
+                    }
+                    if jval_field(opt, "operations") is .Some(oops) {
+                        if oops is .List { items: oitems } {
+                            for oi in 0..oitems.len() { if op_tracks_progress_json(oitems[oi]) { return true } }
+                        }
+                    }
+                }
+            }
+        } else if k == "random_distribution_operations" {
+            if values[i] is .List { items: groups } {
+                for gi in 0..groups.len() {
+                    if groups[gi] is .List { items } {
+                        for j in 0..items.len() { if op_tracks_progress_json(items[j]) { return true } }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn walk_ops_strict(v: std.json.Value, depth: u64, mut report: BundleReport) -> Option<str> {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if walk_ops_strict(items[i], depth, mut report) is .Some(err) { return .Some(err) }
+            }
+        }
+        .Object { keys, values } => {
+            let d = depth
+            if jval_field(v, "kind") is .Some(kv) && jval_field(v, "target") is .Some(_) {
+                if jval_str(kv) is .Some(kind_name) {
+                    for i in 0..keys.len() {
+                        if !known_op_field(keys[i]) {
+                            return .Some("unknown field `${keys[i]}` in operation $kind_name")
+                        }
+                    }
+                    d += 1
+                    report.operations += 1
+                    if d > report.max_depth { report.max_depth = d }
+                    let prev_k = report.kinds.lookup(kind_name) ?? 0
+                    report.kinds.insert(kind_name.clone(), prev_k + 1)
+                    let prev_d = report.depths.lookup(d) ?? 0
+                    report.depths.insert(d, prev_d + 1)
+                }
+            }
+            for i in 0..values.len() {
+                if walk_ops_strict(values[i], d, mut report) is .Some(err) { return .Some(err) }
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn is_intrinsic_passive_kw(kw: str) -> bool {
+    kw == "疾驰" || kw == "突进" || kw == "守护" || kw == "必杀" || kw == "潜行" ||
+        kw == "吸血" || kw == "屏障" || kw == "威慑" || kw == "光环"
+}
+
+priv fn validate_passives_json(card_id: i64, rows: [std.json.Value]) -> Option<str> {
+    let seen: Set<str> = Set.new()
+    for row in rows {
+        let .Object { keys: _, values: _ } = row else { return .Some("card $card_id: passive must be object") }
+        let .Some(cid_v) = jval_field(row, "card_id") else { return .Some("card $card_id: missing card_id") }
+        let .Some(cid) = jval_i64(cid_v) else { return .Some("card $card_id: invalid card_id") }
+        if cid != card_id { return .Some("card $card_id: passive card_id mismatch $cid") }
+        let .Some(kv) = jval_field(row, "kind") else { return .Some("card $card_id: missing kind") }
+        let .Some(kind) = jval_str(kv) else { return .Some("card $card_id: invalid kind") }
+        let valid_kind = kind == "attacks_per_turn" || kind == "ignores_ward" ||
+            kind == "cannot_attack" || kind == "cannot_be_destroyed_by_effects" ||
+            kind == "cannot_be_targeted_by_enemy_abilities" || kind == "forces_enemy_ability_target" ||
+            kind == "banish_on_leave" || kind == "spellboost_cost_reduction" ||
+            kind == "incoming_damage_replacement" || kind == "non_intrinsic_keyword"
+        if !valid_kind { return .Some("card $card_id: unknown passive kind $kind") }
+        if kind == "incoming_damage_replacement" {
+            let amt = if jval_field(row, "amount") is .Some(av) { jval_i64(av) ?? -1 } else { -1 }
+            let has_cond = if jval_field(row, "conditions") is .Some(cv) {
+                if cv is .List { items } { items.len() > 0 } else { false }
+            } else { false }
+            if amt <= 0 && !has_cond {
+                return .Some("card $card_id: incoming_damage_replacement requires positive amount or condition")
+            }
+        }
+        if kind == "non_intrinsic_keyword" {
+            let .Some(kw_v) = jval_field(row, "keyword") else { return .Some("card $card_id: non_intrinsic_keyword requires keyword") }
+            let .Some(kw) = jval_str(kw_v) else { return .Some("card $card_id: non_intrinsic_keyword requires string keyword") }
+            if !is_intrinsic_passive_kw(kw) {
+                return .Some("card $card_id: unsupported non_intrinsic_keyword $kw")
+            }
+        } else {
+            if !seen.insert(kind.clone()) {
+                return .Some("card $card_id: duplicate passive kind $kind")
+            }
+        }
+    }
+    .None
+}
+
+priv fn validate_bundle_keys_json(doc: std.json.Value) -> Option<str> {
+    let .Some(cards_v) = jval_field(doc, "cards") else { return .Some("bundle missing cards") }
+    let .List { items: cards } = cards_v else { return .Some("cards must be list") }
+    let seen_cards: Set<i64> = Set.new()
+    for ci in 0..cards.len() {
+        let card = cards[ci]
+        let .Some(cid_v) = jval_field(card, "card_id") else { return .Some("card missing card_id") }
+        let .Some(cid) = jval_i64(cid_v) else { return .Some("invalid card_id") }
+        if cid < 0 { return .Some("invalid card_id") }
+        if !seen_cards.insert(cid) { return .Some("cards: duplicate card_id $cid") }
+        if jval_field(card, "card_type") is .Some(ctv) {
+            if jval_str(ctv) is .Some(ct) && ct == "随从" {
+                let has_atk = jval_field(card, "attack") is .Some(av) && jval_i64(av) is .Some(_)
+                let has_hp = jval_field(card, "life") is .Some(lv) && jval_i64(lv) is .Some(_)
+                if !has_atk || !has_hp {
+                    return .Some("card $cid: printed follower must have both attack and life")
+                }
+            }
+        }
+    }
+    if jval_field(doc, "rules") is .Some(rules_v) {
+        if rules_v is .List { items: rules } {
+            let seen_rules: Set<str> = Set.new()
+            for ri in 0..rules.len() {
+                let row = rules[ri]
+                let cid = if jval_field(row, "card_id") is .Some(v) { jval_i64(v) ?? -1 } else { -1 }
+                let trig = if jval_field(row, "trigger") is .Some(v) { jval_str(v) ?? "" } else { "" }
+                let key = "$cid:$trig"
+                if !seen_rules.insert(key) { return .Some("rules: duplicate ($cid, $trig)") }
+            }
+        }
+    }
+    if jval_field(doc, "activation_defs") is .Some(acts_v) {
+        if acts_v is .List { items: acts } {
+            for ai in 0..acts.len() {
+                let entry = acts[ai]
+                if entry is .List { items: pair } && pair.len() == 2 {
+                    let k_id = jval_i64(pair[0]) ?? -1
+                    let v_id = if jval_field(pair[1], "card_id") is .Some(v) { jval_i64(v) ?? -2 } else { -2 }
+                    if k_id != v_id { return .Some("activation_defs: mismatched card_id $k_id vs $v_id") }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn verify_bundle_text(raw: str) -> Result<BundleReport, str> {
+    let .Ok(doc) = try std.json.decode<std.json.Value>(raw) else {
+        return .Err("invalid bundle json")
+    }
+    let .Some(fmt_v) = jval_field(doc, "format") else { return .Err("missing format") }
+    let .Some(fmt) = jval_str(fmt_v) else { return .Err("invalid format") }
+    if fmt != "swb-core-bundle/1" { return .Err("unsupported format: $fmt") }
+    let .Some(sha_v) = jval_field(doc, "rules_sha256") else { return .Err("missing rules_sha256") }
+    let .Some(claimed) = jval_str(sha_v) else { return .Err("invalid rules_sha256") }
+    let .Some(actual) = bundle_payload_digest(doc) else { return .Err("invalid bundle root") }
+    if actual != claimed { return .Err("rules_sha256 mismatch: expected $claimed, got $actual") }
+    if validate_bundle_keys_json(doc) is .Some(err) { return .Err(err) }
+    let cards_len: u64 = if jval_field(doc, "cards") is .Some(cv) {
+        if cv is .List { items } { items.len() } else { 0 }
+    } else { 0 }
+    let rules_len: u64 = if jval_field(doc, "rules") is .Some(rv) {
+        if rv is .List { items } { items.len() } else { 0 }
+    } else { 0 }
+    let report = BundleReport {
+        source_sha256: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw))),
+        rules_sha256: actual,
+        cards_len,
+        rules_len,
+    }
+    if walk_ops_strict(doc, 0, mut report) is .Some(err) { return .Err(err) }
+    .Ok(report)
+}
+
+priv fn load_bundle_cached(mut cache: BundleCache, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let norm = std.path.normalize(path)
+    if !cache.path.is_empty() && cache.path == norm {
+        return .Ok(cache.rules_sha256.clone())
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else {
+        return .Err("failed to read $path")
+    }
+    let report = verify_bundle_text(raw)?
+    cache.path = norm
+    cache.source_sha256 = report.source_sha256
+    cache.rules_sha256 = report.rules_sha256.clone()
+    cache.cards_len = report.cards_len
+    cache.rules_len = report.rules_len
+    .Ok(report.rules_sha256)
+}

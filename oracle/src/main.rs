@@ -35,9 +35,14 @@ extern "C" {
         no: usize,
     ) -> u32;
     fn blood_last_trap_code() -> i32;
+    fn blood_last_trap_msg() -> *const std::ffi::c_char;
 }
 fn checked(ok: u32) {
-    assert_eq!(unsafe { blood_last_trap_code() }, 0, "Blood trap");
+    let code = unsafe { blood_last_trap_code() };
+    if code != 0 {
+        let msg = unsafe { std::ffi::CStr::from_ptr(blood_last_trap_msg()) }.to_string_lossy();
+        panic!("Blood trap {code}: {msg}");
+    }
     assert_eq!(ok, 1);
 }
 

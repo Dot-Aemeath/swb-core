@@ -211,7 +211,7 @@ test "emblem_timing::two_haven_crests_from_constructed_openings_follow_the_same_
         assert p.emblems==1 && p.leader[0].countdown==2 && p.count==3
         for j in 0..3 { assert (p.board[j].evolved!=0) }
         assert hand_card(p,90001210)==9 && p.history.banished==removed+1
-        assert p.history.exile[removed&15].to_u64()==book_index(90001210)
+        assert p.history.exile[removed&127].to_u64()==book_index(90001210)
     }
 }
 

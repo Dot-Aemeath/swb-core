@@ -19,6 +19,7 @@ sha256sum -c out/generated.sha256
 sha256sum "$reference/swb_core.so" out/libswb.so ../swb-core/data/bundle.json *.blood python/*.py tools/*.py oracle/fixtures/*.json oracle/src/*.rs oracle/combat_matrix.py >"$dest/inputs.sha256"
 python3 python/test_public.py -v 2>&1 | tee "$dest/public.log"
 python3 oracle/combat_matrix.py | tee "$dest/matrix.log"
+python3 python/test_divergence.py -v 2>&1 | tee "$dest/divergence.log"
 python3 python/compare_native.py "${SWB_GAMES:-3500}" | tee "$dest/observations.log"
 python3 python/test_batch.py | tee "$dest/batch.log"
 python3 python/bench_batch.py | tee "$dest/batch.jsonl"

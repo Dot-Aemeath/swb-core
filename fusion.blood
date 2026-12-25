@@ -16,6 +16,9 @@ priv struct Material {
     choices_at:u16=0
     choices_len:u16=0
     batch:u16=0
+    // Drawn from the deck. Only the privileged oracle may consult this.
+    drawn:u8=0
+    spare:u8=0
 }
 
 @repr(C)
@@ -72,21 +75,21 @@ priv fn fusion_domain(p:Player,subject:u64,filter:u16) ->Vec<u16> {
         if group!=0 { continue }
         group=k
         if h.copy_history!=0 {
-            for j in 0..std.num.min(h.copy_history.to_u64(),256) {
-                let t=p.history.casualties[j].token
+            for j in 0..history_width(h) {
+                let t=history_face(p,h,j).to_u16()
                 if t==0 { continue }
                 // A revealed fuser drawn from this distinct-name batch
                 // has already consumed its own name.
                 if h.copy_group==consumed && BOOK[t.to_u64()].name==BOOK[fuser].name { continue }
                 let w=BOOK[t.to_u64()].packed
-                if (h.copy_filter==0 || match_entry(h.copy_filter,w)) && match_entry(filter,w) {
+                if match_entry(filter,w) {
                     let seen=for v in domain {
                         if BOOK[v.to_u64()].name==BOOK[t.to_u64()].name { break true }
                     } else { false }
                     if !seen { domain.push(t) }
                 }
             }
-        } else if k<10 && (p.copy_pool.incomplete&copy_bit(k))==0 && p.copy_pool.exits==0 {
+        } else if k<10 && (p.copy_pool.incomplete&copy_bit(k))==0 && !has_copy_exit(p,k) {
             let at=p.copy_pool.begin[k].to_u64()
             for _ in 0..p.copy_pool.count[k].to_u64() {
                 let face=unpack_face(p.copy_pool,mut at)
@@ -115,21 +118,16 @@ priv fn supply_fusion(g:Battle,mut f:Frame) {
     f.distinct=byte(unique)
 }
 
-priv fn fusion_result(g:Battle,head:u16,parent:u16,rule:FusionInfo) ->FusionTransform {
+// The form reached by a set of materials, given as catalogue tokens.
+priv fn material_result(rule:FusionInfo,cards:[u16;128],count:u64) ->FusionTransform {
     let seen:[u64;64]=[0;64]
-    let count:u64=0
     let unique:u64=0
     let cost:u64=0
-    let cursor=head.to_u64()
-    while cursor!=0 {
-        let m=g.materials.rows[cursor-1]
-        cursor=m.prev.to_u64()
-        if m.parent!=parent && m.parent!=0 { continue }
-        let k=m.token.to_u64()
+    for i in 0..count {
+        let k=cards[i].to_u64()
         let bit:u64=1<<(k&63)
         if (seen[k>>6]&bit)==0 { unique+=1
             seen[k>>6]=seen[k>>6]|bit }
-        count+=1
         cost+=BOOK[k].packed&127
     }
     for i in 0..rule.size.to_u64() {
@@ -139,17 +137,32 @@ priv fn fusion_result(g:Battle,head:u16,parent:u16,rule:FusionInfo) ->FusionTran
         if unique<r.distinct.to_u64() { continue }
         if r.filter!=0 {
             let matches:u64=0
-            cursor=head.to_u64()
-            while cursor!=0 {
-                let m=g.materials.rows[cursor-1]
-                cursor=m.prev.to_u64()
-                if (m.parent==parent || m.parent==0) && match_entry(r.filter,BOOK[m.token.to_u64()].packed) { matches+=1 }
-            }
+            for j in 0..count { if match_entry(r.filter,BOOK[cards[j].to_u64()].packed) { matches+=1 } }
             if matches==0 || (r.every!=0 && matches!=count) { continue }
         }
         return r
     }
     FusionTransform {}
+}
+
+// Multi-stage transforms count only the materials fused into this form.
+priv fn form_materials(g:Battle,head:u16,parent:u16,mut cards:[u16;128]) ->u64 {
+    let count:u64=0
+    let cursor=head.to_u64()
+    while cursor!=0 {
+        let m=g.materials.rows[cursor-1]
+        cursor=m.prev.to_u64()
+        if (m.parent!=parent && m.parent!=0) || count>=128 { continue }
+        cards[count]=m.token
+        count+=1
+    }
+    count
+}
+
+priv fn fusion_result(g:Battle,head:u16,parent:u16,rule:FusionInfo) ->FusionTransform {
+    let cards:[u16;128]=[0;128]
+    let count=form_materials(g,head,parent,mut cards)
+    material_result(rule,cards,count)
 }
 
 priv fn fusion_menu(mut g:Battle,s:u64,index:u64,chosen:u8) {
@@ -185,8 +198,8 @@ priv fn replace_hand(mut p:Player,i:u64,new_card:u64,retain:bool) {
     if p.hand_watch!=0 && hand_listener(old) { p.hand_watch-=1 }
     if hand_listener(new_card>>32) { p.hand_watch+=1 }
     p.revision+=1
-    let was_token=h.origin==7 || (h.source_token!=0) || (old>=90000000 && (p.created[i]!=0) && h.origin==0)
-    p.held[i]=CardState { entity:h.entity,origin:4,revision:p.revision,source_token:bit8(was_token),
+    let root=if h.origin==7 { ANCESTOR_TOKEN } else { ancestor(h.source_token,old,(p.created[i]!=0)) }
+    p.held[i]=CardState { entity:h.entity,origin:4,revision:p.revision,source_token:root,
         fusion:if retain { h.fusion } else { 0 } }
     p.hand[i]=new_card
     p.created[i]=1
@@ -229,8 +242,15 @@ priv fn answer_fusion(mut g:Battle,index:u64) {
     }
     if !picks_ok { return }
     let domain=fusion_domain(g.players[s],r.source,rule.filter)
-    let uncertain=visible_before_fusion(mut g,s,r,rule)
-    let keep_links=g.players[s].history.fusion_links
+    let combined:[u16;128]=[0;128]
+    let total=form_materials(g,g.players[s].held[r.source].fusion,parent,mut combined)
+    for k in 0..r.selected.to_u64() {
+        if total>=128 { break }
+        combined[total]=book_index(g.players[s].hand[hand_slot(g,g.flow.picks[k])]>>32).to_u16()
+        total+=1
+    }
+    let result=material_result(rule,combined,total)
+    let view_after=prepare_fusion_view(mut g,s,r.source,rule,parent.to_u64(),if result.card==0 { parent.to_u64() } else { result.card.to_u64() })
     let whole_group=false
     let hidden_count:u64=0
     let first_group:u8=0
@@ -240,7 +260,7 @@ priv fn answer_fusion(mut g:Battle,index:u64) {
         let cg=g.players[s].held[j].copy_group
         if hidden_count==1 {
             first_group=cg
-            whole_group=cg!=0 && (g.players[s].held[j].copy_kind==2 || g.players[s].held[j].copy_history!=0)
+            whole_group=cg!=0 && (grouped_copy(g.players[s].held[j].copy_kind) || g.players[s].held[j].copy_history!=0)
         } else if cg!=first_group { whole_group=false }
     }
     let selected_hidden:u64=0
@@ -269,7 +289,8 @@ priv fn answer_fusion(mut g:Battle,index:u64) {
         g.materials.seq[s]+=1
         let seq=g.materials.seq[s]
         g.materials.rows[g.materials.size]=Material {token,parent,prev:head,inherited:held.fusion,
-            seat:byte(s),entity:held.entity.to_u16(),sequence:seq,known:g.players[s].shown[j]}
+            seat:byte(s),entity:held.entity.to_u16(),sequence:seq,known:g.players[s].shown[j],
+            drawn:bit8(g.players[s].created[j]==0)}
         if retain {
             g.materials.rows[g.materials.size].choices_at=at.to_u16()
             g.materials.rows[g.materials.size].choices_len=(g.materials.used-at).to_u16()
@@ -277,20 +298,19 @@ priv fn answer_fusion(mut g:Battle,index:u64) {
         }
         g.materials.size+=1
         head=g.materials.size.to_u16()
-        if preserve_group { compact_hand(mut g.players[s],j) }
-        else { private_exit(mut g.players[s],j,rule.filter) }
+        compact_hand(mut g.players[s],j)
     }
     let j=hand_slot(g,r.subject)
     assert j<9
-    let result=fusion_result(g,head,parent,rule)
     g.players[s].held[j].fusion=head
     g.players[s].held[j].fused_at=byte(g.turn)
     if result.card!=0 {
         replace_hand(mut g.players[s],j,BOOK[result.card.to_u64()].packed,result.preserve!=0)
     }
     g.players[s].shown[j]=1
-    if (keep_links!=0) { g.players[s].history.fusion_links=1 }
-    if uncertain && g.players[s].cards>1 { g.players[s].uncertain_hi=g.players[s].cards }
+    if view_after.links.len()!=0 { let _kept=store_links(mut g.players[s].history.links,view_after.links) }
+    if view_after.uncertain && g.players[s].cards>1 { g.players[s].uncertain_lo=0
+        g.players[s].uncertain_hi=g.players[s].cards }
     g.request=Request {}
     let id=g.players[s].hand[j]>>32
     note(mut g,29,s,r.id,id,r.selected.to_u64(),0)

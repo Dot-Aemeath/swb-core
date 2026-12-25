@@ -90,7 +90,8 @@ priv fn recover_listener(id:u64,zone:u8,events:[LiveListener],turn:u64,mut count
         let r=REACTIONS[base+idx]
         if r.zone!=zone || (entry.used_this_turn && r.once==0) || entry.activations<1 ||
             entry.activations>65535 || (r.limit!=0 && entry.activations>r.limit.to_i64()) { return false }
-        count=entry.activations.to_u16()
+        // A listener limited only by turn keeps no running count.
+        if r.period!=0 || r.limit!=0 || refers_to_progress(r.condition) { count=entry.activations.to_u16() }
         if entry.used_this_turn { used=byte(turn) }
     }
     true
@@ -145,7 +146,7 @@ priv fn live_board_unit(r:LiveBoard,turn:u64,mut u:Unit,mut a:Permanent) ->bool 
     let c=definition(u.id)
     if c.category!=CARD_FOLLOWER || r.atk< -32767 || r.hp<1 || r.hp>32767 || r.atk>32767 { return false }
     a.silenced=bit8(r.printed_abilities_removed)
-    a.reanimated=bit8(r.reanimated || (r.origin ?? "")=="reanimated")
+    a.reanimated=bit8(r.reanimated)
     a.immune=bit8(r.effect_destroy_immunity)
     a.no_last=bit8(r.last_words_removed)
     u.attack=natural(r.atk)
@@ -212,9 +213,14 @@ priv fn live_board_unit(r:LiveBoard,turn:u64,mut u:Unit,mut a:Permanent) ->bool 
     u.remaining=remaining.to_u8()
     u.spent=bit8(remaining==0)
     u.ready=bit8(!r.attacked && (r.can_attack ?? (!r.summoned_this_turn || storm || rush || (u.evolved!=0))))
-    u.rush=bit8(r.summoned_this_turn && !storm && ((u.ready!=0) || rush || (u.evolved!=0)))
-    if !r.attacked && remaining!=0 && r.leader_attack is .Some(can) {
-        if can || r.attack_restrictions.is_empty() { u.rush=bit8((u.ready!=0) && !can) }
+    if r.attacked || remaining==0 {
+        u.rush=bit8(r.summoned_this_turn && !storm && (rush || (u.evolved!=0)))
+    } else {
+        u.rush=bit8((u.ready!=0) && r.summoned_this_turn && !storm)
+        // A restriction also turns the leader button off.
+        if r.leader_attack is .Some(can) {
+            if can || r.attack_restrictions.is_empty() { u.rush=bit8((u.ready!=0) && !can) }
+        }
     }
     for m in r.temporary_restrictions {
         let .Some(exp)=live_expiry(m.duration,m.expires_for_player,turn) else { return false }
@@ -222,10 +228,20 @@ priv fn live_board_unit(r:LiveBoard,turn:u64,mut u:Unit,mut a:Permanent) ->bool 
     }
     for name in r.attack_restrictions {
         let temporary=for m in r.temporary_restrictions { if m.value==name { break true } } else { false }
-        if !temporary && !live_restriction(mut a,name,255) { return false }
+        let innate=name=="cannot_attack" && (a.silenced==0) && (c.traits&PASS_CANNOT_ATTACK)!=0
+        if !temporary && !innate && !live_restriction(mut a,name,255) { return false }
     }
     restore_clock(r.turn_end_destroy,mut a.destroy_timing) && restore_clock(r.turn_end_banish,mut a.banish_timing)
 }
+
+// Origins whose cards were made by an effect rather than drawn.
+priv fn live_derived(origin:str) ->bool {
+    origin=="token" || origin=="generated" || origin=="reanimated" || origin=="summoned_copy" ||
+        origin=="transformed" || live_private(origin)
+}
+
+// Origins that only the owner may know.
+priv fn live_private(origin:str) ->bool { origin=="private_grant" || origin=="private_transform" }
 
 priv fn restore_board(mut g:Battle,s:u64,items:[LiveBoard]) ->bool {
     if items.len()>5 { return false }
@@ -260,12 +276,20 @@ priv fn restore_board(mut g:Battle,s:u64,items:[LiveBoard]) ->bool {
                 let .Some(op)=resolve_live_grant(gr,OP_GRANT_TURN_END_ABILITY) else { return false }
                 if !attach_unit_turn_end(mut g,mut a,op.body,op.timing) { return false }
             }
+            for gr in r.granted_attack {
+                let .Some(op)=resolve_live_grant(gr,OP_GRANT_ATTACK_ABILITY) else { return false }
+                a.granted_attack=op.body
+            }
+            if r.ignores_ward { a.ignore_ward=1 }
+            a.tribes=a.tribes|r.extra_tribes
             if !restore_random_choices(r.random_choice_history,mut a.random_a,mut a.random_b) { return false }
         } else { return false }
         let origin=r.origin ?? ""
-        u.generated=bit8(origin=="token" || origin=="generated" || origin=="summoned_copy" || origin=="private_grant")
-        u.source_token=bit8(r.from_token)
-        u.concealed=bit8(r.private_copy)
+        u.generated=bit8(live_derived(origin) || r.reanimated)
+        u.source_token=if r.from_token { ANCESTOR_TOKEN }
+            else if r.private_copy || (origin!="" && origin!="deck" && origin!="token" && origin!="generated" && origin!="private_grant") { ANCESTOR_OTHER }
+            else { 0 }
+        u.concealed=bit8(r.private_copy || live_private(origin))
         a.transformed=bit8(origin=="transformed" || origin=="private_transform")
         a.copied=bit8(origin=="summoned_copy")
         if !recover_listener(id,ZONE_BOARD,r.listeners,g.turn,mut a.progress,mut a.activated) { return false }
@@ -304,7 +328,7 @@ priv fn visible_board(g:Battle,s:u64,j:u64,own:bool) ->LiveBoard {
     let a=g.players[s].perm[j]
     let id=u.id
     let r=LiveBoard {kind:if (a.amulet!=0) { "amulet" } else { "unit" },card:id.to_i64(),
-        origin:board_origin(u,a,own),private_copy:own && (u.concealed!=0),from_token:own && (u.source_token!=0),
+        origin:board_origin(u,a,own),private_copy:own && (u.concealed!=0),from_token:own && u.source_token==ANCESTOR_TOKEN,
         listeners:visible_listener(id,ZONE_BOARD,a.progress,a.activated,g.turn)}
     if (a.amulet!=0) {
         r.countdown=live_clock_value(a.countdown)
@@ -335,7 +359,11 @@ priv fn visible_board(g:Battle,s:u64,j:u64,own:bool) ->LiveBoard {
     if a.buff_now!=0 || a.life_now!=0 || a.buff_later!=0 || a.life_later!=0 || a.minus!=0 {
         let base_atk=u.raw_attack.to_i64()-a.buff_now.to_i64()-a.buff_later.to_i64()
         let base_hp=u.raw_max.to_i64()-a.life_now.to_i64()-a.life_later.to_i64()
-        r.base_stats=.Some(LiveStats {atk:base_atk,hp:base_hp})
+        // Base attack is never negative. The deficit is a lasting change.
+        r.base_stats=.Some(LiveStats {atk:std.num.max(base_atk,0),hp:base_hp})
+        if base_atk<0 {
+            r.stat_modifiers.push(WireStats {value:LiveStats {atk:base_atk,hp:0},duration:"permanent"})
+        }
         if a.buff_now!=0 || a.life_now!=0 {
             r.stat_modifiers.push(WireStats {value:LiveStats {atk:a.buff_now.to_i64(),hp:a.life_now.to_i64()},
                 duration:"until_end_of_turn",
@@ -381,6 +409,8 @@ priv fn visible_board(g:Battle,s:u64,j:u64,own:bool) ->LiveBoard {
         }
     }
     if (a.need_overflow!=0) { r.attack_restrictions.push("cannot_attack_unless_overflow") }
+    r.ignores_ward=(a.ignore_ward!=0)
+    r.extra_tribes=a.tribes
     export_unit_grants(g,a,mut r)
     r.random_choice_history=export_random_choices(a.random_a,a.random_b)
     r

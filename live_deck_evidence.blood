@@ -28,6 +28,8 @@ priv fn live_card_type_name(code:u8) ->Option<str> {
     else { .None }
 }
 
+priv const FILTER_ABILITIES:[str;3]=["魔力增幅","融合","谢幕曲"]
+
 priv fn parse_deck_filter(df:LiveDeckFilter,mut spec:DeclaredFilter,mut names:[u16;4]) ->bool {
     if df.card_type is .Some(ct) {
         let code=live_card_type_code(ct)
@@ -83,6 +85,10 @@ priv fn parse_deck_filter(df:LiveDeckFilter,mut spec:DeclaredFilter,mut names:[u
     }
     if df.keyword is .Some(kw) {
         let bit=live_rt(kw)
+        if bit==0 {
+            // Filters can also name an ability which is not a combat keyword.
+            for i in 0..FILTER_ABILITIES.len() { if FILTER_ABILITIES[i]==kw { bit=(512<<i).to_u16() } }
+        }
         if bit==0 { return false }
         spec.keyword=bit
     }
@@ -117,6 +123,9 @@ priv fn export_filter(f:Filter,names:[u16;4]) ->LiveDeckFilter {
     if f.keyword!=0 {
         let kws=live_keywords(f.keyword)
         if !kws.is_empty() { df.keyword=.Some(kws[0].clone()) }
+        for i in 0..FILTER_ABILITIES.len() {
+            if (f.keyword.to_u64()&(512<<i))!=0 { df.keyword=.Some(FILTER_ABILITIES[i]) }
+        }
     }
     df.base_cost=f.base_cost!=0
     df
@@ -151,8 +160,9 @@ priv fn restore_tutors(mut h:History,tutors:[LiveTutor],nchanges:u64) ->bool {
         let names:[u16;4]=[0;4]
         if !parse_deck_filter(t.filter,mut spec,mut names) { return false }
         let grp:u8=if t.distinct_group is .Some(g) {
-            if g>255 { return false }
-            byte(g)
+            // Groups count from zero on the wire. Zero means none in a Tutor.
+            if g>254 { return false }
+            byte(g+1)
         } else { 0 }
         let row=Tutor {source:src,filter:0,price:255,group:grp,step:t.deck_step.to_u16(),spec,names}
         if !record_tutor(mut h,row) { return false }
@@ -167,7 +177,7 @@ priv fn export_tutors(h:History,mut out:Vec<LiveTutor>) {
         let source:Option<i64>=if t.source>=2 && (t.source.to_u64()-1)<BOOK.len() {
             .Some((BOOK[t.source.to_u64()-1].packed>>32).to_i64())
         } else { .None }
-        let distinct_group:Option<u64>=if t.group!=0 { .Some(t.group.to_u64()) } else { .None }
+        let distinct_group:Option<u64>=if t.group!=0 { .Some(t.group.to_u64()-1) } else { .None }
         out.push(LiveTutor {source,deck_step:t.step.to_u64(),distinct_group,filter:export_filter(f,t.names)})
     }
 }
@@ -265,7 +275,8 @@ priv fn restore_deck_changes(mut h:History,items:[std.json.Value]) ->bool {
             let spec=DeclaredFilter {}
             let names:[u16;4]=[0;4]
             if !parse_deck_filter(df,mut spec,mut names) { return false }
-            let fid=match_compiled_filter(spec)
+            // A list of names alone is an invocation check, not an empty filter.
+            let fid=if names[0]!=0 { 0 } else { match_compiled_filter(spec) }
             let inv_mask:u64=0
             if fid==0 && spec.category==0 && spec.leader==0 && spec.tribe==0 && spec.lower==0 &&
                 spec.upper==0 && spec.costs==0 && spec.life_min==0 && spec.life_max==0 && spec.keyword==0 {
@@ -427,8 +438,7 @@ priv fn export_deck_changes(h:History,mut out:Vec<std.json.Value>) {
                         inv_ids.push((BOOK[tok].packed>>32).to_i64())
                     }
                 }
-                if inv_ids.len()==1 { df.card_id=.Some(inv_ids[0]) }
-                else { df.card_ids=inv_ids }
+                df.card_ids=inv_ids
                 emit_LiveDeckFilter(df,mut s)
             } else {
                 s.push(emit_filter_json(c.filter))
@@ -452,8 +462,8 @@ priv fn export_deck_changes(h:History,mut out:Vec<std.json.Value>) {
             } else if c.mode==1 {
                 let first_cand=true
                 for k in 0..std.num.min(c.first.to_u64(),256) {
-                    let tok=h.casualties[k].token.to_u64()
-                    if tok==0 || !match_entry(c.filter,BOOK[tok].packed) { continue }
+                    let tok=insertion_face(h,c,k)
+                    if tok==0 { continue }
                     if !first_cand { s.push(",") }
                     first_cand=false
                     std.text.push_u64(mut s,BOOK[tok].packed>>32)

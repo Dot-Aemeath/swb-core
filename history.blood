@@ -44,11 +44,10 @@ priv struct History {
     reveals:u8=0
     return_names:[u16;64]=[0;64]
     nreturns:u8=0
-    fusion_links:u8=0
     discounts:[u8;9]=[0;9]
     ndiscounts:u8=0
     draw_group:u8=0
-    exile:[u16;16]=[0;16]
+    exile:[u16;128]=[0;128]
     shrines: [LedgerEntry;64] = [LedgerEntry {};64]
     activation_count:u64=0
     last_price:u8=0
@@ -101,6 +100,16 @@ priv fn entry(mut h: History, id: u64, played: bool, turn: u64) {
     if id == 90074110 { h.artifacts = h.artifacts | 512 }
 }
 
+// `source_token` names the root ancestor of a derived object: 0 for none,
+// 1 for a token and 2 for anything else. A copy or transform passes on its
+// own ancestor when it has one, otherwise itself.
+priv const ANCESTOR_TOKEN:u8=1
+priv const ANCESTOR_OTHER:u8=2
+priv fn ancestor(root:u8,id:u64,created:bool) ->u8 {
+    if root!=0 { return root }
+    if created && id>=90000000 { ANCESTOR_TOKEN } else { ANCESTOR_OTHER }
+}
+
 priv fn origin_bits(id: u64, generated: bool) -> u64 {
     bit_if(id >= 90000000, 16) | bit_if(generated, 32)
 }
@@ -115,10 +124,10 @@ priv fn bury(mut h: History, id: u64, reason: u64, generated: bool, entity:u32) 
 
 priv fn depart(mut p: Player, u: Unit, reason: u64, turn: u64, reanimated:u8=0) {
     bury(mut p.history, u.id, reason, (u.generated!=0), u.entity)
-    flag_arrival(mut p.history,(u.concealed!=0),false,(u.source_token!=0))
-    let flags = (reason-1) | origin_bits(u.id, (u.generated!=0)) | bit_if((u.concealed!=0),64) | bit_if((u.source_token!=0),128)
+    flag_arrival(mut p.history,(u.concealed!=0),false,u.source_token)
+    let flags = (reason-1) | origin_bits(u.id, (u.generated!=0)) | bit_if((u.concealed!=0),64) | bit_if(u.source_token==ANCESTOR_TOKEN,128)
     p.history.deaths[p.history.dead & 7] = packed(u.id, flags, turn)
-    p.history.reanimated_deaths[p.history.dead&255]=reanimated
+    p.history.reanimated_deaths[p.history.dead&255]=reanimated|byte(bit_if(u.source_token==ANCESTOR_OTHER,2))
     p.history.casualties[p.history.dead&255]=LedgerEntry {token:book_index(u.id).to_u16(),turn:byte(turn),source:byte(reason),kind:CARD_FOLLOWER,entity:u.entity.to_u16(),flags:byte(flags)}
     p.history.dead += 1
     p.destroyed += 1
@@ -135,10 +144,10 @@ priv fn public_banish(mut h:History,id:u64,reason:u8) {
     h.exile_count+=1
 }
 
-priv fn flag_arrival(mut h:History,concealed:bool,transformed:bool,inherited:bool) {
-    if (!concealed && !transformed && !inherited) || h.gy==0 { return }
+priv fn flag_arrival(mut h:History,concealed:bool,transformed:bool,root:u8) {
+    if (!concealed && !transformed && root==0) || h.gy==0 { return }
     let i=h.gy-1
-    let status=bit_if(concealed,1) | bit_if(transformed,2) | bit_if(inherited,4)
+    let status=bit_if(concealed,1) | bit_if(transformed,2) | bit_if(root==ANCESTOR_TOKEN,4) | bit_if(root==ANCESTOR_OTHER,8)
     h.cemetery[i&255].kind=byte(status)
     h.graves[i&31]=h.graves[i&31] | (status.to_u32()<<24)
 }

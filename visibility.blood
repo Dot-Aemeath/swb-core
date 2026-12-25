@@ -50,63 +50,34 @@ priv fn forget_ambiguous(mut p:Player,tok:u64) {
     }
 }
 
+// Charge a card that has become public to the evidence which explains it.
+// The caller has already accounted for a crossed public card, if any.
+priv fn account_reveal(mut p:Player,i:u64,tok:u64,paid:u8,already:bool) {
+    if p.shown[i]!=0 { return }
+    if p.has_copies!=0 && only_copy_group(p,i) {
+        record_copy_exit(mut p,i,tok,paid)
+        return
+    }
+    let accounted=!already && observe_linked_exit(mut p,i)
+    forget_ambiguous(mut p,tok)
+    let discounted=spend_copy_price(mut p,i,tok,paid)
+    let h=p.held[i]
+    if already || accounted || discounted || h.copy_kind!=0 || h.copy_history!=0 || h.known_copy!=0 { return }
+    public_deck_reveal(mut p,tok,h.deck_step)
+    retire_tutors(mut p.history,tok,paid,0)
+}
+
 priv fn reveal_exit(mut p:Player,i:u64,paid:u8) {
     let tok=token(p.hand[i]>>32)
-    if reveal_paired(mut p,i,tok,paid) { return }
-    let known=p.shown[i]
-    if (p.has_copies!=0) {
-        if keep_grant_or_copy(mut p,i,tok) {
-            compact_hand(mut p,i)
-            return
-        }
-        record_copy_exit(mut p,i,tok,paid)
-    }
-    if (known==0) {
-        for j in 0..p.cards {
-            if (p.shown[j]!=0) && (p.hand[j]>>32)==(p.hand[i]>>32) { known=1
-                break }
-        }
-    }
-    if (p.shown[i]==0) && (p.history.fusion_links!=0) {
-        let drop=p.history.tutor_count!=0
-        if !drop {
-            for j in 0..p.cards {
-                if (p.shown[j]!=0) { continue }
-                let h=p.held[j]
-                if h.deck_step!=0 || h.copy_kind!=0 || h.known_copy!=0 || h.copy_history!=0 {
-                    drop=true
-                    break
-                }
-            }
-        }
-        if drop { p.history.fusion_links=0 }
-    }
-    let was_shown=p.shown[i]!=0
-    conceal_exit(mut p,i)
-    if !was_shown && (p.shown[i]==0) && !only_copy_group(p,i) { forget_ambiguous(mut p,tok) }
-    let discounted=(p.shown[i]==0) && spend_copy_price(mut p,i,tok,paid)
-    if (known==0) && !discounted && p.held[i].copy_kind==0 && p.held[i].copy_history==0 && p.held[i].known_copy==0 {
-        public_deck_reveal(mut p,tok,p.held[i].deck_step)
-        retire_tutors(mut p.history,tok,paid,0)
+    if p.has_copies==0 || !keep_grant_or_copy(mut p,i,tok) {
+        let already=conceal_exit(mut p,i)
+        account_reveal(mut p,i,tok,paid,already)
     }
     compact_hand(mut p,i)
 }
 
-priv fn private_exit(mut p:Player,index:u64,material:u16) {
-    if material==0 {
-        p.uncertain_lo=0
-        p.uncertain_hi=0
-        for j in 0..p.cards { p.shown[j]=0 }
-    }
-    if (p.shown[index]==0) {
-        p.history.fusion_links=0
-        forget_ambiguous(mut p,0)
-        retire_tutors(mut p.history,0,255,material)
-    }
-    compact_hand(mut p,index)
-}
-
-priv fn conceal_exit(mut p: Player, index: u64) {
+// Return true when a public card of this name may have been the one to leave.
+priv fn conceal_exit(mut p: Player, index: u64) ->bool {
     let lo: u64=9
     let hi: u64=0
     let first: u64=9
@@ -154,6 +125,8 @@ priv fn conceal_exit(mut p: Player, index: u64) {
                     if !same_hand_runtime(base,h) { identical=false }
                 }
             }
+            let prev_pairs:Option<Vec<u64>>=if same && p.history.links.count.to_u64()==0 && has_copy_pair(p) { capture_copy_pairs(p) }
+                else { .None }
             if same {
                 let spent=if (p.shown[index]!=0) { index } else { first }
                 p.shown[spent]=0
@@ -161,8 +134,11 @@ priv fn conceal_exit(mut p: Player, index: u64) {
                 if !identical {
                     for j in first..=last { if (p.shown[j]!=0) { forget_runtime(mut p.held[j]) } }
                 }
+                if prev_pairs is .Some(row) {
+                    let _kept=store_links(mut p.history.links,[row])
+                }
             } else {
-                p.history.fusion_links=0
+                clear_links(mut p.history.links)
                 for j in first..=last {
                     if (p.shown[j]!=0) && (p.hand[j]>>32)==(p.hand[index]>>32) { p.shown[j]=0
                         forget_runtime(mut p.held[j]) }
@@ -180,16 +156,20 @@ priv fn conceal_exit(mut p: Player, index: u64) {
         p.uncertain_lo=l
         p.uncertain_hi=r
     }
+    crossed<9 && first<9
 }
 
 // A play reveals the definition but does not identify which physical copy
 // was played. Keep the owner's transformation visible only to its owner.
 priv fn private_origin(p:Player,i:u64) ->bool {
     let h=p.held[i]
-    if h.origin>=4 { return h.origin==5 || (p.shown[i]==0) }
-    if h.origin==1 || h.origin==3 { return false }
+    if h.origin==4 || h.origin==5 { return h.origin==5 || (p.shown[i]==0) }
+    if h.origin==6 { return true }
+    if h.origin==1 || h.origin==3 || h.origin==7 || h.origin==8 { return false }
     if (p.created[i]==0) || p.hand[i]>>32>=90000000 { return false }
-    if h.origin==2 && p.shown[i]==0 { return true }
+    // Origin 2 is a copy. Its name can be public, its ancestry never is.
+    // A card generated in plain sight has created set and no origin.
+    if h.origin==2 { return true }
     let tok=token(p.hand[i]>>32)
     for j in 0..p.cards {
         if (p.shown[j]==0) && could_match(p,j,tok) { return true }
@@ -198,12 +178,13 @@ priv fn private_origin(p:Player,i:u64) ->bool {
 }
 
 priv fn set_origin(mut g:Battle,obj:u32,origin:u8,concealed:bool) {
-    if origin<4 && !concealed { return }
+    let transformed=origin==4 || origin==5
+    if !transformed && !concealed { return }
     let i=locate(g,obj)
     if i==5 { return }
     let s=owner_of(obj)
     g.players[s].board[i].concealed=bit8(concealed)
-    g.players[s].perm[i].transformed=bit8(origin>=4)
+    g.players[s].perm[i].transformed=bit8(transformed)
 }
 
 // A disclosed discount can outlive the position of the copied card. It is
@@ -237,17 +218,19 @@ priv fn spend_copy_price(mut p:Player,i:u64,tok:u64,paid:u8) ->bool {
     hit
 }
 
+// A copy may carry a change of zero (10912120). It marks the price as touched
+// without telling the copy from an untouched card.
 priv fn plain_public_hand(h:CardState) ->bool {
     h.known_more==0 && h.known_less==0 && h.timed_more==0 && h.timed_less==0 &&
-        h.public_atk==0 && h.public_hp==0 && h.public_ability==0 && h.public_flags==0 &&
-        h.random_public==0 && h.public_evo==0 && h.public_boost==0
+        h.public_atk==0 && h.public_hp==0 && h.public_ability==0 && (h.public_flags&207)==0 &&
+        h.public_cost==0 && h.random_public==0 && h.public_evo==0 && h.public_boost==0 && !has_uncertainty(h)
 }
 
 // With a single independent copy and one face-up grant, a matching play
 // cannot identify which was used. Transfer the public candidate pool, while
 // leaving the surviving physical card and its private runtime intact.
 priv fn keep_grant_or_copy(mut p:Player,i:u64,tok:u64) ->bool {
-    if p.cards<2 || p.uncertain_hi!=0 || (p.history.fusion_links!=0) { return false }
+    if p.cards<2 || public_span(p) || p.history.links.count.to_u64()!=0 { return false }
     let slot:u64=9
     let grant:u64=9
     for j in 0..p.cards {
@@ -264,7 +247,7 @@ priv fn keep_grant_or_copy(mut p:Player,i:u64,tok:u64) ->bool {
     if prior.copy_kind!=1 || prior.copy_link!=0 || prior.anonymous_width!=0 || prior.folded!=0 ||
         prior.folded_timed!=0 || !plain_public_hand(prior) { return false }
     let shown=p.held[grant]
-    if shown.fusion!=0 || !plain_public_hand(shown) || ((p.created[grant]==0) && p.hand[grant]>>32<90000000) { return false }
+    if shown.fusion!=0 || !plain_public_hand(shown) || (p.hand[grant]>>32<90000000 && (p.created[grant]==0 || shown.origin!=0)) { return false }
     merge_plain_candidate(mut p,slot,tok)
     let survivor=if slot==i { grant } else { slot }
     p.shown[survivor]=0

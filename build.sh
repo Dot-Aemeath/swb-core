@@ -20,7 +20,8 @@ fi
 # cannot affect the package. Keep the build directory for diagnostics.
 stage=$(mktemp -d)
 echo "Building from $stage"
-cp ./*.blood "$stage/"
+export SWB_TEST_DATA="${SWB_TEST_DATA:-$PWD/../swb-core/data}"
+cp ./*.blood python/_swb_host.c "$stage/"
 cd "$stage"
 blood test
 blood check
@@ -28,5 +29,6 @@ blood lint
 blood build swb --release --opt 3 --lto full --emit cdylib --emit-header "$dest/swb.h" -o "$dest/libswb.so"
 "$BLOOD_CC" -O3 -march=native -shared -fPIC -pthread "$root/python/_swb_fast.c" -ldl -o "$dest/libswb_fast.so"
 blood build swb.main --release --opt 3 -o "$dest/swb-decks"
+python3 -B "$root/tools/pack_module.py" "$dest"
 cd "$dest"
-sha256sum libswb.so libswb_fast.so swb.h swb-decks > release.sha256
+sha256sum libswb.so libswb_fast.so swb_core.so swb.h swb-decks > release.sha256

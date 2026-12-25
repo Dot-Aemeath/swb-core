@@ -299,7 +299,7 @@ priv fn ppd_banished_ids(p: Player) -> Vec<u64> {
     let out: Vec<u64> = []
     let n = std.num.min(p.history.banished, 16)
     for i in 0..n {
-        let tok = p.history.exile[(p.history.banished - n + i) & 15].to_u64()
+        let tok = p.history.exile[(p.history.banished - n + i) & 127].to_u64()
         if tok != 0 && tok < BOOK.len() { out.push(BOOK[tok].packed >> 32) }
     }
     out.sort()

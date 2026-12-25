@@ -94,6 +94,23 @@ priv fn source_value(g:Battle,f:Frame,k:u8,x:i64,kind:u8) ->i64 {
     }
 }
 
+// A single bound card supplies the amount. If the draw or selection found
+// none, the whole instruction is skipped, including any random target roll.
+@overflow(wrap)
+priv fn bindings_ready(g:Battle,f:Frame,code:u16) ->bool {
+    if code==0 { return true }
+    let e=EXPRESSIONS[code.to_u64()]
+    if e.kind==X_BOUND_CARD_COST || e.kind==X_BOUND_TARGET_HEALTH {
+        let n:u64=0
+        for i in 0..g.flow.bound {
+            let b=g.flow.bindings[i]
+            if b.key==e.key && b.scope==f.scope && b.subject!=0 { n+=1 }
+        }
+        return n==1
+    }
+    bindings_ready(g,f,e.left) && bindings_ready(g,f,e.right)
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn binding_value(g:Battle,f:Frame,e:Expr) ->i64 {

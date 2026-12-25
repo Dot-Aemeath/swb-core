@@ -1,4 +1,4 @@
-"""Pure-Python NetServer, Teacher, and M1/Match/Datagen drivers for swb_native.
+"""NetServer, Teacher, and M1/Match/Datagen drivers for swb_native.
 
 Implements exact swb_core.NetServer semantics (writable/contiguous/disjoint
 buffer validation, NaN poisoning, non-finite detection, re-entrancy guard,
@@ -7,7 +7,9 @@ recovery) and Wave-3 split state-machine scaffolding for search-worlds C ABI.
 """
 from __future__ import annotations
 
-import json
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import ctypes as ct
 import math
 from operator import index as _as_int
 import threading
@@ -679,23 +681,25 @@ class Teacher:
         }
         self._seed = _as_int(seed)
         self._calls = 0
-        self._reused = 0
+        self._memory = _TurnMemory()
+        self._lines = _LineCache()
         self._belief_kind = "pool"
         self._belief_tag = BELIEF_DEFAULT
         self._belief_u64 = np.array([BELIEF_DEFAULT], np.uint64)
         self._belief_f64 = np.empty(0, np.float64)
         self._burst_ids: set[int] | None = None
-        self._burst_bits = np.zeros(64, np.uint64)
+        # Damage cards, then cards that restore PP or reduce costs.
+        self._burst_bits = np.zeros(128, np.uint64)
         self._server: NetServer | None = None
         self._alpha = 1.0
         self._win_value = 1.0
         self._weights = {
             "ephemeral": 1.0,
-            "hand_card": 0.0,
+            "hand_card": 0.9,
             "hand_power": 0.0,
-            "hand_power_cap": 0.0,
-            "evo_point": 0.0,
-            "super_evo_point": 0.0,
+            "hand_power_cap": 10.0,
+            "evo_point": 0.8,
+            "super_evo_point": 1.4,
         }
 
     @property
@@ -719,6 +723,7 @@ class Teacher:
         self._belief_tag = tag
         self._belief_u64 = u64_buf
         self._belief_f64 = f64_buf
+        self._lines.invalidate()
 
     def set_evaluator(
         self,
@@ -804,13 +809,13 @@ class Teacher:
         import swb_native as _sn
         id_set = {_as_int(x) for x in ids}
         self._burst_ids = id_set
-        bits = np.zeros(64, np.uint64)
+        bits = np.zeros(128, np.uint64)
         if _sn._table is not None:
             for idx, card in enumerate(_sn._table.cards, 1):
-                if card["card_id"] in id_set:
-                    word, bit = divmod(idx, 64)
-                    if word < 64:
-                        bits[word] |= np.uint64(1 << bit)
+                word, bit = divmod(idx, 64)
+                for base, cid in ((0, card["card_id"]), (64, -card["card_id"])):
+                    if cid in id_set:
+                        bits[base + word] |= np.uint64(1 << bit)
         self._burst_bits = bits
 
     @property
@@ -844,11 +849,13 @@ class Teacher:
 
     @reuse_lines.setter
     def reuse_lines(self, on: bool) -> None:
+        if not on:
+            self._lines.invalidate()
         self._cfg["reuse_lines"] = bool(on)
 
     @property
     def reused(self) -> int:
-        return self._reused
+        return self._lines.reused
 
     def lethal_check(self, game, budget: int = 20000) -> tuple[bool, int, int]:
         import swb_native as _sn
@@ -862,16 +869,205 @@ class Teacher:
         return found, bound, enemy_hp
 
     def act(self, game) -> int:
-        import swb_native as _sn
-        if not hasattr(_sn.LIB, "swb_teacher_prepare"):
-            raise NotImplementedError("build lacks swb_teacher_prepare (Wave 3 search-worlds ABI)")
-        return int(self.analyze(game)["action"])
+        if self._cfg["reuse_lines"]:
+            cached = self._lines.take(game)
+            if cached is not None:
+                self._memory.visit(game)
+                return cached
+        info = self.analyze(game)
+        if self._cfg["reuse_lines"]:
+            # Only a line proven lethal in every world is replayed.
+            self._lines.store(game, info["line"] if info["all_lethal"] else (), info["action"])
+        return info["action"]
 
     def analyze(self, game) -> dict[str, Any]:
+        session = self._server._begin() if self._server is not None else None
+        try:
+            seed = _u64(_u64(self._seed) * _GOLDEN) ^ _u64(self._calls + 1)
+            info, fault = self._search(game, seed, self._memory.visit(game), self._cfg["threads"])
+            if session is not None:
+                session.finish()
+                session = None
+        finally:
+            if session is not None:
+                session.release()
+        if fault:
+            raise RuntimeError(fault)
+        self._calls += 1
+        return info
+
+    def _search(self, game, seed: int, visited, threads: int) -> tuple[dict[str, Any], str | None]:
+        """Run one native search. The caller holds the evaluation server."""
         import swb_native as _sn
-        if not hasattr(_sn.LIB, "swb_teacher_prepare"):
-            raise NotImplementedError("build lacks swb_teacher_prepare (Wave 3 search-worlds ABI)")
-        raise NotImplementedError("swb_teacher_prepare driver awaits final Wave 3 struct layout")
+        c, w, srv = self._cfg, self._weights, self._server
+        words = np.array([
+            c["worlds"], c["beam"], c["per_root"], c["max_depth"], c["node_cap"], c["leaf_top"], c["step_prior_k"],
+            c["reply"], c["reply_beam"], c["reply_depth"], c["reply_node_cap"], c["reply_leaf_top"], c["reply_prior_k"],
+            c["reply_firsts"], c["reply_per_first"], c["reply_cap"], c["lethal_budget"], threads, c["prior_k"],
+            srv is not None, srv is not None and srv._has_policy, srv is not None and srv._needs_masks,
+            OBS_SIZE if srv is None else srv._obs_size, srv is not None and c["neural_beam"],
+            not self._is_public_belief, self._burst_ids is not None,
+        ], np.uint64)
+        floats = np.array([
+            c["reply_weight"], max(0.0, min(1.0, self._alpha)), 1.0 if srv is None else self._win_value,
+            w["ephemeral"], w["hand_card"], w["hand_power"], w["hand_power_cap"], w["evo_point"], w["super_evo_point"],
+        ], _DTYPE_F32)
+        out = np.zeros(256, np.uint64)
+        q = np.zeros(ACTION_SIZE, _DTYPE_F32)
+        keys = np.fromiter(visited, np.uint64, len(visited))
+        burst = self._burst_bits if self._burst_ids is not None else np.empty(0, np.uint64)
+        callback = _EVAL_FN(0) if srv is None else _evaluator(srv, game._unknown)
+        started = time.perf_counter_ns()
+        _sn.LIB.swb_set_evaluator(ct.cast(callback, ct.c_void_p).value or 0)
+        try:
+            _sn._invoke(_sn.LIB.swb_teacher, game._state, self._belief_u64, self._belief_f64, burst, keys,
+                        words, floats, _u64(seed), out, q)
+        finally:
+            _sn.LIB.swb_set_evaluator(0)
+        n, m = int(out[13]), int(out[14])
+        trivial = bool(out[4])
+        info = {
+            "action": int(out[0]),
+            "q": list(zip(out[15:15 + n].tolist(), q[:n].tolist())),
+            "lethal_worlds": int(out[2]),
+            "worlds": int(out[3]),
+            "micros": 0 if trivial else (time.perf_counter_ns() - started) // 1000,
+            "trivial": trivial,
+            "line": out[127:127 + m].tolist(),
+            "all_lethal": bool(out[5]),
+            "stats": dict(zip(_STATS, out[6:13].tolist())),
+        }
+        fault = int(out[1])
+        return info, f"search failed on turn {game.turn} ({_FAULTS[fault]})" if fault else None
+
+
+_U64_MASK = 0xFFFFFFFFFFFFFFFF
+_GOLDEN = 0x9E3779B97F4A7C15
+_STATS = ("expanded", "evaluated", "eval_calls", "leaves", "errors", "lethal_nodes", "lethal_skipped")
+_FAULTS = (None, "InvalidWorld", "NoLegalAction", "MissingOrNonFiniteValue", "NonFiniteLogit", "NonFiniteScore",
+           "Cancelled")
+_EVAL_FN = ct.CFUNCTYPE(ct.c_int32, ct.c_void_p, ct.c_void_p, ct.c_uint64, ct.c_void_p, ct.c_void_p)
+
+
+def _u64(x: int) -> int:
+    return _as_int(x) & _U64_MASK
+
+
+def _span(address: int, kind, n: int) -> np.ndarray:
+    return np.ctypeslib.as_array((kind * n).from_address(address))
+
+
+def _overlay_rows(unknown, data, rows):
+    import swb_native as _sn
+    for i in range(rows):
+        _sn._invoke(_sn.LIB.swb_overlay, unknown._raw, data[i * OBS_V4_SIZE:(i + 1) * OBS_V4_SIZE])
+
+
+def _evaluator(srv: NetServer, unknown):
+    """Callback for one native search. It blocks until its batch is answered."""
+    def evaluate(obs, masks, rows, values, logits):
+        try:
+            n = int(rows)
+            data = _span(obs, ct.c_uint8, n * srv._obs_size)
+            if unknown is not None and srv._obs_size == OBS_V4_SIZE:
+                data = data.copy()
+                _overlay_rows(unknown, data, n)
+            mask = _span(masks, ct.c_uint8, n * ACTION_SIZE) if masks else None
+            result = srv._submit(data, mask, n)
+            if result is None:
+                return 0
+            _span(values, ct.c_float, n)[:] = result[0]
+            if logits:
+                _span(logits, ct.c_float, n * ACTION_SIZE)[:] = result[1]
+            return 1
+        except BaseException as exc:
+            srv._fail(exc)
+            return 0
+
+    return _EVAL_FN(evaluate)
+
+
+def _public_key(game) -> int:
+    import swb_native as _sn
+    out = np.empty(1, np.uint64)
+    _sn._invoke(_sn.LIB.swb_public_key, game._state, game.decision_player, out)
+    return int(out[0])
+
+
+class _TurnMemory:
+    """Public positions a player has passed through during the current turn."""
+
+    def __init__(self):
+        self._turn = None
+        self._current = None
+        self._keys: set[int] = set()
+
+    def visit(self, game) -> frozenset[int]:
+        turn, decision = game.turn, game._decision_id()
+        if self._current is not None:
+            prior, key = self._current
+            if decision == prior and turn == self._turn:
+                return frozenset(self._keys)
+            if turn == self._turn and game._previous is not None and game._previous[0] == prior:
+                self._keys.add(key)
+            else:
+                # Same turn number in a different game or search branch.
+                self._keys.clear()
+        self._turn = turn
+        self._current = (decision, _public_key(game))
+        return frozenset(self._keys)
+
+
+class _LineCache:
+    """Replay a proven line only while each move reaches its predicted public state."""
+
+    def __init__(self):
+        self.reused = 0
+        self.invalidate()
+
+    def invalidate(self) -> None:
+        self._expected = None
+        self._line: deque[tuple[int, int]] = deque()
+
+    def take(self, game) -> int | None:
+        if not self._line:
+            return None
+        key, action = self._line.popleft()
+        if self._expected != game._previous or _public_key(game) != key or not game.mask()[action]:
+            self.invalidate()
+            return None
+        self._expected = (game._decision_id(), action)
+        self.reused += 1
+        return action
+
+    def store(self, game, line, action: int) -> None:
+        import swb_native as _sn
+        self.invalidate()
+        if len(line) < 2 or line[0] != action:
+            return
+        moves = np.array(line, np.uint64)
+        out = np.empty(len(line) + 1, np.uint64)
+        _sn._invoke(_sn.LIB.swb_line_keys, game._state, moves, out)
+        n = int(out[0])
+        self._line.extend(zip(out[1:n + 1].tolist(), line[1:n + 1]))
+        if self._line:
+            self._expected = (game._decision_id(), action)
+
+
+class _SplitMix:
+    """Search RNG shared with the reference engine."""
+
+    def __init__(self, seed: int):
+        self._state = _u64(seed) ^ _GOLDEN
+
+    def next(self) -> int:
+        self._state = z = (self._state + _GOLDEN) & _U64_MASK
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _U64_MASK
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _U64_MASK
+        return z ^ (z >> 31)
+
+    def below(self, n: int) -> int:
+        return 0 if n <= 1 else ((self.next() >> 11) * n) >> 53
 
 
 def _require_m1_net(teacher: Teacher) -> NetServer:
@@ -906,6 +1102,7 @@ def _run_m1(
     sevo_val: float,
     finalists_only: bool,
     combo_prefixes: bool,
+    unknown=None,
 ):
     import swb_native as _sn
     srv = _require_m1_net(teacher)
@@ -990,6 +1187,8 @@ def _run_m1(
         )
         while int(step_info[0]) == 1:
             n_rows = int(step_info[1])
+            if unknown is not None and obs_w == OBS_V4_SIZE:
+                _overlay_rows(unknown, obs_out, n_rows)
             out = srv._submit(
                 obs_out[:n_rows * obs_w],
                 mask_out[:n_rows * ACTION_SIZE] if srv._needs_masks else None,
@@ -1146,29 +1345,154 @@ def m1_search_game(
         blend_prev=blend_prev, min_cand_prob=min_cand_prob, stage1_worlds=stage1_worlds,
         stage2_keep=stage2_keep, close_margin=close_margin, early_margin=early_margin,
         evo_val=evo_val, sevo_val=sevo_val, finalists_only=finalists_only,
-        combo_prefixes=combo_prefixes,
+        combo_prefixes=combo_prefixes, unknown=game._unknown,
     )[0]
 
 
-def play_match(specs, a: Teacher, b: Teacher, threads: int):
+def _run_games(n: int, threads: int, play) -> list:
+    workers = min(_as_int(threads), n)
+    if workers <= 1:
+        return [play(i) for i in range(n)]
+    with ThreadPoolExecutor(workers, thread_name_prefix="swb-game") as pool:
+        return list(pool.map(play, range(n)))
+
+
+def _require_table():
     import swb_native as _sn
     if _sn._table is None:
         raise RuntimeError("call swb_core.load_bundle(path) first")
+    return _sn
+
+
+def _open_game(sn, spec):
+    deck_a, class_a, deck_b, class_b, seed, first = spec
+    return sn.new_game(deck_a, class_a, deck_b, class_b, seed, first)
+
+
+def _play_one(sn, spec, sides: tuple[Teacher, Teacher]) -> dict[str, Any]:
+    r = dict(winner=None, truncated=False, turns=0, decisions=[0, 0], think_us=[0, 0], lethal_worlds=[0, 0],
+             reused=[0, 0], error=None)
+    try:
+        game = _open_game(sn, spec)
+    except (ValueError, NotImplementedError) as exc:
+        r["error"] = str(exc)
+        return r
+    k = _u64(_u64(spec[4]) * 0x2545F4914F6CDD1D)
+    memory = _TurnMemory(), _TurnMemory()
+    lines = _LineCache(), _LineCache()
+    while not (game.terminated or game.truncated):
+        if any(t._server is not None and t._server._failed for t in sides):
+            r["error"] = "evaluation cancelled"
+            break
+        seat = game.decision_player
+        side = sides[seat]
+        visited = memory[seat].visit(game)
+        k = _u64(k + _GOLDEN)
+        started = time.perf_counter_ns()
+        action = lines[seat].take(game) if side._cfg["reuse_lines"] else None
+        if action is not None:
+            r["reused"][seat] += 1
+        else:
+            info, fault = side._search(game, k ^ seat, visited, 1)
+            if fault:
+                r["error"] = "evaluation cancelled" if "Cancelled" in fault else fault
+                break
+            action = info["action"]
+            r["lethal_worlds"][seat] += info["lethal_worlds"]
+            lines[seat].store(game, info["line"] if info["all_lethal"] else (), action)
+        r["think_us"][seat] += (time.perf_counter_ns() - started) // 1000
+        r["decisions"][seat] += 1
+        game.step(action)
+    r.update(winner=game.winner, truncated=game.truncated, turns=game.turn)
+    return r
+
+
+def play_match(specs, a: Teacher, b: Teacher, threads: int):
+    sn = _require_table()
     if not isinstance(a, Teacher) or not isinstance(b, Teacher):
         raise TypeError("expected Teacher instances")
-    if not hasattr(_sn.LIB, "swb_teacher_prepare"):
-        raise NotImplementedError("build lacks swb_teacher_prepare (Wave 3 search-worlds ABI)")
-    raise NotImplementedError("play_match driver awaits Wave 3 Teacher ABI")
+    specs = list(specs)
+
+    def play(i):
+        try:
+            return _play_one(sn, specs[i], (a, b))
+        except Exception as exc:
+            return dict(winner=None, truncated=False, turns=0, decisions=[0, 0], think_us=[0, 0],
+                        lethal_worlds=[0, 0], reused=[0, 0], error=f"{type(exc).__name__}: {exc}")
+
+    return _with_servers([a._server, b._server], lambda: _run_games(len(specs), threads, play))
+
+
+_ROW_FIELDS = ("obs", "mask", "q_mask", "q", "action", "outcome", "value", "turn", "seat", "game", "teacher")
+_ROW_TYPES = dict(obs=np.uint8, mask=np.uint8, q_mask=np.uint8, q=np.float32, action=np.uint8, outcome=np.int8,
+                  value=np.float32, turn=np.uint8, seat=np.uint8, game=np.uint32, teacher=np.uint8)
+
+
+def _generate_one(sn, index: int, spec, teachers: list[Teacher], seed: int):
+    rows: list[tuple] = []
+    try:
+        game = _open_game(sn, spec)
+    except (ValueError, NotImplementedError) as exc:
+        return [], (-1, False, 0, str(exc))
+    rng = _SplitMix(seed ^ 0xD1B54A32D192ED03)
+    pick = rng.below(len(teachers)), rng.below(len(teachers))
+    memory = _TurnMemory(), _TurnMemory()
+    lines = _LineCache(), _LineCache()
+    error = None
+    while not (game.terminated or game.truncated):
+        if any(t._server is not None and t._server._failed for t in teachers):
+            error = "evaluation cancelled"
+            break
+        seat = game.decision_player
+        side = teachers[pick[seat]]
+        visited = memory[seat].visit(game)
+        k = rng.next()
+        action = lines[seat].take(game) if side._cfg["reuse_lines"] else None
+        if action is None:
+            info, fault = side._search(game, k, visited, 1)
+            if fault:
+                error = "evaluation cancelled" if "Cancelled" in fault else fault
+                break
+            action = info["action"]
+            if not info["trivial"] and info["q"]:
+                mask = np.frombuffer(game.mask(), np.uint8)
+                # Unscored legal actions must never outrank a losing one.
+                q = np.where(mask, -1.0, 0.0).astype(np.float32)
+                scored = np.zeros(ACTION_SIZE, np.uint8)
+                for a, v in info["q"]:
+                    q[a] = min(max(v, -1.0), 1.0)
+                    scored[a] = 1
+                rows.append((np.frombuffer(game.observation(seat), np.uint8), mask, scored, q, action, 0, q[action],
+                             min(game.turn, 255), seat, index, pick[seat]))
+            lines[seat].store(game, info["line"] if info["all_lethal"] else (), action)
+        game.step(action)
+    winner = game.winner
+    rows = [(*r[:5], 0 if winner is None else 1 if winner == r[8] else -1, *r[6:]) for r in rows]
+    return rows, (-1 if winner is None else winner, game.truncated, game.turn, error)
 
 
 def generate(specs, teachers: list[Teacher], threads: int, seed: int):
-    import swb_native as _sn
-    if _sn._table is None:
-        raise RuntimeError("call swb_core.load_bundle(path) first")
+    sn = _require_table()
+    teachers = list(teachers)
     if not teachers or len(teachers) > 256:
         raise ValueError("expected 1..=256 teachers")
     if any(not isinstance(t, Teacher) for t in teachers):
         raise TypeError("expected Teacher instances")
-    if not hasattr(_sn.LIB, "swb_teacher_prepare"):
-        raise NotImplementedError("build lacks swb_teacher_prepare (Wave 3 search-worlds ABI)")
-    raise NotImplementedError("generate driver awaits Wave 3 Teacher ABI")
+    specs = list(specs)
+    base = _u64(_u64(seed) * _GOLDEN)
+
+    def play(i):
+        try:
+            return _generate_one(sn, i, specs[i], teachers, base ^ _u64(i * 0xBF58476D1CE4E5B9))
+        except Exception as exc:
+            return [], (-1, False, 0, f"{type(exc).__name__}: {exc}")
+
+    parts = _with_servers([t._server for t in teachers], lambda: _run_games(len(specs), threads, play))
+    rows = [r for part, end in parts if not end[1] and end[3] is None for r in part]
+    out: dict[str, Any] = {"n": len(rows)}
+    for i, name in enumerate(_ROW_FIELDS):
+        column = [r[i] for r in rows]
+        wide = i < 4
+        out[name] = (np.concatenate(column) if wide and column else np.array(column)).astype(_ROW_TYPES[name])
+    out["results"] = [end for _, end in parts]
+    return out

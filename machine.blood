@@ -274,12 +274,13 @@ priv fn finish_program(mut g:Battle,f:Frame) {
     if f.emblem!=0 && (f.flags&8)!=0 { finish_emblem(mut g,f) }
     if f.merge!=0 {
         let at=g.flow.top
-        merge_stacks(mut g,owner_of(f.merge),f.merge)
-        if at!=0 && g.flow.top>at && g.flow.stack[at-1].tag==JOB_PLAYED {
+        merge_entered(mut g,f.scope)
+        // The spell resolves before anything reacts to its merge.
+        if at!=0 && g.flow.stack[at-1].tag==JOB_PLAYED {
             let done=g.flow.stack[at-1]
             for i in at..g.flow.top { g.flow.stack[i-1]=g.flow.stack[i] }
             g.flow.stack[g.flow.top-1]=done
-        }
+        } else { schedule_events(mut g) }
     }
     if (f.flags&8)!=0 {
         g.flow.bound=f.mark.to_u64()
@@ -327,6 +328,11 @@ priv fn execute_instruction(mut g:Battle,job:Frame) {
     if f.pc==0 { finish_program(mut g,f)
         return }
     let op=PROGRAM[f.pc.to_u64()]
+    if (op.amount_expr!=0 && !bindings_ready(g,f,op.amount_expr)) ||
+        (op.extra_expr!=0 && !bindings_ready(g,f,op.extra_expr)) {
+        cursor_after(mut g,f,op)
+        return
+    }
     if meta(mut g,f,op) { return }
     let partial=if (f.flags&128)!=0 && f.pc>=f.limit && f.pc-f.limit<16 {
         let bit:u64=1<<(f.pc-f.limit).to_u64()
@@ -336,8 +342,11 @@ priv fn execute_instruction(mut g:Battle,job:Frame) {
         cursor_after(mut g,f,op)
         return
     }
+    if op.kind==OP_SPELLBOOST_HAND {
+        retire_uncertain_boost_targets(mut g.players[f.seat.to_u64()],op.target==T_ALL_OWN_HAND && op.filter==0)
+    }
     if op.kind==OP_TRANSFORM && (op.target==T_ALL_OWN_HAND || op.target==T_RANDOM_OWN_HAND) {
-        if op.target==T_ALL_OWN_HAND { retire_uncertain_costs(mut g.players[f.seat.to_u64()],op.filter) }
+        retire_uncertain_costs(mut g.players[f.seat.to_u64()],op.filter)
         forget_candidates(mut g.players[f.seat.to_u64()])
     }
     if (op.target==T_ALL_OWN_HAND || op.target==T_ALL_ENEMY_HAND) && op.filter!=0 &&
@@ -402,7 +411,7 @@ priv fn execute_instruction(mut g:Battle,job:Frame) {
     }
     if op.kind==OP_DISTRIBUTE_DAMAGE {
         let n=natural(numeric(g,f,op.amount_expr,op.amount,0))
-        distribute(mut g,s,n,(op.flags&F_INCLUDE_LEADER)!=0)
+        distribute(mut g,f,n,(op.flags&F_INCLUDE_LEADER)!=0)
     } else if op.kind==OP_SPELLBOOST_HAND {
         let n=natural(numeric(g,f,op.amount_expr,op.amount,0))
         if op.target==T_OWN_HAND {
@@ -430,7 +439,8 @@ priv fn execute_instruction(mut g:Battle,job:Frame) {
     // A listener batch resolves all captured sources and pending notices
     // before checking for lethal damage. Otherwise a later source can observe
     // a premature death, or fire once per draw on a different board.
-    if g.flow.defer_events==0 || (g.flow.awaiting_dispatch==0) { finish_damage(mut g) }
+    // An open crest ability holds them back in the same way.
+    if g.flow.awaiting_dispatch==0 || (g.flow.defer_events==0 && f.emblem==0 && !crest_batch(g)) { finish_damage(mut g) }
     g.flow.accounting=0
     schedule_events(mut g)
 }

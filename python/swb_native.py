@@ -2,13 +2,14 @@
 from __future__ import annotations
 import ctypes as ct
 import hashlib
+import itertools
 import json
 from operator import index as _as_int
 import os
 import re
 from pathlib import Path
 import numpy as np
-from swb_blood import BUILD, ROOT, LIB, BUNDLE_PATH, Catalog, _uint
+from swb_blood import BUILD, BUNDLE_PATH, PACKED, ROOT, LIB, Catalog, _uint, asset
 
 OBS_SIZE, OBS_V3_SIZE, OBS_V4_SIZE = 896, 1024, 1792
 ORACLE_OBS_SIZE = ORACLE_V4_SIZE = 256
@@ -25,8 +26,8 @@ _DEFAULT_MAX_AGENT_STEPS = 2000
 _DEFAULT_MAX_GAME_TURNS = 200
 _QUERY_LIMITS = 0xFFFFFFFFFFFFFFFF
 
-_size = int(re.search(r"sizeof\(swb_Lane\) == (\d+)", (BUILD / "swb.h").read_text())[1])
-_battle_size = int(re.search(r"sizeof\(swb_Battle\) == (\d+)", (BUILD / "swb.h").read_text())[1])
+_header = asset("swb.h").decode()
+_size, _battle_size = (int(re.search(rf"sizeof\(swb_{name}\) == (\d+)", _header)[1]) for name in ("Lane", "Battle"))
 _span = [ct.c_void_p, ct.c_size_t]
 _word = [ct.c_uint64]
 LIB.swb_init.argtypes = _span * 2
@@ -36,6 +37,7 @@ if hasattr(LIB, "swb_init_custom"):
     LIB.swb_reconfigure.argtypes = _span * 3
 LIB.swb_starting.argtypes = _span + _word
 LIB.swb_entities.argtypes = _span * 2
+LIB.swb_table.argtypes = _span * 2
 LIB.swb_info.argtypes = _span * 2
 LIB.swb_view.argtypes = _span + _word * 2 + _span
 LIB.swb_act.argtypes = _span + _word
@@ -62,6 +64,11 @@ if hasattr(LIB, "swb_determinize"):
     LIB.swb_determinize.argtypes = _span + _word + _span * 2 + _word * 2 + _span
 if hasattr(LIB, "swb_lethal_lane"):
     LIB.swb_lethal_lane.argtypes = _span + _word + _span * 2
+if hasattr(LIB, "swb_teacher"):
+    LIB.swb_teacher.argtypes = _span * 7 + _word + _span * 2
+    LIB.swb_public_key.argtypes = _span + _word + _span
+    LIB.swb_line_keys.argtypes = _span * 3
+    LIB.swb_set_evaluator.argtypes = _word
 LIB.swb_events.argtypes = _span + _word + _span
 LIB.swb_plan.argtypes = _span * 2 + _word * 2 + _span
 LIB.swb_overlay.argtypes = _span * 2
@@ -98,7 +105,10 @@ def _load_fast_lib():
     override = os.environ.get("SWB_FAST_LIB")
     if override:
         candidates.append(Path(override))
-    candidates.extend((BUILD / "libswb_fast.so", ROOT / "python/libswb_fast.so"))
+    fast = "swb_fast.dll" if os.name == "nt" else "libswb_fast.so"
+    candidates.extend((BUILD / fast, ROOT / "python" / fast))
+    if PACKED:
+        candidates = [Path(PACKED[2])]
     for path in candidates:
         if path.is_file():
             lib = ct.CDLL(str(path))
@@ -131,9 +141,7 @@ _sha = None
 _schema_json = None
 _schema_sha = None
 _vocab_json = None
-_path = BUNDLE_PATH
-_catalog = BUILD / "supported.json"
-_index_rows = json.loads((_catalog if _catalog.exists() else ROOT / "supported.json").read_bytes())
+_index_rows = json.loads(asset("supported.json"))
 _index = _index_rows
 _allowed = frozenset(x["id"] for x in _index_rows)
 _pools = {leader: np.array([x["id"] for x in _index_rows if x["collectible"] and
@@ -143,7 +151,7 @@ _pools = {leader: np.array([x["id"] for x in _index_rows if x["collectible"] and
 def load_bundle(path):
     global _table, _sha, _vocab_json
     raw = Path(path).read_bytes()
-    if raw != _path.read_bytes():
+    if raw != asset("bundle.json"):
         raise ValueError("Bundle differs from compiled rules")
     _table = Catalog()
     _sha = hashlib.sha256(raw).hexdigest()
@@ -163,7 +171,7 @@ def loaded_bundle_sha256():
 
 
 def version():
-    return "2.1.0-rc.3+blood"
+    return "2.2.0+blood"
 
 
 def obs_version():
@@ -177,7 +185,7 @@ def action_size():
 def obs_v4_schema_json():
     global _schema_json
     if _schema_json is None:
-        _schema_json = (ROOT / "python/schema_v4.json").read_text(encoding="utf8")
+        _schema_json = asset("schema_v4.json").decode()
     return _schema_json
 
 
@@ -282,12 +290,6 @@ class ObsV4Unknown:
         self.format_id = format_id
         self.global_unknown = global_unknown
 
-    def __getattr__(self,key):
-        if key in self._fields:
-            off,n = self._fields[key]
-            return self._raw[off:off+n].tobytes()
-        raise AttributeError(key)
-
     def __setattr__(self,key,value):
         if key in self._fields:
             off,n = self._fields[key]
@@ -312,6 +314,14 @@ class ObsV4Unknown:
         return int(self._raw[1])
 
 
+def _unknown_field(off, n):
+    return property(lambda self: self._raw[off:off+n].tobytes())
+
+
+for _key, _place in ObsV4Unknown._fields.items():
+    setattr(ObsV4Unknown, _key, _unknown_field(*_place))
+
+
 def _overlay(unknown,obs,format_id=0):
     if not isinstance(unknown,ObsV4Unknown):
         raise TypeError("expected ObsV4Unknown")
@@ -321,12 +331,54 @@ def _overlay(unknown,obs,format_id=0):
     _invoke(LIB.swb_overlay,wire,obs)
 
 
+_DECISIONS = itertools.count(1)
+_position = None
+
+
+def _position_bytes():
+    """Which bytes of a lane describe the position. Padding is not
+    initialized, and event logs and the cached action mask are not state."""
+    global _position
+    if _position is None:
+        skipped = {"swb_Battle": {"tape", "trace"}, "swb_Lane": {"offered_lo", "offered_hi", "prepared"}}
+        plain = {f"{sign}int{8*n}_t": (np.ones(n, bool), n) for n in (1, 2, 4, 8) for sign in ("", "u")}
+        for name, body in re.findall(r"typedef struct (\w+) \{(.*?)\}", _header, re.S):
+            parts, end, align = [], 0, 1
+            for kind, field, count in re.findall(r"(\w+) (\w+)(?:\[(\d+)\])?;", body):
+                mask, unit = plain[kind]
+                mask = np.tile(mask, int(count or 1))
+                gap = -end % unit
+                parts += [np.zeros(gap, bool), mask & (field not in skipped.get(name, ()))]
+                end += gap + len(mask)
+                align = max(align, unit)
+            plain[name] = np.concatenate([*parts, np.zeros(-end % align, bool)]), align
+        mask = plain["swb_Lane"][0]
+        if len(mask) != _size:
+            raise RuntimeError("swb.h does not describe this library")
+        _position = mask
+    return _position
+
+
 class Game:
     _unknown = None
     _first = None
     _record = False
     _seq = 0
     _events = ()
+    # Continuity of the teacher's caches only, not part of the position. An
+    # identity is issued the first time a teacher looks at a decision.
+    _decision = None
+    _previous = None
+
+    def _decision_id(self):
+        if self._decision is None:
+            self._decision = next(_DECISIONS)
+        return self._decision
+
+    def _moved(self, action=None):
+        known = self._decision is not None and action is not None
+        self._previous = (self._decision, action) if known else None
+        self._decision = None
 
     def _setup_buffers(self):
         self._state_ptr = self._state.__array_interface__["data"][0]
@@ -384,6 +436,7 @@ class Game:
             _apply_default_limits(self._state)
         self._events = []
         self._seq = 0
+        self._moved()
         if self._record:
             self._collect()
 
@@ -394,6 +447,7 @@ class Game:
             raise ValueError("expected an ASCII mulligan token")
         token = np.frombuffer(option_id.encode("ascii"), dtype=np.uint8)
         _invoke(LIB.swb_mulligan, self._state, player_index, token)
+        self._moved()
         if self._record:
             self._collect()
 
@@ -403,6 +457,7 @@ class Game:
             raise ValueError("invalid action")
         seat = int(self._read_info()[0])
         _check_status(_SWB_ACT, _SWB_ACT(self._state_ptr, 1, act))
+        self._moved(act)
         if self._record:
             self._collect()
         w = int(self._read_info()[2])
@@ -422,6 +477,7 @@ class Game:
         else:
             g._unknown = None
         g._first = self._first
+        g._decision, g._previous = self._decision, self._previous
         return g
 
     @property
@@ -464,6 +520,7 @@ class Game:
 
     def cancel_extra_pp(self):
         _check_status(_SWB_ACT, _SWB_ACT(self._state_ptr, 1, 112))
+        self._moved()
         if self._record:
             self._collect()
 
@@ -491,6 +548,41 @@ class Game:
         _invoke(LIB.swb_plan,self._state,pool,seed,horizon,values)
         means = values.reshape(worlds,112).mean(0,dtype=np.float64)
         return {a:float(means[a]) for a in self.legal_actions()}
+
+    def fingerprint(self):
+        """Privileged replay check: table state plus a digest of the full position.
+
+        Stable for equal action histories of the same build. Never use it as
+        policy input.
+        """
+        row = np.empty(97, np.uint64)
+        _invoke(LIB.swb_table, self._state, row)
+        row = row.tolist()
+        players = []
+        for s in range(2):
+            p = row[3+47*s:50+47*s]
+            board = []
+            for j in range(0, 25, 5):
+                entity, card, amulet, earth, clues = p[2+j:7+j]
+                if card:
+                    item = dict(zone_type="Amulet" if amulet else "Unit", definition=card, entity_id=entity)
+                    if amulet:
+                        item["earth_sigil_count"] = earth
+                        if clues:
+                            item["clue_count"] = clues
+                    board.append(item)
+            player = dict(extra_pp_active_turn=row[0] if p[1] else None, board=board,
+                          faiths=[[_FAITH_NAMES[p[k]], p[k+1], p[k+2], s, 1 + (k-27)//4, p[k+3]]
+                                  for k in range(27, 47, 4) if p[k]])
+            if p[0]:
+                player["extra_pp_pending"] = True
+            players.append(player)
+        state = dict(turn=row[0], winner=self.winner, decision_player=self.decision_player, players=players)
+        lane = np.frombuffer(self._state.tobytes(), np.uint8)
+        internals = dict(lane_sha256=hashlib.sha256(lane[_position_bytes()].tobytes()).hexdigest())
+        if self._unknown is not None:
+            internals["v4_unknown"] = self._unknown._raw.tolist()
+        return json.dumps(dict(state=state, internals=internals), sort_keys=True, separators=(",", ":"))
 
     def mask(self):
         return self._view(0, 112, 0)
@@ -900,11 +992,10 @@ def summary(game):
                 winner=game.winner,terminated=game.terminated,players=players)
 
 
-_symbols_path = BUILD / "bytecode.json"
-if not _symbols_path.is_file():
-    _symbols_path = ROOT / "bytecode.json"
-_symbols = json.loads(_symbols_path.read_bytes())
-_card_names = {r["card_id"]:r["name"] for r in json.loads(BUNDLE_PATH.read_bytes())["cards"]}
+_symbols = json.loads(asset("bytecode.json"))
+_card_names = {r["card_id"]:r["name"] for r in json.loads(asset("bundle.json"))["cards"]}
+_FAITH_NAMES = ("", "ancient_eldsword", "ancient_heavenspear", "ancient_tome", "eld_crystals",
+                "sham_nacha_entwining_faith")
 _kind_names = ("generic", "board", "hand", "mode", "confirm", "graveyard", "fusion")
 _zone_names = (None, "board", "hand", "leader", "graveyard")
 

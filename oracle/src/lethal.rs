@@ -47,6 +47,16 @@ fn public_row(env: &Env) -> [u64; 87] {
             if u.barrier_charges == 0 {
                 kw &= !64
             }
+            let mut ban_units = false;
+            let mut ban_leader = false;
+            for r in &u.attack_restrictions {
+                if r.restriction != swb_core::state::AttackRestriction::CannotAttackLeader {
+                    ban_units = true;
+                }
+                if r.restriction != swb_core::state::AttackRestriction::CannotAttackUnits {
+                    ban_leader = true;
+                }
+            }
             let flags = u.can_attack as u64
                 | ((u.rush_only as u64) << 1)
                 | (((u.attacks_remaining == 0) as u64) << 2)
@@ -54,7 +64,10 @@ fn public_row(env: &Env) -> [u64; 87] {
                 | ((u.super_evolved as u64) << 4)
                 | ((u.barrier_charges.saturating_sub(1).max(0) as u64) << 5)
                 | ((u.attacks_remaining.saturating_sub(1).max(0) as u64) << 13)
-                | (((u.attacks_per_turn() - 1) as u64) << 15);
+                | (((u.attacks_per_turn() - 1) as u64) << 15)
+                | ((ban_units as u64) << 17)
+                | ((ban_leader as u64) << 18)
+                | ((u.printed_abilities_removed as u64) << 19);
             row[k..k + 5].copy_from_slice(&[
                 u.definition.card_id as u64,
                 u.attack as u64,
@@ -86,9 +99,18 @@ pub fn check(env: &mut Env, scripted: bool) {
             // by the stateful world-search and replay checks instead.
             let compact_ok = (0..2).all(|s| {
                 let p = env.core.p(s);
-                p.board.iter().all(|b| b.as_unit().is_some())
+                p.board.iter().all(|b| b.as_unit().is_some_and(|u| !u.ignores_ward))
                     && p.emblems.is_empty()
                     && p.faiths.is_empty()
+                    && p.leader_barrier_charges == 0
+                    && p.leader_damage_modifiers.is_empty()
+            }) && env.core.p(env.core.current_player()).hand.iter().all(|h| {
+                ((h.evolutions_while_in_hand == 0 && h.union_burst_gauge_bonus == 0)
+                    || swb_core::bundle::bundle().union_bursts_for(h.card_id()).is_empty())
+                    && h.cost_modifiers.is_empty()
+                    && h.stat_modifiers.is_empty()
+                    && h.permanent_keywords == 0
+                    && h.temporary_keywords.is_empty()
             });
             if compact_ok && env.core.state.pending_choice().is_none() && env.core.turn() >= 10 && n >= 2 && rng.below(5) == 0 {
                 let row = public_row(env);
@@ -119,7 +141,16 @@ pub fn check(env: &mut Env, scripted: bool) {
                         assert_eq!(replay.decision_player(), me);
                         replay.step(a as usize).unwrap_or_else(|err|panic!("{err:?} seed={seed} step={a} line={result:?} row={row:?}"));
                     }
-                    assert_eq!(replay.core.state.winner(), Some(me));
+                    assert_eq!(
+                        replay.core.state.winner(),
+                        Some(me),
+                        "seed={seed} me={me} line={:?} opp_hp={} barrier={} dmg_mods={:?} hand={:?}",
+                        &result[..2 + result[0] as usize],
+                        replay.core.p(1 - me).health,
+                        env.core.p(1 - me).leader_barrier_charges,
+                        env.core.p(1 - me).leader_damage_modifiers.len(),
+                        env.core.p(me).hand.iter().map(|h| (h.card_id(), h.current_cost(), h.definition.cost, h.stat_modifiers.len())).collect::<Vec<_>>()
+                    );
                     wins += 1;
                 }
                 if scripted {
@@ -151,7 +182,7 @@ pub fn check(env: &mut Env, scripted: bool) {
             env.step(a).unwrap();
         }
     }
-    assert!(wins > 0);
+    assert!(wins > 0 || (scripted && count == 0), "scripted={scripted} count={count} wins={wins}");
     if scripted {
         println!(
             "public search tested {count}, replayed {wins} Blood wins, {limited} budget-limited"

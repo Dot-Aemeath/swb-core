@@ -1,0 +1,642 @@
+namespace swb
+
+// Ported remaining 15 contract tests:
+// - lib::search::rollout::combo::tests::* (3)
+// - rollout_policy::* (4)
+// - action_contract::teacher_policy_and_value_rows_follow_the_page_and_the_decider (1)
+// - lib::obs_v4::actions::tests::inconsistent_cached_commands_return_an_error_before_writing (1)
+// - lib::batch::decision_tests::failing_inspection_cannot_poison_a_batch (1)
+// - teacher_contract::* (5)
+
+priv const CP_FAIRY: u64 = 90011110
+priv const CP_KUKICHIYO: u64 = 10914110
+priv const CP_CHOICE: u64 = 90014310
+priv const CP_PLAY: u64 = 1
+
+// =========================================================================
+// 1. Combo proposal tests (lib::search::rollout::combo::tests::*)
+// =========================================================================
+
+priv fn cp_combo_pos(hand: [u64], pp: u64, combo: u64) -> Battle {
+    let hjson = ""
+    for i in 0..hand.len() {
+        if i != 0 { hjson.push(",") }
+        std.text.push_u64(mut hjson, hand[i])
+    }
+    let raw = "{\"turn\":15,\"first\":0,\"me\":{\"class_id\":1,\"hp\":19,\"pp\":$pp,\"max_pp\":8,\"turns_started\":8,\"cards_played_this_turn\":$combo,\"deck\":[10001110,10002120],\"hand\":[$hjson]},\"opp\":{\"class_id\":2,\"hp\":20,\"turns_started\":7,\"deck_count\":10,\"board\":[{\"kind\":\"unit\",\"card\":10001130,\"atk\":4,\"hp\":4},{\"kind\":\"unit\",\"card\":10001110,\"atk\":2,\"hp\":2}]}}"
+    let .Some(l) = decode_live(raw, false) else {
+        assert false
+        return Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+    }
+    l.state
+}
+
+priv fn cp_proposals(root: Battle, preferred: u64) -> Vec<M1ComboCand> {
+    let m = root.mask()
+    let acts: Vec<u64> = []
+    for a in 0..112 {
+        if m.contains(a) { acts.push(a) }
+    }
+    let logits: [f32; 112] = [0.0; 112]
+    logits[preferred] = 20.0
+    let max_l: f64 = -1.0e38
+    for i in 0..acts.len() {
+        let v = logits[acts[i]].to_f64()
+        if v > max_l { max_l = v }
+    }
+    let sum_exp: f64 = 0.0
+    for i in 0..acts.len() { sum_exp += std.f64.exp(logits[acts[i]].to_f64() - max_l) }
+    let log_z = std.f64.ln(sum_exp)
+    let r_acts: Vec<u64> = []
+    let r_lp: Vec<f32> = []
+    for i in 0..acts.len() {
+        let a = acts[i]
+        let lp = (logits[a].to_f64() - max_l - log_z).to_f32()
+        r_acts.push(a)
+        r_lp.push(lp)
+    }
+    m1_propose_combos(root, acts, r_acts, r_lp)
+}
+
+priv fn cp_json_cond_combo(v: std.json.Value) -> u64 {
+    let best: u64 = 0
+    if jval_field(v, "type") is .Some(tv) {
+        if jval_str(tv) is .Some(name) && name == "controller_combo_at_least" {
+            if jval_field(v, "value") is .Some(vv) {
+                let n = jval_i64(vv) ?? 0
+                if n > 0 { best = std.num.max(best, n.to_u64()) }
+            }
+        }
+    }
+    if jval_field(v, "conditions") is .Some(cs) {
+        if cs is .List { items } {
+            for i in 0..items.len() {
+                best = std.num.max(best, cp_json_cond_combo(items[i]))
+            }
+        }
+    }
+    best
+}
+
+priv fn cp_json_ops_combo(v: std.json.Value) -> u64 {
+    let .List { items: ops } = v else { return 0 }
+    let best: u64 = 0
+    for i in 0..ops.len() {
+        let op = ops[i]
+        if jval_field(op, "conditions") is .Some(cs) {
+            if cs is .List { items } {
+                for j in 0..items.len() { best = std.num.max(best, cp_json_cond_combo(items[j])) }
+            }
+        }
+        // Only immediate branches — deliberately excludes `granted_operations` and `faith_operations`.
+        let imm_keys: [str; 6] = [
+            "then_operations", "else_operations", "optional_operations",
+            "repeat_operations", "earth_rite_operations", "necromancy_operations",
+        ]
+        for k in imm_keys {
+            if jval_field(op, k) is .Some(sub) {
+                best = std.num.max(best, cp_json_ops_combo(sub))
+            }
+        }
+    }
+    best
+}
+
+test "lib::search::rollout::combo::tests::two_identical_fillers_move_the_goal_twice_and_preserve_the_first_prior" {
+    for slot in 0..3 {
+        let hand: [u64; 3] = [CP_FAIRY, CP_FAIRY, CP_FAIRY]
+        hand[slot] = CP_KUKICHIYO
+        let root = cp_combo_pos(hand, 5, 0)
+        let before = state_key(root)
+        let goal = CP_PLAY + slot
+        let direct = root.clone()
+        assert direct.step(goal)
+        assert direct.players[1].count > 0
+        let lines = cp_proposals(root, goal)
+        assert lines.len() == 1
+        let plan = lines[0]
+        assert plan.len == 3
+        assert plan.seq[2] == goal
+        assert plan.seq[0] != plan.seq[1]
+        assert plan.seq[0] == plan.root_action
+        assert plan.log_pi < -19.0 && plan.priority > -0.1
+        let child = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+        assert m1_replay_prefix(root, plan.seq[..3], true, mut child)
+        assert child.players[0].played == 3
+        assert child.players[0].mana == 0
+        assert child.players[0].count == 3
+        assert child.players[0].board[2].id == CP_KUKICHIYO
+        assert child.players[1].count == 0
+        assert state_key(root) == before
+    }
+}
+
+test "lib::search::rollout::combo::tests::no_proposal_if_already_active_too_expensive_or_blocked_by_a_choice" {
+    let enough = cp_combo_pos([CP_FAIRY, CP_KUKICHIYO], 4, 1)
+    let proposal = cp_proposals(enough, CP_PLAY + 1)
+    assert proposal.len() == 1
+    assert proposal[0].len == 2 && proposal[0].seq[0] == CP_PLAY && proposal[0].seq[1] == CP_PLAY + 1
+
+    assert cp_proposals(cp_combo_pos([CP_FAIRY, CP_KUKICHIYO], 4, 2), CP_PLAY + 1).is_empty()
+    assert cp_proposals(cp_combo_pos([CP_FAIRY, CP_KUKICHIYO], 4, 0), CP_PLAY + 1).is_empty()
+    assert cp_proposals(cp_combo_pos([CP_FAIRY, CP_KUKICHIYO], 3, 1), CP_PLAY + 1).is_empty()
+    assert cp_proposals(cp_combo_pos([CP_FAIRY, CP_FAIRY, CP_KUKICHIYO], 4, 0), CP_PLAY + 1).is_empty()
+    assert cp_proposals(cp_combo_pos([CP_FAIRY, CP_FAIRY, 10512110], 8, 0), CP_PLAY + 1).is_empty()
+
+    let prompt = cp_combo_pos([CP_CHOICE, CP_KUKICHIYO], 4, 1)
+    let after = prompt.clone()
+    assert after.step(CP_PLAY)
+    assert after.request.count != 0
+    assert cp_proposals(prompt, CP_PLAY + 1).is_empty()
+}
+
+test "lib::search::rollout::combo::tests::delayed_grants_cannot_create_immediate_combo_candidates" {
+    // 1. Verify production bytecode immediate-branch guard directly.
+    assert !m1_is_immediate_branch(OP_GRANT_LAST_WORDS)
+    assert !m1_is_immediate_branch(OP_GRANT_TURN_END_ABILITY)
+    assert !m1_is_immediate_branch(OP_GRANT_FAITH_ABILITY)
+    assert !m1_is_immediate_branch(OP_GRANT_ATTACK_ABILITY)
+    assert m1_is_immediate_branch(OP_CONDITIONAL)
+    // 2. Verify JSON AST rule matching Rust combo.rs test payload.
+    let inner = "{\"kind\":\"draw\",\"amount\":1,\"target\":\"own_leader\",\"conditions\":[{\"type\":\"controller_combo_at_least\",\"value\":3}]}"
+    let .Some(delayed) = jval_from_str("[{\"kind\":\"conditional\",\"target\":\"own_leader\",\"granted_operations\":[$inner]}]") else {
+        assert false
+        return
+    }
+    assert cp_json_ops_combo(delayed) == 0
+    let .Some(now) = jval_from_str("[{\"kind\":\"conditional\",\"target\":\"own_leader\",\"then_operations\":[$inner]}]") else {
+        assert false
+        return
+    }
+    assert cp_json_ops_combo(now) == 3
+}
+
+// =========================================================================
+// 2. Native M1 Rollout Policy Tests (rollout_policy::*)
+// =========================================================================
+
+priv fn rp_position() -> Lane {
+    let raw = "{\"turn\":15,\"first\":0,\"me\":{\"class_id\":2,\"hp\":17,\"pp\":5,\"max_pp\":8,\"turns_started\":8,\"evo\":1,\"super_evo\":1,\"deck\":[10001130,10001110,10002120],\"hand\":[10001110,10001130],\"board\":[{\"kind\":\"unit\",\"card\":90071110,\"atk\":1,\"hp\":1,\"can_attack\":false}]},\"opp\":{\"class_id\":2,\"hp\":17,\"turns_started\":7,\"max_pp\":7,\"pp\":7,\"deck_count\":12,\"hand_hidden\":2,\"board\":[{\"kind\":\"unit\",\"card\":10001130,\"atk\":4,\"hp\":4}]}}"
+    let .Some(l) = decode_live(raw, false) else {
+        assert false
+        return empty_lane()
+    }
+    l
+}
+
+priv struct RpBatchRecord {
+    rows: u64
+    obs: Vec<u8>
+    masks: Vec<u8>
+}
+
+priv struct RpResult {
+    action: u64
+    skipped: bool
+    rollout_steps: u64
+    eval_rows: u64
+    batches: Vec<RpBatchRecord>
+}
+
+priv fn rp_pool_belief_u64() -> Vec<u64> {
+    // Pool belief: mode=BELIEF_POOL (1), n_pools=1, [class_id=2, count=40, card_id*40]
+    let out: Vec<u64> = [BELIEF_POOL, 1, 2, 40]
+    for _ in 0..40 { out.push(10001110) }
+    out
+}
+
+priv fn rp_run_m1(
+    lane: Lane,
+    belief_u64: [u64],
+    width: u64,
+    needs_masks: bool,
+    max_steps: u64,
+    fault_mode: u64,
+) -> Result<RpResult, str> {
+    let worlds: u64 = 4
+    let cfg_u64: [u64; 10] = [
+        worlds, 7, 3, max_steps, 15, 2, 2, width,
+        if needs_masks { 1 } else { 0 },
+        0, // allow_privileged = false
+    ]
+    let cfg_f32: [f32; 9] = [0.10, 1.0, 0.15, 0.25, 0.0, 0.08, 0.0, 0.18, 0.22]
+    let sizes: [u64; 5] = [0; 5]
+    if m1_sizes_impl(1, worlds, 32, mut sizes) == 0 { return .Err("m1_sizes failed") }
+
+    let empty_b = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+    let worlds_buf: Vec<Battle> = []
+    for _ in 0..sizes[0] { worlds_buf.push(empty_b.clone()) }
+    let slots_buf: Vec<Battle> = []
+    for _ in 0..sizes[1] { slots_buf.push(empty_b.clone()) }
+    let state_u64: Vec<u64> = []
+    for _ in 0..sizes[2] { state_u64.push(0) }
+    let state_f32: Vec<f32> = []
+    for _ in 0..sizes[3] { state_f32.push(0.0) }
+    let max_rows = sizes[4]
+    let obs_buf: Vec<u8> = []
+    for _ in 0..(max_rows * width) { obs_buf.push(0) }
+    let mask_buf: Vec<u8> = []
+    let mask_cap = if needs_masks { max_rows * 112 } else { 0 }
+    for _ in 0..mask_cap { mask_buf.push(0) }
+    let step_info: [u64; 4] = [0; 4]
+    let bf64: [f64; 1] = [0.0]
+    let burst: [u64; 1] = [0]
+    let lanes_arr: [Lane; 1] = [lane.clone()]
+    let seeds_arr: [u64; 1] = [70]
+
+    let prep_ok = m1_prepare_impl(
+        lanes_arr, seeds_arr, belief_u64, bf64[..0], burst[..0], cfg_u64, cfg_f32,
+        mut worlds_buf.items.slice_mut(0, sizes[0]),
+        mut slots_buf.items.slice_mut(0, sizes[1]),
+        mut state_u64.items.slice_mut(0, sizes[2]),
+        mut state_f32.items.slice_mut(0, sizes[3]),
+        mut obs_buf.items.slice_mut(0, max_rows * width),
+        mut mask_buf.items.slice_mut(0, mask_cap),
+        mut step_info,
+    )
+    if prep_ok == 0 {
+        if belief_u64.len() > 0 && (belief_u64[0] == BELIEF_CHEAT || belief_u64[0] == BELIEF_ORACLE) {
+            return .Err("m1_prepare rejected non-public belief")
+        }
+        if decide(lanes_arr[0].state) != 0 {
+            return .Err("m1_prepare requires seat 0")
+        }
+        return .Err("m1_prepare failed")
+    }
+
+    let batches: Vec<RpBatchRecord> = []
+    while step_info[0] == 1 {
+        let nr = step_info[1]
+        let ob_len = nr * width
+        let mk_len = if needs_masks { nr * 112 } else { 0 }
+        let rec_obs = obs_buf.slice(0, ob_len)
+        let rec_masks = if needs_masks { mask_buf.slice(0, mk_len) } else { [] }
+        if needs_masks {
+            for r in 0..nr {
+                let any1 = false
+                for a in 0..112 {
+                    let b = rec_masks[r * 112 + a]
+                    assert b <= 1
+                    if b == 1 { any1 = true }
+                }
+                assert any1
+            }
+        }
+        batches.push(RpBatchRecord { rows: nr, obs: rec_obs, masks: rec_masks })
+
+        // Fault injection modes (1..=6 match Rust Broken(0..=5)).
+        if fault_mode == 5 { return .Err("offline evaluator failed") }
+        if fault_mode == 6 && nr > 1 { return .Err("late failure") }
+
+        let vals: Vec<f32> = []
+        let logits: Vec<f32> = []
+        for r in 0..nr {
+            let key: u64 = 0
+            for j in 0..width { key += obs_buf[r * width + j].to_u64() }
+            vals.push(((key % 31).to_f64() / 32.0 - 0.5).to_f32())
+            for a in 0..112 {
+                logits.push((((a * 29 + key) % 47).to_f64() / 47.0).to_f32())
+            }
+        }
+        if fault_mode == 1 {
+            let _ = try vals.pop()
+        } else if fault_mode == 2 {
+            let _ = try logits.pop()
+        } else if fault_mode == 3 {
+            vals[0] = tc_f32_nan()
+        } else if fault_mode == 4 {
+            logits[0] = tc_f32_inf()
+        }
+        if vals.len() != nr || logits.len() != nr * 112 {
+            return .Err("mismatched prediction length")
+        }
+        let ok = m1_step_impl(
+            vals, logits, cfg_u64, cfg_f32,
+            worlds_buf,
+            mut slots_buf.items.slice_mut(0, sizes[1]),
+            mut state_u64.items.slice_mut(0, sizes[2]),
+            mut state_f32.items.slice_mut(0, sizes[3]),
+            mut obs_buf.items.slice_mut(0, max_rows * width),
+            mut mask_buf.items.slice_mut(0, mask_cap),
+            mut step_info,
+        )
+        if ok == 0 { return .Err("m1_step rejected predictions") }
+    }
+    let pos_out: [u64; 7] = [0; 7]
+    let cand_acts: [u64; 32] = [0; 32]
+    let cand_vals: [f32; 96] = [0.0; 96]
+    let fin = m1_finish_impl(cfg_u64, cfg_f32, state_u64, state_f32, mut pos_out, mut cand_acts, mut cand_vals)
+    if fin == 0 { return .Err("m1_finish failed") }
+    .Ok(RpResult {
+        action: pos_out[0],
+        skipped: pos_out[4] != 0,
+        rollout_steps: pos_out[5],
+        eval_rows: pos_out[6],
+        batches,
+    })
+}
+
+test "rollout_policy::public_batch_rejects_full_information_before_handing_policy_any_row" {
+    let cheat: [u64; 1] = [BELIEF_CHEAT]
+    let oracle: [u64; 1] = [BELIEF_ORACLE]
+    let .Err(e1) = rp_run_m1(rp_position(), cheat, 1792, true, 36, 0) else { assert false; return }
+    assert e1.contains("public belief")
+    let .Err(e2) = rp_run_m1(rp_position(), oracle, 1792, true, 36, 0) else { assert false; return }
+    assert e2.contains("public belief")
+}
+
+test "rollout_policy::first_policy_row_and_mask_match_each_public_layout" {
+    let belief = rp_pool_belief_u64()
+    let widths: [u64; 3] = [896, 1024, 1792]
+    for w in widths {
+        let e = rp_position()
+        let mask: [u8; 112] = [0; 112]
+        write_mask(e.state, mut mask)
+        let obs: Vec<u8> = []
+        for _ in 0..w { obs.push(0) }
+        if w == 896 {
+            observe_v2(e.state, 0, mut obs.items.slice_mut(0, w))
+        } else {
+            observe_prepared(e.state, 0, w == 1792, e.state.mask(), mut obs.items.slice_mut(0, w))
+        }
+        let .Ok(with_masks) = rp_run_m1(e.clone(), belief, w, true, 36, 0) else { assert false; return }
+        assert !with_masks.skipped && with_masks.rollout_steps > 0
+        assert mask[with_masks.action] == 1
+        assert with_masks.batches.len() > 1
+        assert with_masks.batches[0].obs.len() == w
+        for i in 0..w { assert with_masks.batches[0].obs[i] == obs[i] }
+        for i in 0..112 { assert with_masks.batches[0].masks[i] == mask[i] }
+
+        let .Ok(without_masks) = rp_run_m1(e, belief, w, false, 36, 0) else { assert false; return }
+        assert with_masks.action == without_masks.action
+        assert with_masks.rollout_steps == without_masks.rollout_steps
+        assert with_masks.eval_rows == without_masks.eval_rows
+        assert with_masks.batches.len() == without_masks.batches.len()
+        for bi in 0..with_masks.batches.len() {
+            assert with_masks.batches[bi].obs.len() == without_masks.batches[bi].obs.len()
+            for j in 0..with_masks.batches[bi].obs.len() {
+                assert with_masks.batches[bi].obs[j] == without_masks.batches[bi].obs[j]
+            }
+        }
+    }
+}
+
+test "rollout_policy::hidden_cards_and_thread_count_cannot_change_the_public_policy_stream" {
+    let belief = rp_pool_belief_u64()
+    let e = rp_position()
+    let alt = e.clone()
+    let alt_word = definition(10002120).packed
+    for i in 0..alt.state.players[1].cards {
+        alt.state.players[1].hand[i] = alt_word
+    }
+    for i in 0..alt.state.players[1].left {
+        alt.state.deck[40 + i] = alt_word
+    }
+    // Reverse player 0's remaining deck order.
+    let n0 = alt.state.players[0].left
+    for i in 0..(n0 / 2) {
+        let tmp = alt.state.deck[i]
+        alt.state.deck[i] = alt.state.deck[n0 - 1 - i]
+        alt.state.deck[n0 - 1 - i] = tmp
+    }
+    build_bag(mut alt.state, 0)
+    build_bag(mut alt.state, 1)
+
+    let limits: [u64; 3] = [0, 2, 36]
+    for lim in limits {
+        let .Ok(a) = rp_run_m1(e.clone(), belief, 1792, true, lim, 0) else { assert false; return }
+        let .Ok(b) = rp_run_m1(alt.clone(), belief, 1792, true, lim, 0) else { assert false; return }
+        assert a.action == b.action && a.rollout_steps == b.rollout_steps && a.eval_rows == b.eval_rows
+        assert a.batches.len() == b.batches.len()
+        for bi in 0..a.batches.len() {
+            assert a.batches[bi].obs.len() == b.batches[bi].obs.len()
+            assert a.batches[bi].masks.len() == b.batches[bi].masks.len()
+            for j in 0..a.batches[bi].obs.len() { assert a.batches[bi].obs[j] == b.batches[bi].obs[j] }
+            for j in 0..a.batches[bi].masks.len() { assert a.batches[bi].masks[j] == b.batches[bi].masks[j] }
+        }
+    }
+}
+
+test "rollout_policy::missing_rows_invalid_scores_or_failed_backend_never_produce_a_label" {
+    let belief = rp_pool_belief_u64()
+    for fm in 1..=6 {
+        let .Err(err) = rp_run_m1(rp_position(), belief, 1024, false, 20, fm) else {
+            assert false
+            return
+        }
+        if fm == 6 { assert err == "late failure" }
+    }
+    let wrong = rp_position()
+    assert wrong.state.step(0)
+    assert decide(wrong.state) == 1
+    let .Err(err) = rp_run_m1(wrong, belief, 896, true, 20, 0) else {
+        assert false
+        return
+    }
+    assert err.contains("seat 0")
+}
+
+// =========================================================================
+// 3. Action Contract, Obs V4 Actions, Batch Inspection Tests (3 tests)
+// =========================================================================
+
+test "action_contract::teacher_policy_and_value_rows_follow_the_page_and_the_decider" {
+    for seat in 0..2 {
+        let g = port_grave_prompt(seat)
+        // Decision and active turn need not belong to the same player.
+        let other = 1 - seat
+        g.first = 0
+        g.turn = if other == 0 { 1 } else { 2 }
+        assert decide(g) == seat
+        assert g.step(TC_GRAVE_NEXT_PAGE)
+        let cfg = TeacherCfg { worlds: 1, prior_k: 1, step_prior_k: 1, max_depth: 1, allow_privileged: true }
+        let ev = TeacherEvalState { kind: .PageProbe }
+        let empty_f: [f64; 1] = [0.0]
+        let .Some(cheat) = parse_belief([BELIEF_CHEAT], empty_f[..0], true) else { assert false; return }
+        let res = teacher_analyze(g, cfg, cheat, mut ev, 42)
+        assert res.stats.first_error.is_none()
+        assert res.action == TC_GRAVE_NEXT_PAGE
+
+        let toks: [u64; 3] = [0; 3]
+        for pg in 0..3 {
+            let buf: [u8; 1024] = [0; 1024]
+            let pcopy = apply_eval_page(g, pg)
+            observe(pcopy, seat, false, mut buf)
+            toks[pg] = tc_u16_le(buf, 226)
+        }
+        assert toks[0] != toks[1] && toks[1] != toks[2]
+        assert ev.probe_log.len() == 4
+        assert ev.probe_log[0].stage == "root" && ev.probe_log[0].page == 1 && ev.probe_log[0].target_tok == toks[1]
+        assert ev.probe_log[1].stage == "step" && ev.probe_log[1].page == 1 && ev.probe_log[1].target_tok == toks[1]
+        assert ev.probe_log[2].stage == "beam" && ev.probe_log[2].page == 2 && ev.probe_log[2].target_tok == toks[2]
+        assert ev.probe_log[3].stage == "leaf" && ev.probe_log[3].page == 2 && ev.probe_log[3].target_tok == toks[2]
+    }
+}
+
+test "lib::obs_v4::actions::tests::inconsistent_cached_commands_return_an_error_before_writing" {
+    let p = Player {}
+    p.class_id = 2
+    p.hand[0] = definition(10001110).packed
+    p.held[0] = CardState { entity: 1 }
+    p.cards = 1
+    let out: [u8; 224] = [234; 224]
+    assert write_v4_cached_action(.PlayCard { hand_index: 0, mode_id: "missing" }, 3, p, mut out) is .Err(_)
+    assert write_v4_cached_action(.PlayCard { hand_index: -1, mode_id: "" }, 3, p, mut out) is .Err(_)
+    assert write_v4_cached_action(.ActivateAmulet { amulet_id: -1 }, 3, p, mut out) is .Err(_)
+    assert write_v4_cached_action(.UseExtraPP, 18446744073709551615, p, mut out) is .Err(_)
+    for i in 0..224 { assert out[i] == 234 }
+}
+
+test "lib::batch::decision_tests::failing_inspection_cannot_poison_a_batch" {
+    let pool = BatchSlotPool { lanes: [batch_case(), batch_case()] }
+    let r1: Result<Option<u64>, str> = pool_with_slot(pool, 0) { _ => .Err("failed inspection") }
+    assert r1 is .Err(_)
+    let r2: Result<(), str> = pool_each_slot(pool) { _ => .Err("failed iteration") }
+    assert r2 is .Err(_)
+    let r3: Result<Option<u64>, str> = pool_with_slot(pool, 0) { s => .Ok(s.seed) }
+    assert r3 is .Ok(.Some(1))
+    let r4: Result<Option<u64>, str> = pool_with_slot(pool, 2) { s => .Ok(s.seed) }
+    assert r4 is .Ok(.None)
+    let seen: u64 = 0
+    let r5: Result<(), str> = pool_each_slot(pool) { _ =>
+        seen += 1
+        .Ok(())
+    }
+    assert r5 is .Ok(_) && seen == 2
+}
+
+// =========================================================================
+// 4. Teacher Contract Fault-Injection Tests (teacher_contract::*)
+// =========================================================================
+
+priv fn tc_fixture_lane() -> Lane {
+    let cards: [u64; 80] = [0; 80]
+    let a0 = definition(10001110).packed
+    let a1 = definition(10001130).packed
+    let b0 = definition(10002120).packed
+    let b1 = definition(10001110).packed
+    for i in 0..40 {
+        cards[i] = if i % 2 == 0 { a0 } else { a1 }
+        cards[40 + i] = if i % 2 == 0 { b0 } else { b1 }
+    }
+    fixed_first(SeedTable.new(), cards, 12, 2, 3, 0)
+}
+
+priv fn tc_decision() -> Battle {
+    let lane = tc_fixture_lane()
+    for _ in 0..20 {
+        let acts = tc_legal_acts(lane.state)
+        if lane.state.phase == 2 && acts.len() > 1 { return lane.state }
+        assert advance(mut lane, acts[0])
+    }
+    assert false
+    lane.state
+}
+
+priv fn tc_default_cfg() -> TeacherCfg {
+    TeacherCfg { worlds: 1, prior_k: 0, step_prior_k: 0, max_depth: 1, allow_privileged: false }
+}
+
+priv fn tc_pool_belief() -> ParsedBelief {
+    let empty_f: [f64; 1] = [0.0]
+    let .Some(b) = parse_belief([BELIEF_POOL, 0], empty_f[..0], false) else {
+        assert false
+        return ParsedBelief {}
+    }
+    b
+}
+
+test "teacher_contract::unwritten_values_cannot_generate_zero_labels_or_winners" {
+    let g = tc_decision()
+    let ev = TeacherEvalState { kind: .Missing }
+    let cfg = tc_default_cfg()
+    let b = teacher_generate([g.clone()], 1, cfg, tc_pool_belief(), mut ev, 166, 20)
+    assert ev.eval_rows > 0
+    assert b.rows.is_empty()
+    assert b.results.len() == 1
+    assert b.results[0].winner.is_none()
+    let .Some(err) = b.results[0].error else { assert false; return }
+    assert err.contains("MissingOrNonFiniteValue")
+    let ev2 = TeacherEvalState { kind: .Missing }
+    let r = teacher_play_game(g, cfg, tc_pool_belief(), mut ev2, 166, 0, 20).0
+    assert r.winner.is_none()
+    assert r.error == b.results[0].error
+}
+
+test "teacher_contract::one_bad_leaf_after_good_batches_invalidates_the_whole_game" {
+    let g = tc_decision()
+    let ev = TeacherEvalState { kind: .LateInf, fail_on_leaf: 5 }
+    let cfg = tc_default_cfg()
+    let b = teacher_generate([g.clone(), g], 1, cfg, tc_pool_belief(), mut ev, 166, 12)
+    assert b.results.len() == 2
+    let .Some(err0) = b.results[0].error else { assert false; return }
+    assert err0.contains("MissingOrNonFiniteValue")
+    assert b.results[1].error.is_none()
+    assert !b.rows.is_empty()
+    let has_mask1 = false
+    for i in 0..b.rows.len() {
+        assert b.rows[i].game_idx == 1
+        if b.rows[i].q_mask == 1 { has_mask1 = true }
+    }
+    assert has_mask1
+}
+
+test "teacher_contract::both_policy_paths_and_aggregate_scores_are_checked_before_ranking" {
+    let root = tc_decision()
+    let acts = tc_legal_acts(root)
+    let paths: [(u64, u64); 2] = [(1, 0), (0, 1)]
+    let faults: [(TeacherEvalKind, SearchIssue); 6] = [
+        (.ShortPolicy, .InvalidPolicyLength),
+        (.LongPolicy, .InvalidPolicyLength),
+        (.NanLogit, .NonFiniteLogit),
+        (.BadWin, .InvalidWinValue),
+        (.Stop, .Cancelled),
+        (.HugeScore, .NonFiniteScore),
+    ]
+    for pair in paths {
+        let cfg = TeacherCfg { worlds: 2, prior_k: pair.0, step_prior_k: pair.1, max_depth: 1, allow_privileged: false }
+        for f in faults {
+            let ev = TeacherEvalState { kind: f.0 }
+            let a = teacher_analyze(root, cfg, tc_pool_belief(), mut ev, 42)
+            assert a.stats.first_error == .Some(f.1)
+            assert a.stats.errors == 1
+            assert a.action == TC_NO_ACTION
+            assert !a.trivial && a.q_acts.is_empty() && a.line.is_empty()
+        }
+        let ok_ev = TeacherEvalState { kind: .Healthy }
+        let ok = teacher_analyze(root, cfg, tc_pool_belief(), mut ok_ev, 42)
+        assert ok.stats.first_error.is_none() && !ok.q_acts.is_empty()
+        let in_acts = for i in 0..acts.len() { if acts[i] == ok.action { break true } } else { false }
+        assert in_acts
+    }
+}
+
+test "teacher_contract::failed_batch_preserves_world_indices_without_partial_scores" {
+    let e = tc_decision()
+    let seat = decide(e)
+    let roots: [EvalPosition; 2] = [
+        EvalPosition { state: e.clone(), perspective: seat, page: 0 },
+        EvalPosition { state: e, perspective: seat, page: 0 },
+    ]
+    let stats = TeacherStats {}
+    let ev = TeacherEvalState { kind: .Missing }
+    let groups = teacher_plan_many(roots, mut ev, tc_default_cfg(), mut stats)
+    assert stats.first_error == .Some(.MissingOrNonFiniteValue)
+    assert groups.len() == 2
+    assert groups[0].is_empty() && groups[1].is_empty()
+}
+
+test "teacher_contract::teacher_index_must_be_representable_by_the_sample_schema" {
+    let g = tc_decision()
+    let cfg = tc_default_cfg()
+    let counts: [u64; 2] = [0, 257]
+    for tc in counts {
+        let ev = TeacherEvalState { kind: .Healthy }
+        let b = teacher_generate([g.clone(), g.clone()], tc, cfg, tc_pool_belief(), mut ev, 7, 10)
+        assert b.rows.is_empty()
+        assert b.results.len() == 2
+        for i in 0..2 {
+            assert b.results[i].error == .Some("expected 1..=256 teachers")
+        }
+    }
+}

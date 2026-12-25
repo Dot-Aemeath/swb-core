@@ -65,7 +65,7 @@ def defaults(ty, attributes, name):
         return "false"
     if ty == "str":
         return '""'
-    if ty in ("i64", "u64", "u16", "u8"):
+    if ty in ("i64", "u64", "u32", "u16", "u8"):
         return "0"
     raise ValueError((ty, attributes))
 
@@ -149,7 +149,7 @@ def wire_fields(dst, record, records, pad):
     for name, (ty, _, skip) in record.items():
         field = "r." + name
         condition = {
-            None: None, "is_false": field, "is_zero": field+"!=0", "is_initial": field+"!=0",
+            None: None, "is_false": field, "is_zero": field+"!=0", "is_zero_u32": field+"!=0", "is_initial": field+"!=0",
             "Option::is_none": field+" is .Some(_)", "Vec::is_empty": "!"+field+".is_empty()",
         }[skip]
         if condition:
@@ -166,7 +166,7 @@ def identifiers():
     sys.path.insert(0, str(ROOT / "tools"))
     from expansion import apply
     base = json.loads((RUST.parent / "data/bundle.json").read_bytes())
-    extended = apply(base)
+    extended = base if any(k.startswith("winterfest_") for k, _ in base["emblem_defs"]) else apply(base)
     names = [k for k, _ in extended["emblem_defs"]]
     faiths = [r["faith_id"] for _, r in base["faith_defs"]]
     timing = (RUST / "types/timing.rs").read_text(encoding="utf8")

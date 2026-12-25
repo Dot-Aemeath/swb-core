@@ -22,132 +22,238 @@ priv fn public_order(p:Player) ->[u8;9] {
     slots
 }
 
+// Revealing a subject is not a second reveal of the same public grant.
 priv fn mark_fusion_subject(mut p:Player,i:u64) ->bool {
     let id=p.hand[i]>>32
     let tok=token(id)
     let new_slot=(p.shown[i]==0)
     let prior=if new_slot { 9 } else { i }
+    // An ordinary draw cannot be a previously shown token Core. Copies,
+    // private movements and deck insertions can supply one.
+    let from_deck=BOOK[tok].collectible!=0 || token_in_deck_changes(p.history,tok)
     let ambiguous=false
     for j in 0..p.cards {
         if (p.shown[j]!=0) {
             if prior==9 && (p.hand[j]>>32)==id && p.held[j].fusion==0 { prior=j }
-        } else if p.held[i].fusion==0 && (BOOK[tok].collectible!=0 || (p.history.fusion_links!=0) || p.held[j].copy_kind!=0 ||
+        } else if p.held[i].fusion==0 && (from_deck || p.history.links.count.to_u64()!=0 || p.held[j].copy_kind!=0 ||
             p.held[j].known_copy!=0 || p.held[j].copy_history!=0) && could_match(p,j,tok) { ambiguous=true }
     }
     if prior!=9 && ambiguous {
         p.shown[prior]=0
         forget_runtime(mut p.held[prior])
-        forget_ambiguous(mut p,tok)
-    } else if new_slot {
-        if (p.has_copies!=0) { record_copy_exit(mut p,i,tok,255) }
-        if !only_copy_group(p,i) { forget_ambiguous(mut p,tok) }
-        let h=p.held[i]
-        if h.copy_kind==0 && h.copy_history==0 && h.known_copy==0 {
-            public_deck_reveal(mut p,tok,h.deck_step)
-            retire_tutors(mut p.history,tok,255,0)
-        }
-    } else if ambiguous {
-        forget_ambiguous(mut p,tok)
-    }
-    if new_slot || ambiguous { forget_runtime(mut p.held[i]) }
+        if p.shown[i]==0 { forget_ambiguous(mut p,tok) }
+    } else { account_reveal(mut p,i,tok,255,false) }
+    if p.shown[i]==0 { forget_runtime(mut p.held[i]) }
     p.shown[i]=1
     new_slot || ambiguous
 }
 
+// Whether a hidden card can be a material, from public evidence only.
+priv fn could_fuse(p:Player,j:u64,filter:u16,drawable:bool) ->bool {
+    let h=p.held[j]
+    if h.known_copy!=0 { return match_entry(filter,BOOK[h.known_copy.to_u64()].packed) }
+    if h.copy_history!=0 {
+        for k in 0..history_width(h) {
+            let tok=history_face(p,h,k)
+            if tok!=0 && match_entry(filter,BOOK[tok].packed) { return true }
+        }
+        return false
+    }
+    if !ownerless_copy(h.copy_kind) { return drawable || h.copy_kind!=0 }
+    let k=h.copy_group.to_u64()
+    if k==0 || k>=10 || p.copy_pool.count[k]==0 { return true }
+    let at=p.copy_pool.begin[k].to_u64()
+    for _ in 0..p.copy_pool.count[k].to_u64() {
+        if match_entry(filter,BOOK[unpack_face(p.copy_pool,mut at).token.to_u64()].packed) { return true }
+    }
+    false
+}
+
+priv fn drawable_material(filter:u16) ->bool {
+    for i in 1..BOOK.len() {
+        let c=BOOK[i]
+        if c.collectible!=0 && match_entry(filter,c.packed) { return true }
+    }
+    false
+}
+
+// Every assignment of the materials consumed by one public fusion.
+priv struct FusionRows {
+    rule:FusionInfo
+    parent:u64
+    result:u64
+    first:u64
+    count:u64
+    eligible:u64
+    tail:Vec<u64>
+    rows:Vec<Vec<u64>>
+}
+
+// One permutation describes the materials in public consumption order,
+// followed by the other face-down cards. Equal names are interchangeable.
+priv fn collect_fusion(mut c:FusionRows,mut names:[u64;18],n:u64,i:u64,hidden:u64) {
+    if c.rows.len()>LINK_ROWS { return }
+    if i==c.count && hidden==0 && c.rule.size!=0 {
+        let cards:[u16;128]=[0;128]
+        for j in 0..i { cards[j]=book_index(names[j]).to_u16() }
+        let r=material_result(c.rule,cards,i)
+        if (if r.card==0 { c.parent } else { r.card.to_u64() })!=c.result { return }
+    }
+    if i==n {
+        let row:Vec<u64>=[]
+        for j in c.count..n { row.push(if names[j]==0 { 0 } else { link_cell(LINK_SHOWN,0,names[j]) }) }
+        for x in c.tail { row.push(x) }
+        for j in 0..c.count { row.push(link_cell(LINK_FUSED,c.first+j,names[j])) }
+        c.rows.push(row)
+        return
+    }
+    for j in i..n {
+        let pick=names[j]
+        let repeated=for k in i..j { if names[k]==pick { break true } } else { false }
+        if repeated { continue }
+        if i<c.count && pick!=0 && !match_entry(c.rule.filter,definition(pick).packed) { continue }
+        let used=if i<c.count && pick==0 { hidden+1 } else { hidden }
+        if used>c.eligible { continue }
+        names[j]=names[i]
+        names[i]=pick
+        collect_fusion(mut c,mut names,n,i+1,used)
+        names[i]=names[j]
+        names[j]=pick
+    }
+}
+
+priv fn hide_fusion_materials(mut g:Battle,s:u64,subject:u64,rule:FusionInfo,parent:u64,result:u64) ->Vec<Vec<u64>> {
+    let none:Vec<Vec<u64>>=[]
+    let count=g.request.selected.to_u64()
+    let known:u64=0
+    let nknown:u64=0
+    let hidden:u64=0
+    let eligible:u64=0
+    let linked=has_link(g.players[s].history.links,LINK_SHOWN) || has_link(g.players[s].history.links,LINK_FUSED)
+    let drawable=drawable_material(rule.filter)
+    for i in 0..g.players[s].cards {
+        if g.players[s].shown[i]==0 {
+            hidden+=1
+            if could_fuse(g.players[s],i,rule.filter,drawable) { eligible+=1 }
+        } else if i!=subject && match_entry(rule.filter,g.players[s].hand[i]) {
+            known=known|(1<<i)
+            nknown+=1
+        }
+    }
+    if !linked && (nknown==0 || (nknown==1 && eligible==0)) { return none }
+    // If two of the same card were shown and one card was sacrificed, at
+    // least one is still known. Only keep equivalent public copies.
+    let names:Vec<u64>=[]
+    let keep:u64=0
+    let done:u64=0
+    for i in 0..g.players[s].cards {
+        if (known&(1<<i))==0 || (done&(1<<i))!=0 { continue }
+        let p:view Player=g.players[s]
+        let id=p.hand[i]>>32
+        let size:u64=0
+        let last=i
+        for k in i..p.cards {
+            if (known&(1<<k))!=0 && p.hand[k]>>32==id { size+=1
+                last=k
+                done=done|(1<<k) }
+        }
+        let equivalent=for k in i..=last {
+            if p.shown[k]==0 || k==subject { continue }
+            if p.hand[k]>>32!=id || p.held[k].fusion!=0 || !same_public_origin(p,k,i) ||
+                !same_hand_runtime(p.held[k],p.held[i]) { break false }
+        } else { true }
+        let budget=if equivalent { std.num.min(size,count) } else { size }
+        for _ in 0..budget { names.push(id) }
+        let left=size-budget
+        for k in i..=last {
+            if left==0 { break }
+            if (known&(1<<k))!=0 && p.hand[k]>>32==id && !already_chosen(g,hand_ref(p,s,k)) {
+                keep=keep|(1<<k)
+                left-=1
+            }
+        }
+    }
+    // Reuse each previous allocation. Permutations of the same surviving
+    // multiset with identical earlier exits are equivalent.
+    let inputs:Vec<Vec<u64>>=[]
+    for r in 0..std.num.max(g.players[s].history.links.count.to_u64(),1) {
+        let prior:Vec<u64>=if r<g.players[s].history.links.count.to_u64() { link_row(g.players[s].history.links,r) } else { [] }
+        let slots=link_slots(prior)
+        let left:Vec<u64>=names.clone()
+        for k in 0..hidden { left.push(if k<slots && link_kind(prior[k])==LINK_SHOWN { link_value(prior[k]) } else { 0 }) }
+        left.sort()
+        append_exits(mut left,prior)
+        inputs.push(left)
+    }
+    inputs=canonical_links(inputs)
+    let c=FusionRows {rule,parent,result,first:g.materials.seq[s].to_u64()+1,count,eligible,tail:[],rows:[]}
+    let n=names.len()+hidden
+    for input in inputs {
+        if n<count { break }
+        let order:[u64;18]=[0;18]
+        for k in 0..n { order[k]=input[k] }
+        let tail:Vec<u64>=[]
+        for k in n..input.len() { tail.push(input[k]) }
+        c.tail=tail
+        collect_fusion(mut c,mut order,n,0,0)
+        if c.rows.len()>LINK_ROWS { break }
+    }
+    for i in 0..g.players[s].cards {
+        if g.players[s].shown[i]==0 || ((known&(1<<i))!=0 && (keep&(1<<i))==0) {
+            g.players[s].shown[i]=0
+            forget_runtime(mut g.players[s].held[i])
+        }
+    }
+    if c.rows.len()>LINK_ROWS { return none }
+    c.rows
+}
+
+// Only the subject and material count are shown. A hidden sacrifice must
+// not tell the observer which copy survived.
+priv fn retire_hidden_materials(mut p:Player,filter:u16,count:u64) {
+    clear_links(mut p.history.links)
+    p.history.ndiscounts=0
+    let drawable=drawable_material(filter)
+    let possible:u64=0
+    let hidden:u64=0
+    let group:u8=0
+    let whole=true
+    for i in 0..p.cards {
+        if p.shown[i]!=0 { continue }
+        let h=p.held[i]
+        if could_fuse(p,i,filter,drawable) { possible+=1 }
+        if h.copy_group==0 || (!grouped_copy(h.copy_kind) && h.copy_history==0) || (hidden!=0 && h.copy_group!=group) { whole=false }
+        group=h.copy_group
+        hidden+=1
+    }
+    // A public batch consumed as a whole leaves no doubt about the source.
+    if possible>1 && !(whole && hidden==count) {
+        for i in 0..p.cards { if p.shown[i]==0 { forget_runtime(mut p.held[i]) } }
+    }
+    for _ in 0..count { retire_tutors(mut p.history,0,255,filter) }
+}
+
+// Publicly justified relations, kept across the hand mutation.
+priv struct FusionView {
+    links:Vec<Vec<u64>>
+    uncertain:bool
+}
+
 @cold
 @overflow(wrap)
-priv fn visible_before_fusion(mut g:Battle,s:u64,r:Request,rule:FusionInfo) ->bool {
-    let subject=r.source
+priv fn prepare_fusion_view(mut g:Battle,s:u64,subject:u64,rule:FusionInfo,parent:u64,result:u64) ->FusionView {
     let uncertain=g.players[s].uncertain_hi!=0
     g.players[s].uncertain_lo=0
     g.players[s].uncertain_hi=0
     if mark_fusion_subject(mut g.players[s],subject) { uncertain=true }
-    let link_on=false
-    let hide_mask:u16=0
-    {
-        let p: view Player = g.players[s]
-        let possible:u64=0
-        let seen:u64=0
-        let drawable=for i in 1..BOOK.len() {
-            let c=BOOK[i]
-            if c.collectible!=0 && match_entry(rule.filter,c.packed) { break true }
-        } else { false }
-        let candidate:[bool;9]=[false;9]
-        for i in 0..p.cards {
-            if i==subject { continue }
-            if (p.shown[i]==0) {
-                let h=p.held[i]
-                let eligible=if h.known_copy!=0 { match_entry(rule.filter,BOOK[h.known_copy.to_u64()].packed) }
-                    else if h.copy_history!=0 {
-                        for k in 0..std.num.min(h.copy_history.to_u64(),256) {
-                            let tok=p.history.casualties[k].token.to_u64()
-                            if match_entry(h.copy_filter,BOOK[tok].packed) && match_entry(rule.filter,BOOK[tok].packed) {
-                                break true
-                            }
-                        } else { false }
-                    } else { drawable || h.copy_kind!=0 }
-                if eligible { possible+=1 }
-            } else if match_entry(rule.filter,definition(p.hand[i]>>32).packed) {
-                seen+=1
-                candidate[i]=true
-            }
-        }
-        if (p.history.fusion_links!=0) || seen>1 || (seen==1 && possible!=0) {
-            link_on=true
-            for i in 0..p.cards {
-                if !candidate[i] { continue }
-                let id=p.hand[i]>>32
-                let count:u64=0
-                let survivors:u64=0
-                let others=false
-                let same=true
-                for k in 0..p.cards {
-                    if k==subject || (p.shown[k]==0) { continue }
-                    if p.hand[k]>>32!=id {
-                        if count!=0 { others=true }
-                        continue
-                    }
-                    if others || p.held[k].fusion!=0 || !same_public_origin(p,k,i) ||
-                        !same_hand_runtime(p.held[k],p.held[i]) { same=false }
-                    count+=1
-                    if k<=i && !already_chosen(g,hand_ref(p,s,k)) { survivors+=1 }
-                }
-                if !same || already_chosen(g,hand_ref(p,s,i)) || survivors+r.selected.to_u64()>count {
-                    hide_mask=hide_mask|(1<<i).to_u16()
-                }
-            }
-        }
-    }
-    if link_on {
-        // The next public fuser consumes one of the previous hidden hand
-        // entries. Include any previously visible fuser that now disappears.
-        if g.players[s].history.links.count!=0 {
-            advance_fusion_links(mut g.players[s],subject,hide_mask)
-        }
-        link_fusion(mut g.players[s],subject,hide_mask,r.selected.to_u64(),g.materials.seq[s].to_u64(),rule.filter)
-        g.players[s].history.fusion_links=1
-        for i in 0..g.players[s].cards {
-            if (hide_mask&(1<<i).to_u16())!=0 {
-                g.players[s].shown[i]=0
-                forget_runtime(mut g.players[s].held[i])
-            }
-        }
-    }
-    for i in 0..r.selected.to_u64() {
+    let links=hide_fusion_materials(mut g,s,subject,rule,parent,result)
+    let hidden:u64=0
+    for i in 0..g.request.selected.to_u64() {
         let j=hand_slot(g,g.flow.picks[i])
-        if j<9 && (g.players[s].shown[j]==0) { return true }
+        if j<9 && g.players[s].shown[j]==0 { hidden+=1 }
     }
-    uncertain
-}
-
-priv fn retire_span(mut p:Player) {
-    for j in p.uncertain_lo..std.num.min(p.uncertain_hi,p.cards) {
-        p.shown[j]=0
-        forget_runtime(mut p.held[j])
-    }
-    p.uncertain_lo=0
-    p.uncertain_hi=0
-    p.history.fusion_links=0
+    if hidden!=0 { retire_hidden_materials(mut g.players[s],rule.filter,hidden) }
+    FusionView {links,uncertain:uncertain || hidden!=0}
 }
 
 priv fn private_transform(mut p:Player,i:u64,op:Instruction) {
@@ -180,8 +286,7 @@ priv fn private_transform(mut p:Player,i:u64,op:Instruction) {
             }
         }
     }
-    if (p.shown[i]==0) { forget_ambiguous(mut p,0)
-        retire_tutors(mut p.history,0,255,0) }
+    obscure_private(mut p,i)
 }
 
 @cold
@@ -198,14 +303,18 @@ priv fn copy_observer(mut g:Battle,ev:Notice) {
         let done_groups:u16=0
         for j in 0..g.players[s].cards {
             let h=g.players[s].held[j]
+            if h.copy_history!=0 { found=true }
             if h.copy_kind==0 { continue }
             found=true
+            // Nobody owns the names of an anonymous pool, so nothing reacts.
+            if ownerless_copy(h.copy_kind) { continue }
             if h.entity>ev.stamp.to_u32() || h.revision>ev.revision[s] { continue }
             let group=h.copy_group.to_u64()
             let has_pub=h.known_less!=0 || h.known_more!=0 || h.timed_more!=0 || h.timed_less!=0 ||
-                h.public_atk!=0 || h.public_hp!=0 || h.public_evo!=0
+                h.public_atk!=0 || h.public_hp!=0 || h.public_evo!=0 || price_marks(h)!=0
             if group==0 || g.players[s].copy_pool.count[group]==0 {
-                if has_pub && h.known_copy==0 && h.copy_history==0 {
+                // A plain slot copy has no candidate list to advance.
+                if has_pub && h.known_copy==0 && h.copy_history==0 && h.copy_kind<4 {
                     fold_copy_price(mut h)
                     g.players[s].held[j]=h
                 }
@@ -235,6 +344,7 @@ priv fn copy_observer(mut g:Battle,ev:Notice) {
             let pub_atk=h.public_atk
             let pub_hp=h.public_hp
             let pub_evo=h.public_evo
+            let marks=price_marks(h)
             fold_copy_price(mut h)
             h.public_atk=0
             h.public_hp=0
@@ -250,7 +360,7 @@ priv fn copy_observer(mut g:Battle,ev:Notice) {
             let at=g.players[s].copy_pool.begin[group].to_u64()
             for _ in 0..g.players[s].copy_pool.count[group].to_u64() {
                 let c=unpack_face(g.players[s].copy_pool,mut at)
-                fold_copy_face_pub(mut c,perm_delta,timed_delta,reset,pub_atk,pub_hp,pub_evo)
+                fold_copy_face_pub(mut c,perm_delta,timed_delta,reset,marks,pub_atk,pub_hp,pub_evo)
                 apply_copy_face_listeners(g,ev,s,active,source,cf,mut c)
                 pack_face(mut out,group,c)
             }

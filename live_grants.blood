@@ -175,6 +175,11 @@ priv fn export_unit_grants(g:Battle,a:Permanent,mut r:LiveBoard) {
             r.granted_turn_end.push(gr)
         }
     }
+    if a.granted_attack!=0 {
+        if find_live_grant(a.granted_attack,OP_GRANT_ATTACK_ABILITY,0) is .Some(gr) {
+            r.granted_attack.push(gr)
+        }
+    }
 }
 
 priv fn export_hand_grants(g:Battle,h:CardState,mut out:Vec<LiveGrant>) {

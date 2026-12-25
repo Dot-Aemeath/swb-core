@@ -1,0 +1,153 @@
+namespace swb
+
+// Structural fingerprints for compiled rule expressions and instructions.
+// Keeps replay integrity tests independent of table offsets.
+priv fn expr_fp(e: Expr) -> u64 {
+    let h = combine_key(0xcbf29ce484222325, fields(e.kind.to_u64(), e.op.to_u64(), e.category.to_u64(), e.keyword.to_u64()))
+    h = combine_key(h, fields(e.filter.to_u64(), e.left.to_u64(), e.right.to_u64(), biased(e.value)))
+    combine_key(h, fields(e.key.to_u64(), 0, 0, 0))
+}
+
+priv fn filter_fp(f: Filter) -> u64 {
+    let h = combine_key(0xcbf29ce484222325, fields(f.category.to_u64(), f.leader.to_u64(), f.tribe.to_u64(), f.except_tribe.to_u64()))
+    h = combine_key(h, fields(f.card.to_u64(), f.name.to_u64(), f.lower.to_u64() | (f.upper.to_u64() << 8), f.keyword.to_u64()))
+    h = combine_key(h, fields(f.costs.to_u64(), f.life_min.to_u64() | (f.life_max.to_u64() << 8), f.base_cost.to_u64(), f.evolved.to_u64() | (f.promoted.to_u64() << 8)))
+    combine_key(h, fields(f.injured.to_u64(), f.attacked.to_u64(), 0, 0))
+}
+
+priv fn op_fp(op: Instruction, f: Filter) -> u64 {
+    let h = combine_key(0xcbf29ce484222325, fields(op.kind.to_u64(), op.target.to_u64(), op.flags.to_u64(), op.key.to_u64()))
+    h = combine_key(h, fields(op.other_key.to_u64(), op.condition.to_u64(), op.filter.to_u64(), op.mode.to_u64()))
+    h = combine_key(h, fields(biased(op.amount.to_i16()), biased(op.extra.to_i16()), op.duration.to_u64(), op.timing.to_u64()))
+    combine_key(h, filter_fp(f))
+}
+
+priv fn notice_fp(ev: Notice) -> u64 {
+    let h = combine_key(0xcbf29ce484222325, fields(ev.kind.to_u64(), ev.seat.to_u64(), ev.source.to_u64(), ev.target.to_u64()))
+    h = combine_key(h, fields(ev.cid.to_u64(), ev.flags.to_u64(), ev.amount.to_u64(), ev.stamp.to_u64()))
+    combine_key(h, fields(ev.boards[0].to_u64(), ev.boards[1].to_u64(), ev.abilities.to_u64(), ev.snapshot.to_u64()))
+}
+
+test "replay_integrity::compare_operands_and_operator_affect_nested_rules" {
+    let c2 = Expr { kind: X_CONSTANT, value: 2 }
+    let c1 = Expr { kind: X_CONSTANT, value: 1 }
+    let c3 = Expr { kind: X_CONSTANT, value: 3 }
+    let base = Expr { kind: X_COMPARE, op: CMP_GE, left: 2, right: 2 }
+    let h_base = combine_key(combine_key(expr_fp(base), expr_fp(c2)), expr_fp(c2))
+    let h_left = combine_key(combine_key(expr_fp(Expr { kind: X_COMPARE, op: CMP_GE, left: 1, right: 2 }), expr_fp(c1)), expr_fp(c2))
+    let h_op = combine_key(combine_key(expr_fp(Expr { kind: X_COMPARE, op: CMP_GT, left: 2, right: 2 }), expr_fp(c2)), expr_fp(c2))
+    let h_right = combine_key(combine_key(expr_fp(Expr { kind: X_COMPARE, op: CMP_GE, left: 2, right: 3 }), expr_fp(c2)), expr_fp(c3))
+    assert h_base != h_left && h_base != h_op && h_base != h_right
+    assert compare_numbers(2, 2, CMP_GE)
+    assert !compare_numbers(1, 2, CMP_GE)
+    assert !compare_numbers(2, 2, CMP_GT)
+    assert !compare_numbers(2, 3, CMP_GE)
+}
+
+test "replay_integrity::selection_exclusions_damage_timing_and_cost_basis_affect_effects" {
+    let base_op = Instruction { kind: OP_SELECT_TARGETS, target: T_ENEMY_UNIT }
+    let base_f = Filter {}
+    let a = op_fp(base_op, base_f)
+    let excl = base_op
+    excl.other_key = 1
+    let sim = base_op
+    sim.flags = sim.flags | F_SIMULTANEOUS_WITH_NEXT
+    let basis = base_f
+    basis.base_cost = 1
+    assert a != op_fp(excl, base_f)
+    assert a != op_fp(sim, base_f)
+    assert a != op_fp(base_op, basis)
+}
+
+test "replay_integrity::hidden_target_bounds_and_before_copy_evidence_are_preserved" {
+    let g = ptr_replay_scene().state
+    g.players[0].shown[0] = 1
+    let prior = public_key(g, 1)
+    g.players[0].held[0].uncertainty.discount = 1
+    assert prior != public_key(g, 1)
+    assert prior != state_key(g)
+
+    g.players[0].shown[0] = 0
+    g.players[0].held[0].uncertainty = HandUncertainty {}
+    g.players[0].held[0].copy_kind = 3
+    g.players[0].held[0].anonymous_width = 2
+    g.players[0].has_copies = 1
+    let before = public_key(g, 1)
+    let before_full = state_key(g)
+    g.players[0].history.before_transform[0] = book_index(10001110).to_u16()
+    assert before != public_key(g, 1)
+    assert before_full != state_key(g)
+}
+
+test "replay_integrity::invocation_guard_distinguishes_end_turn_results" {
+    let a = ptr_replay_scene().state
+    let cids: [u64; 8] = [10201110, 10001110, 10002110, 10001130, 10101310, 10404110, 10002120, 10504110]
+    for i in 0..8 {
+        let word = definition(cids[i]).packed
+        let priced = word - (word & 127) + (i + 1)
+        record_play(mut a.players[0].history, priced, a.turn)
+    }
+    let b = a.clone()
+    b.invoked_end_turn = byte(b.turn)
+    let different = state_key(a) != state_key(b)
+    assert a.step(0)
+    assert b.step(0)
+    assert a.players[0].count == 2 && b.players[0].count == 1
+    assert different
+}
+
+test "replay_integrity::references_distinguish_a_live_object_from_a_departed_copy" {
+    let g = ptr_replay_scene().state
+    let live_obj = at_board(g, 0, 0)
+    let departed_obj = object(REF_BOARD, 0, g.players[0].board[0].serial + 500)
+    assert locate(g, live_obj) == 0 && locate(g, departed_obj) == 5
+
+    let a = g.clone()
+    a.request = Request { count: 1, kind: SELECT_MODE, seat: 0 }
+    a.flow.bound = 1
+    a.flow.bindings[0] = Binding { key: 1, scope: 1, kind: 1, subject: departed_obj }
+    let c = a.clone()
+    c.flow.bindings[0].subject = live_obj
+    assert state_key(a) != state_key(c)
+
+    let d = a.clone()
+    d.flow.top = 1
+    d.flow.stack[0] = Frame { tag: JOB_PROGRAM, seat: 0, event: 0 }
+    let e = d.clone()
+    e.flow.stack[0].event = live_obj
+    assert state_key(d) != state_key(e)
+}
+
+test "replay_integrity::a_captured_listener_is_bound_to_one_generation_of_a_permanent" {
+    let g = ptr_replay_scene().state
+    let live_obj = at_board(g, 0, 0)
+    let ev = captured(g, EV_CARD_PLAYED, 0, live_obj, g.players[0].board[0].id)
+    let live = notice_fp(ev)
+    ev.source = object(REF_BOARD, 0, g.players[0].board[0].serial + 222)
+    let next_gen = notice_fp(ev)
+    assert live != next_gen
+    ev.abilities = 1
+    assert next_gen != notice_fp(ev)
+}
+
+test "replay_integrity::a_same_card_transform_cannot_take_over_a_paused_listener_or_its_child" {
+    let g = ptr_replay_scene().state
+    let orig_entity = g.players[0].board[0].entity
+    let orig_card = g.players[0].board[0].id
+    let captured_src = at_board(g, 0, 0)
+    // Queue a paused listener frame and a nested child frame sharing the captured generation.
+    let parent = Frame { tag: JOB_LISTENER, seat: 0, source: captured_src, id: orig_card.to_u32(), scope: 1 }
+    let child = Frame { tag: JOB_PROGRAM, seat: 0, source: captured_src, id: orig_card.to_u32(), scope: 1 }
+    g.flow.stack[0] = parent
+    g.flow.stack[1] = child
+    g.flow.top = 2
+    assert locate(g, g.flow.stack[0].source) == 0
+    assert locate(g, g.flow.stack[1].source) == 0
+    // Same-card board transform preserves entity_id while advancing serial generation.
+    transform_board(mut g, 0, 0, definition(orig_card).packed)
+    assert g.players[0].board[0].entity == orig_entity
+    assert g.players[0].board[0].id == orig_card
+    assert at_board(g, 0, 0) != captured_src
+    assert locate(g, g.flow.stack[0].source) == 5
+    assert locate(g, g.flow.stack[1].source) == 5
+}

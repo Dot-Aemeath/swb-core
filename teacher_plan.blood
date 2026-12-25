@@ -1,0 +1,648 @@
+namespace swb
+
+// Level-synchronous turn planning. Order, budgets and tie-breaks follow
+// search/plan/beam.rs. Children are scored as they are produced and only
+// the selected ones are stepped again, so a wide level never holds one
+// Battle per child.
+
+shareable extern service TeacherHost {
+    // Zero means that the evaluation failed and its outputs are unusable.
+    fn predict(obs: [u8], masks: [u8], rows: u64, mut values: [f32], mut logits: [f32]) -> i32 = "swb_host_predict"
+    fn tanh(x: f32) -> f32 = "swb_host_tanh"
+    fn connect(evaluator: u64) = "swb_host_connect"
+}
+
+priv const NO_MOVE: u64 = 65535
+priv const PLAN_OK: u64 = 0
+priv const PLAN_BAD_WORLD: u64 = 1
+priv const PLAN_NO_LEGAL: u64 = 2
+priv const PLAN_BAD_VALUE: u64 = 3
+priv const PLAN_BAD_LOGIT: u64 = 4
+priv const PLAN_BAD_SCORE: u64 = 5
+priv const PLAN_CANCELLED: u64 = 6
+
+// Exact set of state keys. It grows, so a large budget never forgets a node.
+pub struct KeySet {
+    priv keys: Vec<u64> = []
+    priv used: u64 = 0
+    priv zero: bool = false
+}
+
+pub fn KeySet.reset(mut s: KeySet) {
+    for key in mut s.keys { key = 0 }
+    s.used = 0
+    s.zero = false
+}
+
+@overflow(wrap)
+priv fn key_slot(keys: [u64], key: u64) -> u64 {
+    let last = keys.len() - 1
+    let i = (key ^ (key >> 29)) & last
+    while keys[i] != 0 && keys[i] != key { i = (i + 1) & last }
+    i
+}
+
+pub fn KeySet.insert(mut s: KeySet, key: u64) -> bool {
+    if key == 0 {
+        if s.zero { return false }
+        s.zero = true
+        return true
+    }
+    if s.used * 2 >= s.keys.len() {
+        let size = std.num.max(s.keys.len() * 2, 1024)
+        let wide: Vec<u64> = Vec.with_capacity(size)
+        for _ in 0..size { wide.push(0) }
+        for i in 0..s.keys.len() {
+            let k = s.keys[i]
+            if k != 0 {
+                let j = key_slot(wide, k)
+                wide[j] = k
+            }
+        }
+        s.keys = wide
+    }
+    let i = key_slot(s.keys, key)
+    if s.keys[i] == key { return false }
+    s.keys[i] = key
+    s.used += 1
+    true
+}
+
+@derive(Copy)
+priv struct BeamCfg {
+    beam: u64
+    per_root: u64
+    max_depth: u64
+    node_cap: u64
+    leaf_top: u64
+    by_first: bool
+    step_prior: u64
+    narrowed: bool = false
+    roots: Mask = Mask {}
+}
+
+@derive(Copy)
+priv struct Judge {
+    net: bool = false
+    policy: bool = false
+    masks: bool = false
+    neural_beam: bool = false
+    width: u64 = 896
+    alpha: f32 = 1.0
+    win: f32 = 1.0
+    w: EvalWeights
+}
+
+@derive(Copy)
+priv struct PlanNode {
+    first: u64
+    link: u32
+}
+
+@derive(Copy)
+priv struct PlanLink {
+    parent: u32
+    action: u8
+}
+
+@derive(Copy)
+priv struct PlanKid {
+    parent: u32
+    action: u8
+    first: u8
+    score: f32
+}
+
+@derive(Copy)
+priv struct PlanLeaf {
+    first: u64
+    link: u32
+    done: bool
+    flip: bool
+    row: u32
+    value: f32
+    heur: f32
+}
+
+// Encoded rows waiting for the network, in evaluation order.
+@derive(std.Default)
+priv struct NetRows {
+    obs: Vec<u8> = []
+    masks: Vec<u8> = []
+    flips: Vec<bool> = []
+}
+
+@derive(std.Default)
+priv struct PlanOut {
+    leaves: Vec<PlanLeaf> = []
+    links: Vec<PlanLink> = []
+    rows: NetRows = NetRows {}
+    // One flag per level that scored at least one child.
+    levels: Vec<bool> = []
+    expanded: u64 = 0
+    evaluated: u64 = 0
+    fault: u64 = 0
+}
+
+priv struct Planner {
+    cur: Vec<Battle> = []
+    next: Vec<Battle> = []
+    tmp: Vec<Battle> = []
+    nodes: Vec<PlanNode> = []
+    kids: Vec<PlanKid> = []
+    kid_rows: NetRows = NetRows {}
+    seen: KeySet = KeySet {}
+    open: bool = true
+}
+
+@derive(Copy)
+priv struct SearchStats {
+    expanded: u64 = 0
+    evaluated: u64 = 0
+    eval_calls: u64 = 0
+    leaves: u64 = 0
+    lethal_nodes: u64 = 0
+    lethal_skipped: u64 = 0
+}
+
+priv fn has_key(keys: [u64], key: u64) -> bool {
+    for k in keys { if k == key { return true } }
+    false
+}
+
+priv fn f32_finite(x: f32) -> bool { std.f64.is_finite(x.to_f64()) }
+
+priv fn f32_nan() -> f32 {
+    let z: f64 = 0.0
+    (z / z).to_f32()
+}
+
+// Sorting this ascending gives descending scores, then ascending index.
+@overflow(wrap)
+priv fn rank_key(score: f32, i: u64) -> u64 {
+    let x = if score == 0.0 { 0.0 } else { score.to_f64() }
+    let bits = std.f64.to_bits(x) >> 29
+    let up = if (bits >> 34) != 0 { bits ^ 0x7ffffffff } else { bits | 0x400000000 }
+    ((0x7ffffffff - up) << 29) | i
+}
+
+priv fn heuristic_score(g: Battle, me: u64, j: Judge) -> f32 needs { TeacherHost } {
+    0.5 * TeacherHost.tanh(heuristic_battle(g, me, j.w) / j.w.scale)
+}
+
+priv fn push_row(g: Battle, me: u64, j: Judge, mut rows: NetRows) {
+    let mask = g.mask()
+    let obs: [u8; 1792] = [0; 1792]
+    let bits: [u8; 112] = [0; 112]
+    m1_encode_obs(g, mask, j.width, mut obs[0..j.width], j.masks, mut bits)
+    for b in obs[0..j.width] { rows.obs.push(b) }
+    if j.masks { for b in bits { rows.masks.push(b) } }
+    rows.flips.push(decide(g) != me)
+}
+
+priv fn NetRows.clear(mut r: NetRows) {
+    r.obs.clear()
+    r.masks.clear()
+    r.flips.clear()
+}
+
+// One host call. Values are returned from the perspective of the searcher.
+priv fn ask_values(j: Judge, rows: NetRows, mut values: Vec<f32>) -> u64 needs { TeacherHost } {
+    let n = rows.flips.len()
+    values.clear()
+    if n == 0 { return PLAN_OK }
+    let nan = f32_nan()
+    for _ in 0..n { values.push(nan) }
+    let logits: Vec<f32> = []
+    if j.policy { for _ in 0..n * 112 { logits.push(0.0) } }
+    if TeacherHost.predict(rows.obs, rows.masks, n, mut values, mut logits) == 0 { return PLAN_CANCELLED }
+    for i in 0..n {
+        if !f32_finite(values[i]) { return PLAN_BAD_VALUE }
+        if rows.flips[i] { values[i] = -values[i] }
+    }
+    PLAN_OK
+}
+
+priv fn ask_policy(j: Judge, rows: NetRows, mut logits: Vec<f32>) -> u64 needs { TeacherHost } {
+    let n = rows.flips.len()
+    logits.clear()
+    if n == 0 { return PLAN_OK }
+    let values: Vec<f32> = []
+    for _ in 0..n { values.push(0.0) }
+    let nan = f32_nan()
+    for _ in 0..n * 112 { logits.push(nan) }
+    if TeacherHost.predict(rows.obs, rows.masks, n, mut values, mut logits) == 0 { return PLAN_CANCELLED }
+    for x in logits { if !f32_finite(x) { return PLAN_BAD_LOGIT } }
+    PLAN_OK
+}
+
+priv fn blend(j: Judge, net: f32, heur: f32) -> f32 { j.alpha * net + (1.0 - j.alpha) * heur }
+
+// Highest logits first with ties in action order, END_TURN always retained.
+priv fn prior_actions(logits: [f32], acts: [u64], k: u64, mut out: Vec<u64>) {
+    let order: Vec<u64> = []
+    for i in 0..acts.len() { order.push(rank_key(logits[acts[i]], i)) }
+    order.sort()
+    out.clear()
+    let end = false
+    for i in 0..std.num.min(k, order.len()) {
+        let a = acts[order[i] & 127]
+        if a == 0 { end = true }
+        out.push(a)
+    }
+    if !end && !acts.is_empty() && acts[0] == 0 { out.push(0) }
+}
+
+priv fn Planner.start(mut p: Planner, root: Battle, mut out: PlanOut) {
+    ensure_battle_slots(mut p.cur, 0)
+    ensure_battle_slots(mut p.tmp, 0)
+    copy_battle_search(root, mut p.cur[0], true)
+    p.nodes.clear()
+    p.nodes.push(PlanNode { first: NO_MOVE, link: 0 })
+    p.kids.clear()
+    p.kid_rows.clear()
+    p.seen.reset()
+    p.open = true
+    out.links.push(PlanLink { parent: 0, action: 0 })
+}
+
+priv fn add_leaf(g: Battle, me: u64, first: u64, link: u32, cfg: BeamCfg, j: Judge, mut out: PlanOut) needs { TeacherHost } {
+    let leaf = PlanLeaf { first, link, done: g.winner != 2, flip: false, row: 0, value: 0.0, heur: 0.0 }
+    if leaf.done {
+        leaf.value = if g.winner == me { j.win } else { -j.win }
+    } else {
+        if !j.net || j.alpha < 1.0 || (cfg.leaf_top != 0 && !j.neural_beam) { leaf.heur = heuristic_score(g, me, j) }
+        leaf.value = leaf.heur
+        if j.net {
+            leaf.row = out.rows.flips.len().to_u32()
+            push_row(g, me, j, mut out.rows)
+        }
+    }
+    out.leaves.push(leaf)
+}
+
+@overflow(wrap)
+priv fn child_mark(g: Battle, first: u64) -> u64 { state_key(g) ^ (first * 0x9e3779b9) }
+
+// offsets[i] is one plus the row of node i in logits, or zero without a prior.
+priv fn Planner.expand(
+    mut p: Planner, me: u64, cfg: BeamCfg, j: Judge, forbidden: [u64],
+    offsets: [u64], logits: [f32], mut out: PlanOut,
+) needs { TeacherHost } {
+    p.kids.clear()
+    p.kid_rows.clear()
+    let acts: Vec<u64> = []
+    let ranked: Vec<u64> = []
+    for ni in 0..p.nodes.len() {
+        let node = p.nodes[ni]
+        let mask = p.cur[ni].mask()
+        acts.clear()
+        for a in 0..112 { if mask.contains(a) { acts.push(a) } }
+        if acts.is_empty() {
+            out.fault = PLAN_NO_LEGAL
+            return
+        }
+        if ni < offsets.len() && offsets[ni] != 0 {
+            let at = (offsets[ni] - 1) * 112
+            prior_actions(logits[at..at + 112], acts, cfg.step_prior, mut ranked)
+            acts.clear()
+            for a in ranked { acts.push(a) }
+        }
+        for a in acts {
+            let root = node.first == NO_MOVE
+            if root && cfg.narrowed && !cfg.roots.contains(a) { continue }
+            out.expanded += 1
+            copy_battle_search(p.cur[ni], mut p.tmp[0], true)
+            apply_legal(mut p.tmp[0], a)
+            let first = if root { a } else { node.first }
+            if !forbidden.is_empty() && has_key(forbidden, public_key(p.tmp[0], me)) { continue }
+            if search_done(p.tmp[0], me) {
+                out.links.push(PlanLink { parent: node.link, action: a.to_u8() })
+                add_leaf(p.tmp[0], me, first, (out.links.len() - 1).to_u32(), cfg, j, mut out)
+                continue
+            }
+            if !p.seen.insert(child_mark(p.tmp[0], first)) { continue }
+            let kid = PlanKid { parent: ni.to_u32(), action: a.to_u8(), first: first.to_u8(), score: 0.0 }
+            if !j.neural_beam || j.alpha < 1.0 { kid.score = heuristic_score(p.tmp[0], me, j) }
+            if j.neural_beam { push_row(p.tmp[0], me, j, mut p.kid_rows) }
+            p.kids.push(kid)
+        }
+    }
+    if p.kids.is_empty() || out.expanded >= cfg.node_cap { p.open = false }
+    out.levels.push(!p.kids.is_empty())
+    out.evaluated += p.kids.len()
+}
+
+// Resolve END_TURN from an unfinished position. A prompt has no such move
+// and is scored where it stands.
+priv fn close_position(mut g: Battle, me: u64, first: u64, link: u32, cfg: BeamCfg, j: Judge, mut out: PlanOut) needs { TeacherHost } {
+    let mask = g.mask()
+    if mask.lo == 0 && mask.hi == 0 {
+        out.fault = PLAN_NO_LEGAL
+        return
+    }
+    let head = first
+    let tail = link
+    if mask.contains(0) {
+        apply_legal(mut g, 0)
+        if head == NO_MOVE { head = 0 }
+        out.links.push(PlanLink { parent: link, action: 0 })
+        tail = (out.links.len() - 1).to_u32()
+    }
+    if head != NO_MOVE { add_leaf(g, me, head, tail, cfg, j, mut out) }
+}
+
+priv fn Planner.advance(mut p: Planner, me: u64, cfg: BeamCfg, j: Judge, mut out: PlanOut) needs { TeacherHost } {
+    if !p.open {
+        for i in 0..p.kids.len() {
+            let k = p.kids[i]
+            let from = p.nodes[k.parent.to_u64()]
+            copy_battle_search(p.cur[k.parent.to_u64()], mut p.tmp[0], true)
+            apply_legal(mut p.tmp[0], k.action.to_u64())
+            out.links.push(PlanLink { parent: from.link, action: k.action })
+            let link = (out.links.len() - 1).to_u32()
+            close_position(mut p.tmp[0], me, k.first.to_u64(), link, cfg, j, mut out)
+            if out.fault != 0 { return }
+        }
+        p.nodes.clear()
+        return
+    }
+    let order: Vec<u64> = Vec.with_capacity(p.kids.len())
+    let keep: Vec<bool> = Vec.with_capacity(p.kids.len())
+    for i in 0..p.kids.len() {
+        order.push(rank_key(p.kids[i].score, i))
+        keep.push(false)
+    }
+    order.sort()
+    let per: [u64; 112] = [0; 112]
+    let roots: u64 = 0
+    let kept: u64 = 0
+    for key in order {
+        let i = key & 0x1fffffff
+        let f = p.kids[i].first.to_u64()
+        if per[f] == 0 && cfg.per_root > 0 { roots += 1 }
+        if per[f] < cfg.per_root {
+            per[f] += 1
+            keep[i] = true
+            kept += 1
+        }
+    }
+    let room = std.num.max(cfg.beam, if cfg.per_root == 0 { 0 } else if roots > 1000000 / cfg.per_root { 1000000 } else { roots * cfg.per_root })
+    for key in order {
+        if kept >= room { break }
+        let i = key & 0x1fffffff
+        if !keep[i] {
+            keep[i] = true
+            kept += 1
+        }
+    }
+    let nodes: Vec<PlanNode> = Vec.with_capacity(kept)
+    for i in 0..p.kids.len() {
+        if !keep[i] { continue }
+        let k = p.kids[i]
+        let at = nodes.len()
+        ensure_battle_slots(mut p.next, at)
+        copy_battle_search(p.cur[k.parent.to_u64()], mut p.next[at], true)
+        apply_legal(mut p.next[at], k.action.to_u64())
+        out.links.push(PlanLink { parent: p.nodes[k.parent.to_u64()].link, action: k.action })
+        nodes.push(PlanNode { first: k.first.to_u64(), link: (out.links.len() - 1).to_u32() })
+    }
+    p.nodes = nodes
+    let old = std.mem.take(mut p.cur)
+    p.cur = std.mem.take(mut p.next)
+    p.next = old
+}
+
+priv fn Planner.finish(mut p: Planner, me: u64, cfg: BeamCfg, j: Judge, mut out: PlanOut) needs { TeacherHost } {
+    for i in 0..p.nodes.len() {
+        let n = p.nodes[i]
+        close_position(mut p.cur[i], me, n.first, n.link, cfg, j, mut out)
+        if out.fault != 0 { return }
+    }
+    p.nodes.clear()
+}
+
+// A complete search whose levels need no network.
+priv fn Planner.run(mut p: Planner, root: Battle, me: u64, cfg: BeamCfg, j: Judge, forbidden: [u64]) -> PlanOut needs { TeacherHost } {
+    let out = PlanOut {}
+    p.start(root, mut out)
+    for _ in 0..cfg.max_depth {
+        if !p.open || p.nodes.is_empty() { break }
+        p.expand(me, cfg, j, forbidden, [], [], mut out)
+        if out.fault != 0 { return out }
+        p.advance(me, cfg, j, mut out)
+        if out.fault != 0 { return out }
+    }
+    p.finish(me, cfg, j, mut out)
+    out
+}
+
+// Levels that query the network advance together, one request per level.
+priv fn plan_lockstep(
+    roots: [Battle], me: u64, cfg: BeamCfg, j: Judge, forbidden: [u64], mut stats: SearchStats, mut outs: Vec<PlanOut>,
+) -> u64 needs { TeacherHost } {
+    let ps: Vec<Planner> = []
+    for i in 0..roots.len() {
+        let p = Planner {}
+        let out = PlanOut {}
+        p.start(roots[i], mut out)
+        ps.push(p)
+        outs.push(out)
+    }
+    let logits: Vec<f32> = []
+    let values: Vec<f32> = []
+    for _ in 0..cfg.max_depth {
+        let active: Vec<u64> = []
+        for i in 0..ps.len() { if ps[i].open && !ps[i].nodes.is_empty() { active.push(i) } }
+        if active.is_empty() { break }
+        let rows = NetRows {}
+        let offsets: Vec<Vec<u64>> = []
+        for i in active {
+            let at: Vec<u64> = []
+            for n in 0..ps[i].nodes.len() {
+                let row: u64 = 0
+                if cfg.step_prior != 0 && j.policy {
+                    let m = ps[i].cur[n].mask()
+                    let c: u64 = 0
+                    for a in 0..112 { if m.contains(a) { c += 1 } }
+                    if c > cfg.step_prior {
+                        push_row(ps[i].cur[n], me, j, mut rows)
+                        row = rows.flips.len()
+                    }
+                }
+                at.push(row)
+            }
+            offsets.push(at)
+        }
+        let bad = ask_policy(j, rows, mut logits)
+        if bad != 0 { return bad }
+        rows.clear()
+        for k in 0..active.len() {
+            let i = active[k]
+            ps[i].expand(me, cfg, j, forbidden, offsets[k], logits, mut outs[i])
+            if outs[i].fault != 0 { return outs[i].fault }
+            if j.neural_beam {
+                for b in ps[i].kid_rows.obs { rows.obs.push(b) }
+                for b in ps[i].kid_rows.masks { rows.masks.push(b) }
+                for f in ps[i].kid_rows.flips { rows.flips.push(f) }
+            }
+        }
+        if j.neural_beam {
+            let failed = ask_values(j, rows, mut values)
+            if failed != 0 { return failed }
+        }
+        let at: u64 = 0
+        for i in active {
+            if j.neural_beam {
+                for k in 0..ps[i].kids.len() {
+                    ps[i].kids[k].score = blend(j, values[at], ps[i].kids[k].score)
+                    at += 1
+                }
+            }
+            ps[i].advance(me, cfg, j, mut outs[i])
+            if outs[i].fault != 0 { return outs[i].fault }
+        }
+    }
+    for i in 0..ps.len() {
+        ps[i].finish(me, cfg, j, mut outs[i])
+        if outs[i].fault != 0 { return outs[i].fault }
+    }
+    PLAN_OK
+}
+
+// Network values of the leaves still marked in keep. Rows were encoded when
+// each leaf was reached.
+priv fn score_leaves(j: Judge, mut outs: Vec<PlanOut>, keep: Vec<Vec<bool>>, mut stats: SearchStats) -> u64 needs { TeacherHost } {
+    let rows = NetRows {}
+    let count: u64 = 0
+    for i in 0..outs.len() {
+        for k in 0..outs[i].leaves.len() {
+            let l = outs[i].leaves[k]
+            if l.done || !keep[i][k] { continue }
+            count += 1
+            if !j.net { continue }
+            let r = l.row.to_u64()
+            for b in outs[i].rows.obs[r * j.width..(r + 1) * j.width] { rows.obs.push(b) }
+            if j.masks { for b in outs[i].rows.masks[r * 112..(r + 1) * 112] { rows.masks.push(b) } }
+            rows.flips.push(outs[i].rows.flips[r])
+        }
+    }
+    if count == 0 { return PLAN_OK }
+    stats.evaluated += count
+    stats.eval_calls += 1
+    if !j.net { return PLAN_OK }
+    let values: Vec<f32> = []
+    let bad = ask_values(j, rows, mut values)
+    if bad != 0 { return bad }
+    let at: u64 = 0
+    for i in 0..outs.len() {
+        for k in 0..outs[i].leaves.len() {
+            if outs[i].leaves[k].done || !keep[i][k] { continue }
+            outs[i].leaves[k].value = blend(j, values[at], outs[i].leaves[k].heur)
+            at += 1
+        }
+    }
+    PLAN_OK
+}
+
+priv fn plan_many(
+    roots: [Battle], me: u64, cfg: BeamCfg, j: Judge, forbidden: [u64], threads: u64,
+    mut p: Planner, mut stats: SearchStats, mut outs: Vec<PlanOut>,
+) -> u64 needs { TeacherHost, std.tasks.Tasks } {
+    outs.clear()
+    if roots.is_empty() { return PLAN_OK }
+    if j.net && (j.neural_beam || (cfg.step_prior != 0 && j.policy)) {
+        let bad = plan_lockstep(roots, me, cfg, j, forbidden, mut stats, mut outs)
+        if bad != 0 { return bad }
+    } else if threads > 1 && roots.len() > 1 {
+        let jobs = std.num.min(threads, roots.len())
+        let ids: Vec<u64> = []
+        for i in 0..jobs { ids.push(i) }
+        let parts: Vec<Vec<PlanOut>> = std.tasks.par_map_dynamic(ids, 1, { id =>
+            let worker = Planner {}
+            let part: Vec<PlanOut> = []
+            let i = id
+            while i < roots.len() {
+                part.push(worker.run(roots[i], me, cfg, j, forbidden))
+                i += jobs
+            }
+            part
+        })
+        for i in 0..roots.len() { outs.push(std.mem.take(mut parts[i % jobs][i / jobs])) }
+    } else {
+        for i in 0..roots.len() { outs.push(p.run(roots[i], me, cfg, j, forbidden)) }
+    }
+    let deepest: u64 = 0
+    for i in 0..outs.len() {
+        if outs[i].fault != 0 { return outs[i].fault }
+        stats.expanded += outs[i].expanded
+        stats.evaluated += outs[i].evaluated
+        stats.leaves += outs[i].leaves.len()
+        deepest = std.num.max(deepest, outs[i].levels.len())
+    }
+    for d in 0..deepest {
+        let used = for i in 0..outs.len() {
+            if d < outs[i].levels.len() && outs[i].levels[d] { break true }
+        } else { false }
+        if used { stats.eval_calls += 1 }
+    }
+    let keep: Vec<Vec<bool>> = []
+    for i in 0..outs.len() {
+        let row: Vec<bool> = []
+        for _ in 0..outs[i].leaves.len() { row.push(true) }
+        keep.push(row)
+    }
+    if cfg.leaf_top > 0 {
+        if j.neural_beam {
+            let bad = score_leaves(j, mut outs, keep, mut stats)
+            if bad != 0 { return bad }
+        } else {
+            let plain = Judge { net: false, w: j.w }
+            let _ = score_leaves(plain, mut outs, keep, mut stats)
+        }
+        for i in 0..outs.len() {
+            let order: Vec<u64> = []
+            for k in 0..outs[i].leaves.len() {
+                if outs[i].leaves[k].done { continue }
+                order.push(rank_key(outs[i].leaves[k].value, k))
+                keep[i][k] = false
+            }
+            order.sort()
+            let used: [u64; 112] = [0; 112]
+            for key in order {
+                let k = key & 0x1fffffff
+                let group = if cfg.by_first { outs[i].leaves[k].first } else { 0 }
+                if used[group] < cfg.leaf_top {
+                    used[group] += 1
+                    keep[i][k] = true
+                }
+            }
+        }
+    }
+    let bad = score_leaves(j, mut outs, keep, mut stats)
+    if bad != 0 { return bad }
+    if cfg.leaf_top > 0 {
+        for i in 0..outs.len() {
+            let left: Vec<PlanLeaf> = []
+            for k in 0..outs[i].leaves.len() { if keep[i][k] { left.push(outs[i].leaves[k]) } }
+            outs[i].leaves = left
+        }
+    }
+    PLAN_OK
+}
+
+priv fn leaf_line(out: PlanOut, link: u32) -> Vec<u64> {
+    let back: Vec<u64> = []
+    let at = link.to_u64()
+    while at != 0 {
+        back.push(out.links[at].action.to_u64())
+        at = out.links[at].parent.to_u64()
+    }
+    let line: Vec<u64> = Vec.with_capacity(back.len())
+    let i = back.len()
+    while i > 0 {
+        i -= 1
+        line.push(back[i])
+    }
+    line
+}

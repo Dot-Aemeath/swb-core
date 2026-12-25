@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FILE = ROOT.parent / "swb-core/data/bundle.json"
-DIGEST = "8f297f859f1ab89114630ee6d5746dda75c7c5a6c74ab6dece2aab9a17a7b4d6"
+DIGEST = "a372c97164217b5577b92cc7c23d520670ed5a216eb39fe866add247d53b74b4"
 BITS = dict(zip("疾驰 突进 守护 必杀 潜行 吸血 屏障 威慑 灵气".split(), range(9)))
 BITS.update({"毁灭": 3, "虹吸": 5})
 
@@ -18,14 +18,16 @@ if hashlib.sha256(RAW).hexdigest() != DIGEST:
 if PROFILE == "winterfest":
     if OUTPUT == ROOT:
         raise ValueError("A separate SWB_GENERATED directory is required for Winterfest")
-    from expansion import apply
-    reference = json.loads(RAW)
-    ids = [card["card_id"] for card in reference["cards"]]
-    current = apply(reference)
-    if [card["card_id"] for card in current["cards"][:len(ids)]] != ids:
-        raise ValueError("The expansion changed an existing vocabulary index")
-    RAW = json.dumps(current, ensure_ascii=False, separators=(",",":")).encode()
-    DIGEST = hashlib.sha256(RAW).hexdigest()
+    archive = FILE.parent / "archive" / "bundle-982.json"
+    if archive.is_file():
+        from expansion import apply
+        reference = json.loads(archive.read_bytes())
+        ids = [card["card_id"] for card in reference["cards"]]
+        current = apply(reference)
+        if [card["card_id"] for card in current["cards"][:len(ids)]] != ids:
+            raise ValueError("The expansion changed an existing vocabulary index")
+        RAW = json.dumps(current, ensure_ascii=False, separators=(",", ":")).encode()
+        DIGEST = hashlib.sha256(RAW).hexdigest()
 elif PROFILE != "reference":
     raise ValueError(f"Unknown ruleset {PROFILE}")
 
@@ -56,6 +58,6 @@ if __name__ == "__main__":
     OUTPUT.mkdir(exist_ok=True, parents=True)
     if OUTPUT != ROOT:
         (OUTPUT / "bundle.json").write_bytes(RAW)
-        (OUTPUT / "bundle.sha256").write_text(DIGEST+"  bundle.json\n")
+        (OUTPUT / "bundle.sha256").write_text(DIGEST+"  bundle.json\n", newline="\n")
     (OUTPUT / "printed.blood").write_text("\n".join(lines), encoding="utf8", newline="\n")
     print(len(cards), "keyword-only followers")

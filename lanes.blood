@@ -243,8 +243,7 @@ priv fn reset_player_in_place(mut p:Player,seat:u64,first:u64,left:u64) {
     p.history.reveals=0
     p.history.nreturns=0
     p.history.before_transform=[0;9]
-    p.history.links=HandLinks {}
-    p.history.fusion_links=0
+    clear_links(mut p.history.links)
     p.history.ndiscounts=0
     p.history.draw_group=0
     p.history.activation_count=0
@@ -338,6 +337,7 @@ priv fn reset_lane_in_place(mut l:Lane,seed:u64) {
     l.state.winner=2
     l.state.phase=0
     l.state.alternate_start=0
+    l.state.invoked_end_turn=0
     l.state.strike=AttackFrame {}
     l.state.played=Notice {}
     l.state.request=Request {}
@@ -368,12 +368,15 @@ priv fn reset_lane_in_place(mut l:Lane,seed:u64) {
     l.state.flow.defer_events=0
     l.state.flow.activating=0
     l.state.flow.suspended=0
+    l.state.flow.held=0
+    l.state.flow.postponed=0
     l.state.flow.accounting=0
     l.state.flow.awaiting_dispatch=0
     l.state.flow.stored=0
     l.state.flow.hold_entry=0
     l.state.flow.turn_deferral=0
     l.state.flow.prior_departure=0
+    l.state.flow.departures=0
     l.state.flow.holding=0
     l.state.flow.running=0
     l.state.flow.steps=0
@@ -525,6 +528,41 @@ pub fn entities(ls: [Lane], mut ids: [u64]) -> u32 {
     for s in 0..2 {
         for j in 0..ls[0].state.players[s].count {
             ids[s*5+j]=ls[0].state.players[s].board[j].entity.to_u64()
+        }
+    }
+    1
+}
+
+// Table-visible state for hosts: turn, winner, phase and per seat the
+// extra PP flags, five board rows and five faith rows.
+@export("swb_table")
+pub fn table_state(ls: [Lane], mut out: [u64]) -> u32 {
+    if ls.len()!=1 || out.len()!=97 { return 0 }
+    for x in mut out { x=0 }
+    let g: view Battle=ls[0].state
+    out[0]=g.turn
+    out[1]=g.winner
+    out[2]=g.phase
+    for s in 0..2 {
+        let base=3+47*s
+        let p: view Player=g.players[s]
+        out[base]=bit_if(p.pending!=0,1)
+        out[base+1]=bit_if(p.pending!=0 || p.paid!=0,1)
+        for j in 0..p.count {
+            let k=base+2+5*j
+            out[k]=p.board[j].entity.to_u64()
+            out[k+1]=p.board[j].id
+            out[k+2]=p.perm[j].amulet.to_u64()
+            out[k+3]=p.perm[j].earth.to_u64()
+            out[k+4]=p.perm[j].clues.to_u64()
+        }
+        for j in 0..std.num.min(p.nleader,5) {
+            let k=base+27+4*j
+            if p.leader[j].faith==0 { continue }
+            out[k]=p.leader[j].faith.to_u64()
+            out[k+1]=p.leader[j].cid.to_u64()
+            out[k+2]=p.leader[j].entity.to_u64()
+            out[k+3]=p.leader[j].progress.to_u64()
         }
     }
     1

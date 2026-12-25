@@ -8443,8 +8443,780 @@
     ]
   },
   {
+    "id": 11101110,
+    "name": "快递迷你哥布林法师",
+    "class_id": 0,
+    "collectible": true,
+    "triggers": [
+      "last_words"
+    ]
+  },
+  {
+    "id": 11101310,
+    "name": "护卫任务",
+    "class_id": 0,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11102110,
+    "name": "慈善炽天使·洛索",
+    "class_id": 0,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11102310,
+    "name": "丘比特的一击",
+    "class_id": 0,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11103110,
+    "name": "超可爱圣诞老人·菲娜",
+    "class_id": 0,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve",
+      "enhance_5"
+    ]
+  },
+  {
+    "id": 11103310,
+    "name": "怠惰的偷吃",
+    "class_id": 0,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11104110,
+    "name": "奇境庆典·爱丽丝",
+    "class_id": 0,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11104120,
+    "name": "慈怜的祝福·加百列",
+    "class_id": 0,
+    "collectible": true,
+    "triggers": [
+      "listen"
+    ]
+  },
+  {
+    "id": 11111110,
+    "name": "盛装精灵",
+    "class_id": 1,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11111120,
+    "name": "华丽树精",
+    "class_id": 1,
+    "collectible": true,
+    "triggers": [
+      "last_words"
+    ]
+  },
+  {
+    "id": 11111310,
+    "name": "鳞粉散布",
+    "class_id": 1,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11112110,
+    "name": "隆冬小叶人",
+    "class_id": 1,
+    "collectible": true,
+    "triggers": [
+      "fanfare"
+    ]
+  },
+  {
+    "id": 11112120,
+    "name": "驯鹿淑女",
+    "class_id": 1,
+    "collectible": true,
+    "triggers": [
+      "enhance_2"
+    ]
+  },
+  {
+    "id": 11112310,
+    "name": "流转的教诲",
+    "class_id": 1,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11113110,
+    "name": "冰晶光晕·莉莉",
+    "class_id": 1,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve",
+      "listen"
+    ]
+  },
+  {
+    "id": 11113310,
+    "name": "圣树彩饰",
+    "class_id": 1,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11114110,
+    "name": "彩灯工匠·蕾妮",
+    "class_id": 1,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve",
+      "super_evolve"
+    ]
+  },
+  {
+    "id": 11114120,
+    "name": "美丽女王·皮雅希",
+    "class_id": 1,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "listen"
+    ]
+  },
+  {
+    "id": 11121110,
+    "name": "捐赠盗贼",
+    "class_id": 2,
+    "collectible": true,
+    "triggers": [
+      "fanfare"
+    ]
+  },
+  {
+    "id": 11121120,
+    "name": "馈赠武斗家",
+    "class_id": 2,
+    "collectible": true,
+    "triggers": [
+      "fanfare"
+    ]
+  },
+  {
+    "id": 11121310,
+    "name": "武具鉴定",
+    "class_id": 2,
+    "collectible": true,
+    "triggers": [
+      "play",
+      "enhance_2"
+    ]
+  },
+  {
+    "id": 11122110,
+    "name": "浮游斥候",
+    "class_id": 2,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "enhance_3"
+    ]
+  },
+  {
+    "id": 11122120,
+    "name": "暴雪剑士·路西乌斯",
+    "class_id": 2,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "listen",
+      "enhance_7"
+    ]
+  },
+  {
+    "id": 11122310,
+    "name": "悄然潜入",
+    "class_id": 2,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11123110,
+    "name": "银界烈火·汀娜",
+    "class_id": 2,
+    "collectible": true,
+    "triggers": [
+      "enhance_4",
+      "enhance_6"
+    ]
+  },
+  {
+    "id": 11123310,
+    "name": "莫妮卡的试吃",
+    "class_id": 2,
+    "collectible": true,
+    "triggers": [
+      "play",
+      "enhance_3",
+      "enhance_5"
+    ]
+  },
+  {
+    "id": 11124110,
+    "name": "霜天迅雷·阿尔贝尔",
+    "class_id": 2,
+    "collectible": true,
+    "triggers": [
+      "enhance_9"
+    ]
+  },
+  {
+    "id": 11124120,
+    "name": "暮光礼物·莉夏&奈诺",
+    "class_id": 2,
+    "collectible": true,
+    "triggers": [
+      "evolve",
+      "enhance_4"
+    ]
+  },
+  {
+    "id": 11131110,
+    "name": "驭灵师",
+    "class_id": 3,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "last_words"
+    ]
+  },
+  {
+    "id": 11131120,
+    "name": "雪像魔女",
+    "class_id": 3,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "turn_end",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11131310,
+    "name": "幻影强袭",
+    "class_id": 3,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11132110,
+    "name": "荣光女巫",
+    "class_id": 3,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "super_evolve"
+    ]
+  },
+  {
+    "id": 11132120,
+    "name": "寒空的魔法猫头鹰",
+    "class_id": 3,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11132310,
+    "name": "海上漫步",
+    "class_id": 3,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11133110,
+    "name": "星跃公主·梅薇",
+    "class_id": 3,
+    "collectible": true,
+    "triggers": [
+      "last_words",
+      "super_evolve"
+    ]
+  },
+  {
+    "id": 11133310,
+    "name": "绵雪的引导",
+    "class_id": 3,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11134110,
+    "name": "毁灭祭典·芭赛特",
+    "class_id": 3,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11134120,
+    "name": "极夜的轨迹·桃乐丝",
+    "class_id": 3,
+    "collectible": true,
+    "triggers": [
+      "fanfare"
+    ]
+  },
+  {
+    "id": 11141110,
+    "name": "冰霜巨龙",
+    "class_id": 4,
+    "collectible": true,
+    "triggers": [
+      "fanfare"
+    ]
+  },
+  {
+    "id": 11141120,
+    "name": "海底人鱼",
+    "class_id": 4,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11141310,
+    "name": "沉睡的逆鳞",
+    "class_id": 4,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11142110,
+    "name": "龙饰工匠",
+    "class_id": 4,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11142120,
+    "name": "冬空观测者·杰鲁",
+    "class_id": 4,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11142310,
+    "name": "大着陆",
+    "class_id": 4,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11143110,
+    "name": "冬空骑手·叶花",
+    "class_id": 4,
+    "collectible": true,
+    "triggers": [
+      "fanfare"
+    ]
+  },
+  {
+    "id": 11143310,
+    "name": "羁绊的赠礼",
+    "class_id": 4,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11144110,
+    "name": "传说的凤凰·小凤",
+    "class_id": 4,
+    "collectible": true,
+    "triggers": [
+      "fanfare"
+    ]
+  },
+  {
+    "id": 11144120,
+    "name": "银冰庆典·菲琳",
+    "class_id": 4,
+    "collectible": true,
+    "triggers": [
+      "activate",
+      "fanfare",
+      "evolve",
+      "crystallize_2"
+    ]
+  },
+  {
+    "id": 11151110,
+    "name": "雪球恶童",
+    "class_id": 5,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "last_words"
+    ]
+  },
+  {
+    "id": 11151120,
+    "name": "冰洞怪物",
+    "class_id": 5,
+    "collectible": true,
+    "triggers": [
+      "fanfare"
+    ]
+  },
+  {
+    "id": 11151310,
+    "name": "附魂之剑",
+    "class_id": 5,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11152110,
+    "name": "欲望蜘蛛",
+    "class_id": 5,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11152120,
+    "name": "见习圣诞老人·阿尔米娜",
+    "class_id": 5,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11152310,
+    "name": "怪物的复活",
+    "class_id": 5,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11153110,
+    "name": "祈愿双子·尼尔姆&海芙",
+    "class_id": 5,
+    "collectible": true,
+    "triggers": [
+      "attack"
+    ]
+  },
+  {
+    "id": 11153310,
+    "name": "守卫犬的雪上嬉戏",
+    "class_id": 5,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11154110,
+    "name": "月夜吸血公主·斑比",
+    "class_id": 5,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve",
+      "super_evolve"
+    ]
+  },
+  {
+    "id": 11154120,
+    "name": "圣夜狱焰·凯尔贝洛斯",
+    "class_id": 5,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11161110,
+    "name": "雪上疾驰者",
+    "class_id": 6,
+    "collectible": true,
+    "triggers": [
+      "fanfare"
+    ]
+  },
+  {
+    "id": 11161120,
+    "name": "辉光驯鹿",
+    "class_id": 6,
+    "collectible": true,
+    "triggers": [
+      "enhance_6"
+    ]
+  },
+  {
+    "id": 11161310,
+    "name": "圣泉恩惠",
+    "class_id": 6,
+    "collectible": true,
+    "triggers": [
+      "play",
+      "enhance_3"
+    ]
+  },
+  {
+    "id": 11162110,
+    "name": "创造商人",
+    "class_id": 6,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "listen"
+    ]
+  },
+  {
+    "id": 11162120,
+    "name": "圣锤僧侣",
+    "class_id": 6,
+    "collectible": true,
+    "triggers": [
+      "fanfare"
+    ]
+  },
+  {
+    "id": 11162310,
+    "name": "从天而降的天谴",
+    "class_id": 6,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11163110,
+    "name": "祝宴舞者·独角子",
+    "class_id": 6,
+    "collectible": true,
+    "triggers": [
+      "turn_end",
+      "enhance_6"
+    ]
+  },
+  {
+    "id": 11163310,
+    "name": "淑女的烘焙",
+    "class_id": 6,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11164110,
+    "name": "圣冬的祈祷·耶拉",
+    "class_id": 6,
+    "collectible": true,
+    "triggers": [
+      "evolve",
+      "super_evolve"
+    ]
+  },
+  {
+    "id": 11164120,
+    "name": "白雪之翼·埃忒耳",
+    "class_id": 6,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11171110,
+    "name": "庆典小狗狗",
+    "class_id": 7,
+    "collectible": true,
+    "triggers": [
+      "fanfare"
+    ]
+  },
+  {
+    "id": 11171120,
+    "name": "休息的机械士",
+    "class_id": 7,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11171310,
+    "name": "威胁的发掘",
+    "class_id": 7,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11172110,
+    "name": "冰块人偶师",
+    "class_id": 7,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "evolve"
+    ]
+  },
+  {
+    "id": 11172120,
+    "name": "奉献·贾丝珀",
+    "class_id": 7,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "super_evolve"
+    ]
+  },
+  {
+    "id": 11172310,
+    "name": "人偶增产",
+    "class_id": 7,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11173110,
+    "name": "欢愉接续者·拉姿莉",
+    "class_id": 7,
+    "collectible": true,
+    "triggers": [
+      "enhance_4",
+      "enhance_10"
+    ]
+  },
+  {
+    "id": 11173310,
+    "name": "天真无邪的购物",
+    "class_id": 7,
+    "collectible": true,
+    "triggers": [
+      "play"
+    ]
+  },
+  {
+    "id": 11174110,
+    "name": "凛冬之心·奥契丝&枷薇",
+    "class_id": 7,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "super_evolve"
+    ]
+  },
+  {
+    "id": 11174120,
+    "name": "静寂召来者·薇姿雅",
+    "class_id": 7,
+    "collectible": true,
+    "triggers": [
+      "fanfare",
+      "turn_end",
+      "last_words"
+    ]
+  },
+  {
     "id": 90001110,
     "name": "哥布林",
+    "class_id": 0,
+    "collectible": false,
+    "triggers": []
+  },
+  {
+    "id": 90001120,
+    "name": "冰雪雪人",
+    "class_id": 0,
+    "collectible": false,
+    "triggers": []
+  },
+  {
+    "id": 90001130,
+    "name": "雪人骑士",
+    "class_id": 0,
+    "collectible": false,
+    "triggers": []
+  },
+  {
+    "id": 90001140,
+    "name": "雪人狂战士",
     "class_id": 0,
     "collectible": false,
     "triggers": []
@@ -9030,6 +9802,15 @@
     "collectible": false,
     "triggers": [
       "play",
+      "listen"
+    ]
+  },
+  {
+    "id": 90064220,
+    "name": "耶拉的祈祷",
+    "class_id": 6,
+    "collectible": false,
+    "triggers": [
       "listen"
     ]
   },

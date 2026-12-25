@@ -12,7 +12,7 @@ test "definition lookup keeps numeric identity and paid versus printed cost" {
         assert text.p_play.to_u64()==entrypoint(cid,TR_PLAY)
         if c.collectible==1 { seen+=1 }
     }
-    assert BOOK.len()==983 && seen>0
+    assert BOOK.len()==1065 && seen>0
     assert book_index(12345)==0
 }
 

@@ -1,60 +1,84 @@
-# swb-core（`blood` 分支）
+# 🩸 swb-core (`blood` 分支)
 
-这是 `swb-core` 的独立 **Blood 语言实现分支**（Linux x86-64 / WSL2），与 Rust 版 `main` 分支分开维护。Blood 动态库不链接 Rust；如需与 Rust 参考实现做差分测试或从规则包重新生成规则表，可在并列目录检出 `main` 分支（`../swb-core`）。运行前请看[实测与限制](CHECKED.md)。
+![swb-core blood 分支，相对 Rust 版的速度倍率](assets/banner.svg)
 
-## 2026-12-24 移植进度
+`swb-core` 的独立 Blood 语言实现（Linux 与 Windows x86-64），编译为不依赖 Rust 运行时的原生动态库（`libswb.so` / `swb.dll`）与 C 头文件 `swb.h`。差分验证与规则表生成可选配合并列目录的 Rust `main` 分支（`../swb-core`）。
 
-详见 [RESULTS.md](RESULTS.md) 与 [CHECKED.md](CHECKED.md)。下文早期测试数字仅用于追溯历史。
+## 🩸 能力概览
 
-- 基础版 [supported.json](supported.json) 收录 982 个卡牌定义。星光冰雪节版在 out/winter 独立提供 1064 个定义。卡表覆盖和专项测试进度分开统计。
-- [战斗](battle.blood)支持起手 4 张、先后手换牌、额外 PP、正常出牌、进化、超进化、随从互击、攻击主战者、回合交接、牌库耗尽和胜负。已支持部分抽牌、生成、召唤、治疗、伤害和增益效果。[生成器](tools/compile_rules.py)只针对锁定的规则包，把选中的规则编译成 Blood 分支。构建后推演无需 Python 解释规则。
-- [攻击结算](combat.blood)区分攻击声明、交战时能力、双方伤害、摧毁、追加伤害、吸血与谢幕曲。按座位和入场序号跟踪原目标。额外攻击次数、临时增益和剩余屏障会影响后续动作。具体检查见[专项记录](COMBAT.md)。
-- [Python 环境](python/swb_native.py)提供 `Game`、`BatchEnv`、`new_game`、`describe_action`，以及供调试使用的 `summary`。后者和训练的 oracle 观察含私有信息。公开策略只使用当前玩家可见输入。支持 V2/V3/V4 观察、V4 未知字段和 NumPy 批量输出。
-- [多世界推演](worlds.blood)从公开场面和行动方已知信息构造搜索起点。`Game.search_worlds()` 对可用动作执行有限步随机推演并返回估值。该接口没有实现原版神经网络 M1 搜索。固定世界差分由 Rust 采样，双方使用相同的假设世界。另有独立测试检查改变隐藏手牌和牌序时公开搜索结果保持不变。
-- [公开斩杀搜索](search.blood)只读取行动者的手牌、双方场面、公开资源和剩余张数。未知抽牌占用手牌位置，不会成为可打出的牌。深度上限 32，默认最多展开 512 个动作。返回空结果表示预算或已知信息下未找到路线。
-- [套牌校验](deck.blood)使用全部 982 张卡的元数据。支持按职业、可收集性、同名最多三张和 40 张长度校验。[编辑器](draft.blood)支持显式卡池、添加、替换、移除和枚举候选。命令行只读取可信本地文件中的卡表字段。Python 加载器及代码生成器另核对原文件 SHA-256。
-- [动作掩码](action.blood)和[估值](eval.blood)也可以独立消费外部传入的局面字段。默认估值输出为 tanh 前的原始分数。全卡池差分中，出牌、融合、激活可用性和部分能力由 Rust 提供。独立 Blood 对战不调用这些 Rust 接口。
+- **完整卡池与规则**：支持 `v2.2.0` 规则包全部 1,064 张卡牌（其中 965 张可收集，含第 11 弹星光冰雪节）与完整对局流程——起手换牌、额外 PP、出牌、进化与超进化、战斗结算、护符、融合、信仰、奥义、徽记、持续效果、嵌套选择、变身、离场替代与胜负判定。规则在构建期编译为常量表，运行时无需 Python 解释。
+- **Python 兼容接口**：
+  - `python/swb_native.py`：提供与 Rust 版对齐的 `Game`、`BatchEnv`、`new_game`、`describe_action`、`scenario`、`live_position`、`live_view`，支持 V2 / V3 / V4 观察、V4 未知字段与批量防循环，可直接用于批量自博弈训练与评测。
+  - `python/swb_search.py`：提供搜索教师 `Teacher`（`act`、`analyze`，可接价值与策略网络）、自对弈 `play_match` 与 `generate`，以及基于公开信息的 M1 搜索（`m1_search_game`、`m1_search_batch`）。
+  - 单文件扩展 `swb_core.pyd` / `swb_core.so`：内含规则、数据与上述接口，可直接 `import swb_core`，供按该文件名加载引擎的程序使用。
+  - `python/swb_blood.py`：提供轻量套牌校验（`Catalog`）、单局重放（`replay`）与批量快速模拟（`battles`）。
+- **原生多世界与斩杀搜索**：基于当前行动方公开可见信息进行多世界采样、有限步推演与公开斩杀搜索（深度上限 32，默认最多展开 512 节点），不读取未公开手牌或牌库顺序。
+- **套牌校验与构筑编辑**：支持职业、可收集性、同名最多 3 张与 40 张长度校验，以及显式卡池下的增删改与候选枚举。
 
-## 运行
+## 💉 快速开始
 
-在 Linux / WSL2 的本仓库根目录执行（如使用独立工具链，可通过 `SWB_TOOLCHAIN` 指定目录，默认回退到 `~/swb-blood-local`）。构建产物默认输出到 `out/`（已加入 `.gitignore`）。重新构建需要 Blood 0.0.21 和 Clang 18；可选差分测试需要并列检出的 Rust `main` 分支（`../swb-core`）及本地 Cargo 缓存。
+### 环境要求
 
-```bash
-bash build.sh
-bash verify.sh
-```
+- Linux x86-64（含 WSL2）：Blood 0.0.21、Clang 18+、Python 3.10+
+- Windows x86-64：PowerShell 7、Blood 0.0.22、官方 LLVM（`winget install LLVM.LLVM`）、Python 3.12
+- 可选：并列检出的 `../swb-core` 与 Rust 工具链（仅用于重新生成规则表或双引擎差分验证）
 
-`verify.sh` 在终端打印本次差分与单核吞吐结果。要保存新的单核基准到临时目录，可执行以下命令（用实际可用的 CPU 编号替换 `4`）：
-
-```bash
-set -eo pipefail
-source ./env.sh
-dest=$(mktemp -d)
-taskset -c 4 bash verify.sh 2>&1 | tee "$dest/diff.log"
-(cd ../swb-core && cargo build --offline --locked --release --example workloads)
-for repeat in 1 2 3
-do
-    "$CARGO_TARGET_DIR/release/examples/workloads" ../swb-core/data/bundle.json 1
-done > "$dest/rust-workloads.jsonl"
-python3 tools/report.py "$dest"
-```
-
-### Python 差分与短训练
-
-在 WSL 本目录运行。使用新的临时结果目录，方便比较不同版本。训练对照默认关闭，需本机 CUDA、PyTorch 和项目的训练依赖。模型随机初始化，输出在临时目录，训练脚本不加载或保存项目检查点。
+### 构建与验证
 
 ```bash
-set -eo pipefail
-dest=$(mktemp -d)
-bash build.sh 2>&1 | tee "$dest/build.log"
-bash verify.sh 2>&1 | tee "$dest/diff.log"
-SWB_TRAIN_COMPARE=1 SWB_GAMES=3500 bash verify_native.sh "$dest"
-python3 -B tools/report.py "$dest"
+bash build.sh          # 编译 out/libswb.so、out/libswb_fast.so、单文件扩展 out/swb_core.so、C 头文件 out/swb.h 与 CLI out/swb-decks
+bash test_native.sh    # 运行全部原生单元测试（833 项）
+bash verify.sh         # 可选：与 ../swb-core 运行双引擎差分与基准对照
 ```
+
+构建产物默认输出至 `out/`。如需指定自定义工具链目录，可设置环境变量 `SWB_TOOLCHAIN`。
+
+Windows 使用对应的 PowerShell 脚本，产物为 `out/swb.dll`、`out/swb_fast.dll`、`out/swb_core.pyd`、`out/swb.h` 与 `out/swb-decks.exe`：
+
+```powershell
+pwsh -File build.ps1
+pwsh -File test_native.ps1
+```
+
+双引擎差分需要让 `PYTHONPATH` 同时包含 `python`、`tools` 和 Rust 扩展 `swb_core` 所在目录：
+
+```bash
+python3 python/test_divergence.py                                       # 曾出现分歧的对局与局面
+python3 python/compare_live.py 1000000 20000 --mode legal --workers 4   # 新种子整局对照，另有 custom、live 与 resume
+python3 python/compare_teacher.py 0 100000 --seconds 60 --mode net      # 教师逐决策对照，另有 plain
+python3 python/compare_match.py --seconds 60                            # play_match 与 generate
+```
+
+### 单文件扩展
+
+将 `out` 中的 `swb_core.pyd`（或 `swb_core.so`）放入 `PYTHONPATH` 即可，依赖 NumPy（在 Python 3.12 上测试）。规则数据已内嵌，`load_bundle` 会拒绝内容不同的规则包：
+
+```bash
+PYTHONPATH=out python3 -c "import swb_core; print(swb_core.version(), swb_core.load_bundle('../swb-core/data/bundle.json'))"
+```
+
+`version()` 返回 `2.2.0+blood`。Linux 版在加载时通过 `/proc/self/fd` 打开内嵌的规则库，需要可用的 `/proc`。
 
 ### Python 使用示例
 
-在 WSL 的本目录执行。使用两种职业的可用牌各构造一副通过校验的套牌。
+批量环境（需先加载规则包，接口与 Rust 版 `swb_core` 一致）：
+
+```bash
+PYTHONPATH=python python3 - <<'PY'
+import json
+from pathlib import Path
+import swb_native as swb
+
+swb.load_bundle("../swb-core/data/bundle.json")
+cards = json.loads(Path("supported.json").read_text())
+deck = lambda c: ([x["id"] for x in cards if x["collectible"] and x["class_id"] in (0, c)] * 3)[:40]
+env = swb.BatchEnv([(deck(1), 1, deck(2), 2)], [42], threads=1)
+obs, mask = env.reset()
+print(obs.shape, mask.shape, int(mask.sum()))
+PY
+```
+
+轻量套牌校验与对局模拟：
 
 ```bash
 PYTHONPATH=python python3 - <<'PY'
@@ -75,8 +99,20 @@ print(battles(ids, range(3)))
 PY
 ```
 
-`replay` 从种子和两个换牌位掩码开始，重放传入的动作序列，适用于诊断。批量模拟使用 `battles`，返回换牌后步数、胜者、轨迹摘要和双方剩余生命值。它使用按合法掩码抽样的固定随机策略。C 接口声明见 [swb.h](out/swb.h)。调用者须保证输入只读、输出独占，检查返回码和 `blood_last_trap_code()`。
+C 接口定义见构建生成的 `out/swb.h`。
 
-## 仍缺少的能力
+## 🫀 性能与验证
 
-[覆盖报告](coverage.json)按卡号列出未实现的 683 张牌及七副样例牌组的缺口。`python3 -B tools/coverage_report.py --require-full` 在缺少任何规则时退出失败。未覆盖全部护符、融合、信仰、奥义、徽记、持续效果、嵌套选择、完整事件历史及各种变身和离场替代。独立 Python 模块只提供部分兼容接口，批量防循环、任意场景还原、通用神经网络搜索和完整训练入口都没有完成迁移。项目默认引擎仍为 Rust。
+在 Ryzen 7 7800X3D（Blood `--opt 3 --lto full` vs Rust release，`v2.2.0` 1,064 卡规则包）上，与 Rust 版输出逐字节一致：
+
+- 单线程批量环境（256 路 × 160 步，SHA-256 一致）：Linux V3 **445.5k 步/秒（2.19×）**、V4 **416.2k 步/秒（2.23×）**，Windows V3 **492.4k 步/秒（2.12×）**、V4 **452.5k 步/秒（2.24×）**。
+- 原生对战与推演：固定世界推演 **2.71×**，关键词对战 **2.94×**，完整构筑对战 **2.39×**，混合牌组对战 **2.49×**，套牌校验 **2.43×**。
+- 搜索教师逐决策对照：无网络约 **1.9×**，接网络约 **1.15×**。
+- 详细基准数据见 [RESULTS.md](RESULTS.md)，完整校验记录见 [CHECKED.md](CHECKED.md)，攻击结算核查见 [COMBAT.md](COMBAT.md)。
+
+## 🩹 已知缺口
+
+- 教师搜索合并重复局面的口径与 Rust 不同：Blood 会多合并一些等价局面，因此搜索计数不同，约 0.2%–0.3% 的决策在分数或线路上有差别，约 0.03% 选择了不同动作。两边都关闭合并后，结果与计数完全一致。
+- M1 搜索不支持换牌阶段，会抛出 `ValueError`。Rust 版可以搜索。换牌请使用 `Teacher.act` 或固定规则。
+- `fingerprint()` 与 Rust 版不通用，一个引擎保存的对局不能用另一个引擎的指纹校验。
+- `live_view` 导出的 JSON 与 Rust 版可以互相读取，重建后的合法动作与双版本观察一致，但部分字段的写法不同（例如来源名称、修正的拆分方式），不能直接比较文本。

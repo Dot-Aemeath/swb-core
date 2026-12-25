@@ -11,8 +11,8 @@ priv fn live_expiry(duration:str,owner:Option<i64>,turn:u64) ->Option<u8> {
     if duration!="until_end_of_turn" && duration!="until_end_of_opponent_turn" &&
         duration!="until_end_of_controller_turn" && duration!="until_start_of_next_turn" &&
         duration!="until_start_of_controller_next_turn" { return .None }
-    if duration=="until_end_of_opponent_turn" { return .Some(byte(turn+1)) }
     if duration=="until_end_of_turn" { return .Some(byte(turn)) }
+    // The viewer is always to move in a rebuilt position.
     .Some(byte(turn+seat.to_u64()))
 }
 
@@ -94,6 +94,7 @@ priv fn recover_stats(modifiers:[WireStats],turn:u64,mut h:CardState) ->bool {
             }
         }
     }
+    if !modifiers.is_empty() { h.flags=h.flags|4 }
     h.atk=atk.to_i16()
     h.hp=hp.to_i16()
     true
@@ -114,6 +115,46 @@ priv fn wire_prices(cost:i16,base:i16,reset:u8,g:Battle,viewer:u64) ->Vec<WireCo
     entries
 }
 
+// Public evidence as separate modifiers. A fixed price is not a discount, and
+// the opponent's count of discounts depends on that difference.
+priv fn wire_public_prices(h:CardState,price:u64,reset:u8,g:Battle,viewer:u64) ->Vec<WireCost> {
+    let entries:Vec<WireCost>=[]
+    wire_price(mut entries,-h.known_less.to_i64(),0,g,viewer)
+    wire_price(mut entries,h.known_more.to_i64(),0,g,viewer)
+    wire_price(mut entries,-h.timed_less.to_i64(),reset,g,viewer)
+    wire_price(mut entries,h.timed_more.to_i64(),reset,g,viewer)
+    let counted=h.known_more.to_i64()+h.timed_more.to_i64()-h.known_less.to_i64()-h.timed_less.to_i64()
+    if h.public_cost.to_i64()!=counted {
+        entries.push(WireCost {value:LiveCost {mode:"set",amount:price.to_i64()+h.public_cost.to_i64()},duration:"permanent"})
+    }
+    entries
+}
+
+// The owner's list starts with every public modifier, then the private rest.
+priv fn wire_own_prices(h:CardState,known:Vec<WireCost>,price:u64,g:Battle,viewer:u64) ->Vec<WireCost> {
+    let entries=known.clone()
+    let fixed=price.to_i64()
+    let current=fixed
+    for m in entries {
+        let mode=live_cost_mode(m.value.mode)
+        current=apply_price(current,m.value.amount,mode)
+        if m.duration=="permanent" { fixed=apply_price(fixed,m.value.amount,mode) }
+    }
+    let total=h.cost.to_i64()+price.to_i64()
+    let lasting=if h.reset_at==0 { total } else { h.baseline.to_i64()+price.to_i64() }
+    wire_price(mut entries,lasting-fixed,0,g,viewer)
+    wire_price(mut entries,(total-lasting)-(current-fixed),h.reset_at,g,viewer)
+    entries
+}
+
+// A modifier can cancel out. The card still shows that it was changed.
+priv fn wire_touched(mut entries:Vec<WireCost>,flags:u8,reset:u8,g:Battle,viewer:u64) {
+    if !entries.is_empty() || (flags&12)==0 { return }
+    let until=if (flags&8)!=0 { reset } else { 0 }
+    entries.push(WireCost {value:LiveCost {mode:"add",amount:0},duration:live_duration(until,g.turn),
+        expires_for_player:live_expiring_seat(until,g.turn,g.active(),viewer)})
+}
+
 priv fn wire_stats(atk:i16,hp:i16) ->Vec<WireStats> {
     let entries:Vec<WireStats>=[]
     if atk!=0 || hp!=0 {
@@ -124,9 +165,9 @@ priv fn wire_stats(atk:i16,hp:i16) ->Vec<WireStats> {
 }
 
 priv fn wire_hand_stats(h:CardState,g:Battle,viewer:u64) ->Vec<WireStats> {
-    let entries:Vec<WireStats>=[]
-    let fixed_atk=h.atk.to_i64()-h.buff_now.to_i64()-h.buff_later.to_i64()
-    let fixed_hp=h.hp.to_i64()-h.life_now.to_i64()-h.life_later.to_i64()
+    let entries=wire_stats(h.public_atk,h.public_hp)
+    let fixed_atk=h.atk.to_i64()-h.buff_now.to_i64()-h.buff_later.to_i64()-h.public_atk.to_i64()
+    let fixed_hp=h.hp.to_i64()-h.life_now.to_i64()-h.life_later.to_i64()-h.public_hp.to_i64()
     if fixed_atk!=0 || fixed_hp!=0 {
         entries.push(WireStats {value:LiveStats {atk:fixed_atk,hp:fixed_hp},duration:"permanent"})
     }

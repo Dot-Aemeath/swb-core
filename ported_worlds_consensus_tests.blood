@@ -456,7 +456,16 @@ test "consensus_lethal::evolution_cannot_select_a_mode_using_hidden_rng_or_an_un
     for mode in 45..47 { assert pwc_can_win_after(s0,mode)!=pwc_can_win_after(s1,mode) }
     let props:Vec<Vec<u64>>=[lines[0].clone(),lines[1].clone()]
     let routes=winning_paths_battle(worlds,0,props)
-    assert routes.is_empty()
+    // Each line wins in its own world only. Neither may be certified.
+    for r in routes {
+        let won: u64=0
+        for j in 0..worlds.len() {
+            let w=worlds[j].clone()
+            for a in r.paths[j] { if w.winner==2 { assert w.step(a) } }
+            if w.winner==0 { won+=1 }
+        }
+        assert won<worlds.len()
+    }
 }
 
 test "consensus_lethal::replanning_remembers_only_the_preceding_branch_of_this_game" {

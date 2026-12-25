@@ -26,7 +26,7 @@ def generate():
              f"priv const MT_CASES:u64={len(rows)}", f"priv const MT_VECTORS:[u64;{len(data)}]=["]
     lines.extend("    "+",".join(map(str, data[j:j+12]))+"," for j in range(0, len(data), 12))
     lines.append("]")
-    (root/"vectors_tests.blood").write_text("\n".join(lines)+"\n", encoding="utf8")
+    (root/"vectors_tests.blood").write_text("\n".join(lines)+"\n", encoding="utf8", newline="\n")
 
 
 if __name__ == "__main__":

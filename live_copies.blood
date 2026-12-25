@@ -56,6 +56,7 @@ priv fn export_copy_face(g:Battle,face:CopyFace,viewer:u64) ->LiveCopyRuntime {
         last_words_removed:(h.flags&2)!=0,
         effect_destroy_immunity:(h.flags&1)!=0,
     }
+    if rt.stat_modifiers.is_empty() { wire_touched(mut rt.cost_modifiers,h.flags,h.reset_at,g,viewer) }
     if h.fused_at!=0 && h.fused_at.to_u64()==g.turn { rt.fusion_used_turn=.Some(h.fused_at.to_i64()) }
     if h.fusion!=0 {
         let rev:Vec<u16>=[]
@@ -274,7 +275,7 @@ priv fn restore_copy_constraints(mut g:Battle,s:u64,r:LiveSide,own:bool) ->bool 
             let member_count:u64=0
             for other in recs { if other.group is .Some(og) && og==anchor { member_count+=1 } }
             if !c.candidates.is_empty() && member_count+c.candidate_exits.len()>c.candidates.len() { return false }
-            h.copy_kind=2
+            h.copy_kind=if c.from_viewer || c.from_opponent || c.exact_enemy_copy { 2 } else { 6 }
             if group_ids[anchor]==0 {
                 let grp=next_copy_group(g.players[s])
                 if grp==0 { return false }
@@ -310,6 +311,8 @@ priv fn restore_copy_constraints(mut g:Battle,s:u64,r:LiveSide,own:bool) ->bool 
                 let tok=live_id(c.candidates[0])
                 if tok==0 { return false }
                 h.known_copy=tok.to_u16()
+                // Its source is unknown, so it leaves no credit for a discount.
+                if !c.transformed && !c.exact_enemy_copy { h.copy_kind=4 }
             } else if !c.candidates.is_empty() || c.from_opponent || c.from_viewer {
                 let grp=next_copy_group(g.players[s])
                 if grp==0 { return false }
@@ -356,7 +359,7 @@ priv fn restore_copy_constraints(mut g:Battle,s:u64,r:LiveSide,own:bool) ->bool 
             h.life_now=k_stats.life_now
             h.life_later=k_stats.life_later
             h.gauge=c.union_bonus.to_u8()
-            g.players[s].spells[slot]=h.public_boost
+            g.players[s].spells[slot]=if spellboost_rate(g.players[s].hand[slot]>>32)!=0 { h.public_boost } else { 0 }
             g.players[s].boosts[slot]=h.public_evo
             g.players[s].created[slot]=1
         }
@@ -379,7 +382,7 @@ priv fn restore_hand_links(mut g:Battle,s:u64,r:LiveSide) ->bool {
         let last_mat:i64=0
         for item in row {
             if item is .Str { value: sv } {
-                if in_exits || sv!="plain" { return false }
+                if in_exits || (sv!="unpaired" && sv!="plain") { return false }
                 slots+=1
                 continue
             }
@@ -430,7 +433,6 @@ priv fn restore_hand_links(mut g:Battle,s:u64,r:LiveSide) ->bool {
         if expected_slots==99 { expected_slots=slots }
         else if slots!=expected_slots { return false }
     }
-    g.players[s].history.fusion_links=1
     if !load_links(mut g.players[s].history.links,r.hand_links) { return false }
     true
 }
@@ -449,14 +451,13 @@ priv fn live_copies_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
         if (p.shown[i]!=0) { continue }
         let h=hand_evidence(p,i)
         if h.copy_kind==0 && h.known_copy==0 && h.copy_history==0 { continue }
-        let reset=if h.reset_at!=0 { h.reset_at } else if h.public_cost!=h.baseline { p.held[i].reset_at } else { 0 }
         let row=LiveCopyConstraint {
             slot:if own || h.anonymous_width==0 { .Some(k) } else { .None },
             anonymous_slot:own && h.anonymous_width!=0,
             transformed:h.copy_kind==3,
             spellboost:h.public_boost.to_i64(),
             evolutions:h.public_evo.to_i64(),
-            cost_modifiers:wire_prices(h.public_cost,h.baseline,reset,g,viewer),
+            cost_modifiers:visible_prices(g,s,i,viewer),
             stat_modifiers:wire_stats(h.public_atk,h.public_hp),
         }
         if h.anonymous_width!=0 {
@@ -483,9 +484,9 @@ priv fn live_copies_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
             if grp==0 && h.known_copy!=0 && h.known_copy.to_u64()<BOOK.len() {
                 row.candidates.push((BOOK[h.known_copy.to_u64()].packed>>32).to_i64())
             } else if h.copy_history!=0 {
-                for j in 0..std.num.min(h.copy_history.to_u64(),256) {
-                    let tok=p.history.casualties[j].token.to_u64()
-                    if tok!=0 && (h.copy_filter==0 || match_entry(h.copy_filter,BOOK[tok].packed)) {
+                for j in 0..history_width(h) {
+                    let tok=history_face(p,h,j)
+                    if tok!=0 {
                         row.candidates.push((BOOK[tok].packed>>32).to_i64())
                     }
                 }
@@ -498,10 +499,10 @@ priv fn live_copies_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
                 if h.copy_kind==1 || h.copy_kind==2 {
                     row.exact_enemy_copy=true
                 }
-                if h.copy_kind==2 {
+                if grouped_copy(h.copy_kind) {
                     row.group=.Some(group_anchor[grp])
                 }
-                if h.copy_kind==5 {
+                if ownerless_copy(h.copy_kind) {
                     let at=p.copy_pool.begin[grp].to_u64()
                     for _ in 0..p.copy_pool.count[grp].to_u64() {
                         let face=unpack_face(p.copy_pool,mut at)

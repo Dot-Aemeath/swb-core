@@ -3,131 +3,395 @@ namespace swb
 // Each alternative describes the hidden hand in order, followed by the
 // exits which consumed other members of the same publicly known multiset.
 // Zero is an unrestricted slot; the actual private choice is never recorded.
-priv const LINK_RETURN:u64=256
-priv const LINK_BANISH:u64=512
-@repr(C) @derive(Copy)
-priv struct LinkRow {
-    tokens:[u16;9]=[0;9]
-    exits:[u16;9]=[0;9]
+//
+// A cell is kind<<56 | position<<32 | value. Kinds are numbered in the order
+// used to canonicalize the rows. Values are card ids (0 when not known), or
+// a label which only expresses equality within one row for LINK_PAIR.
+priv const LINK_PAIR:u64=1
+priv const LINK_SHOWN:u64=2
+priv const LINK_RETURN:u64=3
+priv const LINK_FUSED:u64=4
+priv const LINK_BANISH:u64=5
+priv const LINK_ROWS:u64=512
+priv const LINK_WIDTH:u64=16
+
+// Stored form. Every operation adds one exit to all rows, so the kind and
+// position of a column are shared. A cell indexes the distinct values: a
+// catalogue token, or a pair label above LINK_LABEL. Zero is unrestricted.
+priv const LINK_LABEL:u16=32768
+@repr(C)
+priv struct HandLinks {
+    exits:[u32;16]=[0;16]
+    names:[u16;256]=[0;256]
+    cells:[u8;8192]=[0;8192]
+    count:u16=0
     slots:u8=0
     size:u8=0
 }
-@repr(C)
-priv struct HandLinks {
-    rows:[LinkRow;32]=[LinkRow {};32]
-    count:u8=0
+
+priv fn clear_links(mut h:HandLinks) { h.count=0 }
+
+priv fn link_row(h:HandLinks,r:u64) ->Vec<u64> {
+    let row:Vec<u64>=[]
+    for i in 0..h.size.to_u64() {
+        let t=h.names[h.cells[r*h.size.to_u64()+i].to_u64()]
+        if i>=h.slots.to_u64() {
+            row.push((h.exits[i].to_u64()<<32)|(if t==0 { 0 } else { BOOK[t.to_u64()].packed>>32 }))
+        } else if t==0 { row.push(0) }
+        else if t>=LINK_LABEL { row.push(link_cell(LINK_PAIR,0,(t-LINK_LABEL).to_u64())) }
+        else { row.push(link_cell(LINK_SHOWN,0,BOOK[t.to_u64()].packed>>32)) }
+    }
+    row
 }
 
-priv fn linked_exit(row:LinkRow,key:u64) ->u16 {
-    for i in row.slots.to_u64()..row.size.to_u64() {
-        if row.exits[i].to_u64()==key { return row.tokens[i] }
+// Joint evidence which outgrows the bounds is dropped as a whole. Never
+// keep a subset of the possible arrangements.
+priv fn store_links(mut h:HandLinks,rows:Vec<Vec<u64>>) ->bool {
+    h.count=0
+    if rows.len()==0 { return true }
+    let size=rows[0].len()
+    let slots=link_slots(rows[0])
+    if rows.len()>LINK_ROWS || size>LINK_WIDTH { return false }
+    for i in slots..size { h.exits[i]=(rows[0][i]>>32).to_u32() }
+    let used:u64=1
+    h.names[0]=0
+    for r in 0..rows.len() {
+        if rows[r].len()!=size || link_slots(rows[r])!=slots { return false }
+        for i in 0..size {
+            let c=rows[r][i]
+            if i>=slots && c>>32!=h.exits[i].to_u64() { return false }
+            let value=link_value(c)
+            let t=if link_kind(c)==LINK_PAIR { LINK_LABEL+value.to_u16() }
+                else if value==0 { 0 } else { book_index(value).to_u16() }
+            let at=for k in 0..used { if h.names[k]==t { break k } } else { 256 }
+            if at==256 {
+                if used==256 { return false }
+                h.names[used]=t
+                at=used
+                used+=1
+            }
+            h.cells[r*size+i]=byte(at)
+        }
     }
-    0
-}
-
-priv fn append_link(mut rows:HandLinks,row:LinkRow) ->bool {
-    for i in 0..rows.count.to_u64() {
-        let old=rows.rows[i]
-        if old.slots==row.slots && old.size==row.size && std.slice.eq(old.tokens,row.tokens) &&
-            std.slice.eq(old.exits,row.exits) { return true }
-    }
-    if rows.count.to_u64()==rows.rows.len() { return false }
-    rows.rows[rows.count.to_u64()]=row
-    rows.count+=1
+    h.size=byte(size)
+    h.slots=byte(slots)
+    h.count=rows.len().to_u16()
     true
 }
 
-priv fn expand_links(mut links:HandLinks,key:u64,filter:u16) {
-    let next=HandLinks {}
-    for i in 0..links.count.to_u64() {
-        let row=links.rows[i]
-        for j in 0..row.slots.to_u64() {
-            let t=row.tokens[j]
-            if t!=0 && filter!=0 && !match_entry(filter,BOOK[t.to_u64()].packed) { continue }
-            let alt=row
-            alt.slots-=1
-            for k in j+1..row.size.to_u64() {
-                alt.tokens[k-1]=row.tokens[k]
-                alt.exits[k-1]=row.exits[k]
+priv fn has_link(h:HandLinks,kind:u64) ->bool {
+    for r in 0..h.count.to_u64() {
+        for c in link_row(h,r) { if link_kind(c)==kind { return true } }
+    }
+    false
+}
+
+priv fn copy_links(src:HandLinks,mut dst:HandLinks) {
+    dst.count=src.count
+    if src.count==0 { return }
+    dst.size=src.size
+    dst.slots=src.slots
+    dst.exits=src.exits
+    dst.names=src.names
+    for i in 0..src.count.to_u64()*src.size.to_u64() { dst.cells[i]=src.cells[i] }
+}
+
+priv fn link_cell(kind:u64,at:u64,value:u64) ->u64 { (kind<<56)|(at<<32)|value }
+priv fn link_kind(c:u64) ->u64 { c>>56 }
+priv fn link_at(c:u64) ->u64 { (c>>32)&16777215 }
+priv fn link_value(c:u64) ->u64 { c&4294967295 }
+
+priv fn link_slots(row:Vec<u64>) ->u64 {
+    for i in 0..row.len() {
+        if link_kind(row[i])>=LINK_RETURN { return i }
+    }
+    row.len()
+}
+
+// Negative, zero or positive as for a lexicographic comparison.
+priv fn compare_links(a:Vec<u64>,b:Vec<u64>) ->i64 {
+    for i in 0..std.num.min(a.len(),b.len()) {
+        if a[i]!=b[i] { return if a[i]<b[i] { -1 } else { 1 } }
+    }
+    a.len().to_i64()-b.len().to_i64()
+}
+
+// Order the alternatives and drop repeated ones.
+priv fn canonical_links(rows:Vec<Vec<u64>>) ->Vec<Vec<u64>> {
+    let n=rows.len()
+    let order:Vec<u64>=[]
+    let spare:Vec<u64>=[]
+    for i in 0..n { order.push(i)
+        spare.push(i) }
+    let width:u64=1
+    while width<n {
+        let lo:u64=0
+        while lo<n {
+            let mid=std.num.min(lo+width,n)
+            let hi=std.num.min(mid+width,n)
+            let a=lo
+            let b=mid
+            for k in lo..hi {
+                let left=a<mid && (b>=hi || compare_links(rows[order[a]],rows[order[b]])<=0)
+                if left { spare[k]=order[a]
+                    a+=1 }
+                else { spare[k]=order[b]
+                    b+=1 }
             }
-            alt.tokens[row.size.to_u64()-1]=t
-            alt.exits[row.size.to_u64()-1]=key.to_u16()
-            if !append_link(mut next,alt) { links=HandLinks {}
+            lo=hi
+        }
+        for k in 0..n { order[k]=spare[k] }
+        width*=2
+    }
+    let out:Vec<Vec<u64>>=[]
+    for k in 0..n {
+        if k!=0 && compare_links(rows[order[k-1]],rows[order[k]])==0 { continue }
+        out.push(rows[order[k]].clone())
+    }
+    out
+}
+
+// Remove one position. The other half of a pair keeps `heir` instead.
+priv fn without_link(row:Vec<u64>,at:u64,heir:u64) ->Vec<u64> {
+    let gone=row[at]
+    let waiting=link_kind(gone)==LINK_PAIR
+    let out:Vec<u64>=[]
+    for i in 0..row.len() {
+        if i==at { continue }
+        if waiting && row[i]==gone { out.push(heir)
+            waiting=false }
+        else { out.push(row[i]) }
+    }
+    out
+}
+
+priv fn append_exits(mut row:Vec<u64>,from:Vec<u64>) {
+    for i in link_slots(from)..from.len() { row.push(from[i]) }
+}
+
+priv fn hidden_cards(p:Player) ->u64 {
+    let n:u64=0
+    for i in 0..p.cards { if p.shown[i]==0 { n+=1 } }
+    n
+}
+
+priv fn public_span(p:Player) ->bool { p.uncertain_hi<=p.cards && p.uncertain_hi>p.uncertain_lo+1 }
+
+// An operation tied to an uncertain physical position cannot expose which
+// card occupied it. Retire only the affected interval.
+priv fn retire_span(mut p:Player) {
+    let valid=public_span(p)
+    let lo=p.uncertain_lo
+    let hi=p.uncertain_hi
+    p.uncertain_lo=0
+    p.uncertain_hi=0
+    if !valid { return }
+    for j in lo..hi {
+        p.shown[j]=0
+        forget_runtime(mut p.held[j])
+    }
+    clear_links(mut p.history.links)
+}
+
+// A later private return can condition a tutor. Carry the known names into
+// every possible interleaving instead of using the holder's actual order.
+priv fn expand_span(mut p:Player) {
+    if !public_span(p) { return }
+    let lo=p.uncertain_lo
+    let hi=p.uncertain_hi
+    let known:Vec<u64>=[]
+    let first:u64=0
+    for j in 0..hi {
+        if j<lo { if p.shown[j]==0 { first+=1 } }
+        else if p.shown[j]!=0 { known.push(link_cell(LINK_SHOWN,0,p.hand[j]>>32)) }
+    }
+    let hidden=hidden_cards(p)
+    let rows:Vec<Vec<u64>>=[]
+    for r in 0..std.num.max(p.history.links.count.to_u64(),1) {
+        let prior:Vec<u64>=if r<p.history.links.count.to_u64() { link_row(p.history.links,r) } else { [] }
+        let slots=link_slots(prior)
+        for mask in 0..1<<(hi-lo) {
+            let bits:u64=0
+            for j in 0..hi-lo { bits+=(mask>>j)&1 }
+            if bits!=known.len() { continue }
+            let row:Vec<u64>=[]
+            let rest:u64=0
+            let name:u64=0
+            for _ in 0..first { row.push(if rest<slots { prior[rest] } else { 0 })
+                rest+=1 }
+            for j in 0..hi-lo {
+                if ((mask>>j)&1)!=0 { row.push(known[name])
+                    name+=1 }
+                else { row.push(if rest<slots { prior[rest] } else { 0 })
+                    rest+=1 }
+            }
+            while rest<hidden { row.push(if rest<slots { prior[rest] } else { 0 })
+                rest+=1 }
+            append_exits(mut row,prior)
+            rows.push(row)
+            if rows.len()>LINK_ROWS { retire_span(mut p)
                 return }
         }
     }
-    links=next
+    retire_span(mut p)
+    let _kept=store_links(mut p.history.links,canonical_links(rows))
 }
 
-priv fn link_private_exit(mut p:Player,banish:bool) {
-    if p.cards<2 { return }
-    if p.history.links.count==0 {
-        let row=LinkRow {slots:byte(p.cards),size:byte(p.cards)}
-        let any=false
-        for i in 0..p.cards {
-            if p.shown[i]!=0 { row.tokens[i]=book_index(p.hand[i]>>32).to_u16()
-                any=true }
-        }
-        if !any { return }
-        p.history.links.rows[0]=row
-        p.history.links.count=1
-    }
-    let key=if banish { LINK_BANISH+p.history.banished } else { LINK_RETURN+p.history.nchanges.to_u64() }
-    expand_links(mut p.history.links,key,0)
+// Forget the evidence that an unseen movement could contradict.
+priv fn obscure_private(mut p:Player,index:u64) {
+    if p.shown[index]!=0 { return }
+    retire_tutors(mut p.history,0,255,0)
+    clear_links(mut p.history.links)
+    forget_ambiguous(mut p,0)
 }
 
-priv fn link_fusion(mut p:Player,subject:u64,mask:u16,n:u64,seq:u64,filter:u16) {
-    if p.history.links.count==0 {
-        if mask==0 { return }
-        let row=LinkRow {}
+// Private hand returns and banishes omit the target, including when it used
+// to be a publicly generated card. Enumerate the possible exits before
+// reading the actual one. The names that may have left are returned in card
+// order. The caller removes the card.
+priv fn private_exit(mut p:Player,index:u64,to_deck:bool) ->Vec<u16> {
+    expand_span(mut p)
+    let names:Vec<u16>=[]
+    let any_known=hidden_cards(p)<p.cards
+    if p.cards==1 && any_known {
+        names.push(book_index(p.hand[0]>>32).to_u16())
+        return names
+    }
+    let tracked=has_link(p.history.links,LINK_SHOWN)
+    if !any_known && !tracked {
+        obscure_private(mut p,index)
+        return names
+    }
+    let step=p.history.nchanges.to_u64()
+    let ids:Vec<u64>=[]
+    let next:Vec<Vec<u64>>=[]
+    // If previous uncertainty has grown too wide, retain the union of the
+    // possible insertions, never a subset chosen by the true exit.
+    for r in 0..std.num.max(p.history.links.count.to_u64(),1) {
+        let prior:Vec<u64>=if r<p.history.links.count.to_u64() { link_row(p.history.links,r) } else { [] }
+        let slots=link_slots(prior)
+        let row:Vec<u64>=[]
+        let k:u64=0
         for i in 0..p.cards {
-            if i==subject { continue }
-            if p.shown[i]!=0 {
-                if (mask&(1<<i).to_u16())==0 { continue }
-                row.tokens[row.size.to_u64()]=book_index(p.hand[i]>>32).to_u16()
-            }
-            row.size+=1
+            if p.shown[i]!=0 { row.push(link_cell(LINK_SHOWN,0,p.hand[i]>>32)) }
+            else { row.push(if k<slots { prior[k] } else { 0 })
+                k+=1 }
         }
-        row.slots=row.size
-        p.history.links.rows[0]=row
-        p.history.links.count=1
-    }
-    // Canonicalize indistinguishable hidden positions before branching.
-    if seq==0 && p.shown[subject]!=0 && p.held[subject].fusion==0 {
-        for i in 0..p.history.links.count.to_u64() {
-            let last=p.history.links.rows[i].slots.to_u64()
-            for j in 1..last {
-                let k=j
-                while k>0 && p.history.links.rows[i].tokens[k]==0 {
-                    p.history.links.rows[i].tokens[k]=p.history.links.rows[i].tokens[k-1]
-                    p.history.links.rows[i].tokens[k-1]=0
-                    k-=1
-                }
+        for j in 0..row.len() {
+            let id=if link_kind(row[j])==LINK_SHOWN { link_value(row[j]) } else { 0 }
+            if id!=0 {
+                let seen=for v in ids { if v==id { break true } } else { false }
+                if !seen { ids.push(id) }
             }
+            if next.len()>LINK_ROWS { continue }
+            let left=without_link(row,j,0)
+            append_exits(mut left,prior)
+            left.push(if to_deck { link_cell(LINK_RETURN,step,id) } else { link_cell(LINK_BANISH,0,id) })
+            next.push(left)
         }
     }
-    for j in 0..n { expand_links(mut p.history.links,seq+j+1,filter) }
+    ids.sort()
+    for id in ids { names.push(book_index(id).to_u16()) }
+    for i in 0..p.cards { p.shown[i]=0 }
+    obscure_private(mut p,index)
+    if next.len()<=LINK_ROWS { let _kept=store_links(mut p.history.links,canonical_links(next)) }
+    names
+}
+
+// The simple pairs made by copying a run of hidden cards, by hidden slot.
+priv fn capture_copy_pairs(p:Player) ->Option<Vec<u64>> {
+    let slots:[u64;9]=[0;9]
+    let n:u64=0
+    let row:Vec<u64>=[]
+    for i in 0..p.cards {
+        if p.shown[i]!=0 { continue }
+        slots[n]=i
+        n+=1
+        row.push(0)
+        let h=p.held[i]
+        if h.copy_kind==0 && h.copy_link==0 && h.known_copy==0 && h.copy_history==0 { continue }
+        // Mixed copies and anonymous transforms have their own tracking.
+        if h.copy_link==0 || h.copy_kind!=4 || h.anonymous_width!=0 || h.copy_group!=0 ||
+            h.known_copy!=0 || h.copy_history!=0 { return .None }
+        let peer=for j in 0..n-1 {
+            if slots[j]==h.copy_link.to_u64()-1 { break j }
+        } else { 9 }
+        if peer==9 || row[peer]!=0 { return .None }
+        row[peer]=link_cell(LINK_PAIR,0,peer)
+        row[n-1]=row[peer]
+    }
+    .Some(row)
+}
+
+priv fn has_copy_pair(p:Player) ->bool {
+    if p.has_copies==0 { return false }
+    for i in 0..p.cards { if p.shown[i]==0 && p.held[i].copy_link!=0 { return true } }
+    false
+}
+
+// Return true when an earlier reveal can already pay for this card.
+// Never use the exiting slot to choose one of the possible orders.
+priv fn observe_linked_exit(mut p:Player,index:u64) ->bool {
+    let linked=p.history.links.count.to_u64()!=0
+    if !linked && !has_copy_pair(p) { return false }
+    // Only combine a simple batch of pairs with ordinary later draws. If
+    // other public filters distinguish the slots, keep those constraints.
+    let hidden:u64=0
+    let mixed=p.history.tutor_count!=0
+    for i in 0..p.cards {
+        if p.shown[i]!=0 { continue }
+        hidden+=1
+        let h=p.held[i]
+        if h.deck_step!=0 || (linked && (h.copy_kind!=0 || h.known_copy!=0 || h.copy_history!=0)) { mixed=true }
+    }
+    if mixed {
+        clear_links(mut p.history.links)
+        return false
+    }
+    let rows:Vec<Vec<u64>>=[]
+    for r in 0..p.history.links.count.to_u64() { rows.push(link_row(p.history.links,r)) }
+    if !linked {
+        let .Some(first)=capture_copy_pairs(p) else { return false }
+        rows.push(first)
+    }
+    let shown=link_cell(LINK_SHOWN,0,p.hand[index]>>32)
+    // Prefer spending an already accounted-for duplicate when possible. A
+    // second observation then does not force a second original.
+    let accounted=false
+    for row in rows { for c in row { if c==shown { accounted=true } } }
+    let next:Vec<Vec<u64>>=[]
+    let informative=false
+    for old in rows {
+        let slots=link_slots(old)
+        if slots>hidden { continue }
+        let row:Vec<u64>=[]
+        for i in 0..hidden { row.push(if i<slots { old[i] } else { 0 }) }
+        for k in 0..hidden {
+            if row[k]!=shown && (accounted || link_kind(row[k])==LINK_SHOWN) { continue }
+            let left=without_link(row,k,shown)
+            append_exits(mut left,old)
+            for c in left { if c!=0 { informative=true } }
+            next.push(left)
+        }
+    }
+    if informative { let _kept=store_links(mut p.history.links,canonical_links(next)) } else { clear_links(mut p.history.links) }
+    accounted
 }
 
 priv fn emit_links(links:HandLinks,mut r:LiveSide) {
     for i in 0..links.count.to_u64() {
-        let row=links.rows[i]
+        let row=link_row(links,i)
         let entries:Vec<std.json.Value>=[]
-        for j in 0..row.size.to_u64() {
-            let t=row.tokens[j].to_u64()
-            if t>=LINK_PAIR.to_u64() {
-                let pair=t-LINK_PAIR.to_u64()
-                let .Some(value)=jval_from_str("{\"pair\":$pair}") else { return }
-                entries.push(value)
-                continue
-            }
-            let id=if t==0 { "null" } else { "${BOOK[t].packed>>32}" }
-            let key=row.exits[j].to_u64()
-            let txt=if key==0 {
-                if t==0 { "\"plain\"" } else { "{\"shown\":$id}" }
-            } else if key>=LINK_BANISH { "{\"banished\":$id}" }
-            else if key>=LINK_RETURN { "{\"returned\":[${key-LINK_RETURN},$id]}" }
-            else { "{\"fused\":[$key,$id]}" }
+        for c in row {
+            let kind=link_kind(c)
+            let value=link_value(c)
+            let id=if value==0 { "null" } else { "$value" }
+            let txt=if c==0 { "\"unpaired\"" }
+                else if kind==LINK_PAIR { "{\"pair\":$value}" }
+                else if kind==LINK_SHOWN { "{\"shown\":$id}" }
+                else if kind==LINK_BANISH { "{\"banished\":$id}" }
+                else if kind==LINK_RETURN { "{\"returned\":[${link_at(c)},$id]}" }
+                else { "{\"fused\":[${link_at(c)},$id]}" }
             let .Some(v)=jval_from_str(txt) else { return }
             entries.push(v)
         }
@@ -135,52 +399,126 @@ priv fn emit_links(links:HandLinks,mut r:LiveSide) {
     }
 }
 
+// The entries were checked by restore_hand_links.
 priv fn load_links(mut links:HandLinks,rows:Vec<Vec<std.json.Value>>) ->bool {
+    let out:Vec<Vec<u64>>=[]
     for entries in rows {
-        if entries.len()>9 || rows.len()>32 { continue }
-        let row=LinkRow {}
-        let banished:u64=0
+        let row:Vec<u64>=[]
         for e in entries {
-            let i=row.size.to_u64()
-            row.size+=1
-            let .Object {keys,values}=e else { row.slots+=1
+            let .Object {keys,values}=e else { row.push(0)
                 continue }
             let tag=keys[0]
             if tag=="pair" {
                 let .Some(label)=jval_i64(values[0]) else { return false }
-                if label<0 || label>=32768 { return false }
-                row.tokens[i]=LINK_PAIR+label.to_u16()
-                row.slots+=1
+                if label<0 || label>255 { return false }
+                row.push(link_cell(LINK_PAIR,0,label.to_u64()))
                 continue
             }
+            let id:u64=0
             if tag=="shown" || tag=="banished" {
-                if tag=="shown" { row.slots+=1 }
-                else { row.exits[i]=(LINK_BANISH+banished).to_u16()
-                    banished+=1 }
-                if jval_i64(values[0]) is .Some(cid) { row.tokens[i]=live_id(cid).to_u16() }
+                if jval_i64(values[0]) is .Some(cid) { id=cid.to_u64() }
+                row.push(link_cell(if tag=="shown" { LINK_SHOWN } else { LINK_BANISH },0,id))
             } else {
                 let .List {items}=values[0] else { return false }
-                let .Some(idx)=jval_i64(items[0]) else { return false }
-                if idx<0 || idx>=256 { return false }
-                row.exits[i]=(idx.to_u64()+if tag=="returned" { LINK_RETURN } else { 0 }).to_u16()
-                if jval_i64(items[1]) is .Some(cid) { row.tokens[i]=live_id(cid).to_u16() }
+                let .Some(at)=jval_i64(items[0]) else { return false }
+                if at<0 || at>65535 { return false }
+                if jval_i64(items[1]) is .Some(cid) { id=cid.to_u64() }
+                row.push(link_cell(if tag=="returned" { LINK_RETURN } else { LINK_FUSED },at.to_u64(),id))
             }
         }
-        if !append_link(mut links,row) { return false }
+        // A copy pair needs exactly two positions.
+        for c in row {
+            if link_kind(c)!=LINK_PAIR { continue }
+            let n:u64=0
+            for d in row { if d==c { n+=1 } }
+            if n!=2 { return false }
+        }
+        out.push(row)
+    }
+    store_links(mut links,out)
+}
+
+// The token carried by one particular exit, or 0 when it is unrestricted.
+priv fn linked_exit(row:Vec<u64>,kind:u64,at:u64) ->u16 {
+    for c in row {
+        if link_kind(c)==kind && link_at(c)==at && link_value(c)!=0 { return book_index(link_value(c)).to_u16() }
+    }
+    0
+}
+
+priv fn tracks_return(row:Vec<u64>,at:u64) ->bool {
+    for c in row { if link_kind(c)==LINK_RETURN && link_at(c)==at { return true } }
+    false
+}
+
+// Concealed banishes are appended in order, so the row describes the last
+// ones. Earlier ones left before there was anything to relate them to.
+priv fn linked_banish(row:Vec<u64>,k:u64,total:u64) ->u16 {
+    let n:u64=0
+    for c in row { if link_kind(c)==LINK_BANISH { n+=1 } }
+    let at=total-std.num.min(n,total)
+    for c in row {
+        if link_kind(c)!=LINK_BANISH { continue }
+        if at==k { return if link_value(c)==0 { 0 } else { book_index(link_value(c)).to_u16() } }
+        at+=1
+    }
+    0
+}
+
+// A row covers a prefix of the hidden hand. A transform inside the prefix
+// would invalidate the mapping; later copies do not.
+priv fn links_apply(p:Player) ->bool {
+    if p.history.links.count.to_u64()==0 { return false }
+    let row=link_row(p.history.links,0)
+    let slots=link_slots(row)
+    if slots>hidden_cards(p) || (p.history.tutor_count!=0 && slots==row.len()) { return false }
+    let k:u64=0
+    for i in 0..p.cards {
+        if p.shown[i]!=0 || k>=slots { continue }
+        k+=1
+        let h=p.held[i]
+        if h.copy_kind!=0 || h.known_copy!=0 || h.copy_history!=0 { return false }
     }
     true
 }
 
-priv fn choose_links(mut g:Battle,s:u64,mut rng:SearchRng) ->LinkRow {
-    let n=g.players[s].history.links.count.to_u64()
-    if n==0 { return LinkRow {} }
+// A tutor that cannot hit any card of the original class can force the
+// identity of a private return.
+priv fn conditioned_links(p:Player) ->Vec<u64> {
+    let live:Vec<u64>=[]
+    for i in 0..p.history.links.count.to_u64() { live.push(i) }
+    for i in 0..p.history.tutor_count {
+        let t=p.history.tutors[i]
+        let native=for tok in 1..BOOK.len() {
+            let c=BOOK[tok]
+            if c.collectible!=0 && (c.leader==0 || c.leader==p.class_id) && tutor_match(t,c.packed) { break true }
+        } else { false }
+        if native { continue }
+        let fits:Vec<u64>=[]
+        for r in live {
+            for c in link_row(p.history.links,r) {
+                if link_kind(c)==LINK_RETURN && link_value(c)!=0 && link_at(c)<t.step.to_u64() &&
+                    tutor_match(t,definition(link_value(c)).packed) { fits.push(r)
+                    break }
+            }
+        }
+        if fits.len()!=0 { live=fits }
+    }
+    live
+}
+
+priv fn choose_links(mut g:Battle,s:u64,mut rng:SearchRng) ->Vec<u64> {
+    let none:Vec<u64>=[]
+    if !links_apply(g.players[s]) { return none }
+    let live=conditioned_links(g.players[s])
+    let n=live.len()
     let first=rng.below(n.to_u32())
     for attempt in 0..n {
-        let row=g.players[s].history.links.rows[(first+attempt)%n]
+        let row=link_row(g.players[s].history.links,live[(first+attempt)%n])
         for j in 0..g.materials.size {
             let m=g.materials.rows[j]
             if m.seat.to_u64()==s && m.known==0 && m.choices_len==0 {
-                g.materials.rows[j].token=linked_exit(row,m.sequence.to_u64())
+                g.materials.rows[j].token=linked_exit(row,LINK_FUSED,m.sequence.to_u64())
             }
         }
         let valid=true
@@ -196,111 +534,29 @@ priv fn choose_links(mut g:Battle,s:u64,mut rng:SearchRng) ->LinkRow {
         }
         if !valid && attempt+1<n { continue }
         let k:u64=0
+        let slots=link_slots(row)
         for i in 0..g.players[s].cards {
-            if g.players[s].shown[i]!=0 || k>=row.slots.to_u64() { continue }
-            let t=row.tokens[k]
+            if g.players[s].shown[i]!=0 || k>=slots { continue }
+            let c=row[k]
             k+=1
-            if t!=0 && t<LINK_PAIR { install_sample(mut g.players[s],i,BOOK[t.to_u64()].packed) }
+            if link_kind(c)==LINK_SHOWN { install_sample(mut g.players[s],i,definition(link_value(c)).packed) }
         }
         return row
     }
-    LinkRow {}
+    none
 }
 
-priv fn advance_fusion_links(mut p:Player,subject:u64,mask:u16) {
-    let prev=p.history.links.clone()
-    let next=HandLinks {}
-    let revealed=book_index(p.hand[subject]>>32).to_u16()
-    let hidden:u64=0
-    for i in 0..p.cards { if p.shown[i]==0 { hidden+=1 } }
-    for i in 0..prev.count.to_u64() {
-        let row=prev.rows[i]
-        if row.slots.to_u64()>hidden {
-            let pos=for j in 0..row.slots.to_u64() {
-                if row.tokens[j]==revealed { break j }
-            } else { 9 }
-            if pos==9 { continue }
-            for j in pos+1..row.size.to_u64() {
-                row.tokens[j-1]=row.tokens[j]
-                row.exits[j-1]=row.exits[j]
-            }
-            row.slots-=1
-            row.size-=1
-        }
-        for j in 0..p.cards {
-            if (mask&(1<<j).to_u16())==0 || row.size>=9 { continue }
-            let k=row.size.to_u64()
-            while k>0 {
-                row.tokens[k]=row.tokens[k-1]
-                row.exits[k]=row.exits[k-1]
-                k-=1
-            }
-            row.tokens[0]=book_index(p.hand[j]>>32).to_u16()
-            row.exits[0]=0
-            row.size+=1
-            row.slots+=1
-        }
-        if !append_link(mut next,row) { break }
-    }
-    p.history.links=next
-}
-
-priv const LINK_PAIR:u16=32768
-
-// If the hand is made up of draws followed by their left-to-right copies,
-// a public play identifies a name, but not which member of its pair left.
-priv fn reveal_paired(mut p:Player,i:u64,tok:u64,paid:u8) ->bool {
-    let n=p.cards
-    if p.history.links.count!=0 {
-        let row=p.history.links.rows[0]
-        if row.slots.to_u64()!=n || row.size!=row.slots { return false }
-        let paired=false
-        let hit:u64=9
-        for j in 0..n {
-            if row.tokens[j]>=LINK_PAIR { paired=true }
-            if row.tokens[j].to_u64()==tok { hit=j }
-        }
-        if !paired || hit==9 { return false }
-        let alt=row
-        for j in hit+1..n { alt.tokens[j-1]=row.tokens[j] }
-        alt.slots-=1
-        alt.size-=1
-        alt.tokens[n-1]=0
-        p.history.links=HandLinks {}
-        p.history.links.rows[0]=alt
-        p.history.links.count=1
-        compact_hand(mut p,i)
-        return true
-    }
-    if n<4 || n%2!=0 { return false }
-    let half=n/2
-    for j in 0..half {
-        if p.shown[j]!=0 || p.shown[j+half]!=0 || p.held[j].copy_kind!=0 ||
-            p.held[j+half].copy_link.to_u64()!=j+1 { return false }
-    }
-    public_deck_reveal(mut p,tok,p.held[i%half].deck_step)
-    retire_tutors(mut p.history,tok,paid,0)
-    for removed in 0..n {
-        let alt=LinkRow {slots:byte(n-1),size:byte(n-1)}
-        let pos:u64=0
-        for j in 0..n {
-            if j==removed { continue }
-            alt.tokens[pos]=if j%half==removed%half { tok.to_u16() }
-                else { LINK_PAIR+(j%half).to_u16() }
-            pos+=1
-        }
-        let _added=append_link(mut p.history.links,alt)
-    }
-    for j in 0..n { forget_runtime(mut p.held[j]) }
-    p.history.fusion_links=1
-    compact_hand(mut p,i)
-    true
-}
-
-priv fn paired_peer(row:LinkRow,slot:u64) ->u64 {
-    if slot>=row.slots.to_u64() || row.tokens[slot]<LINK_PAIR { return 9 }
-    for j in 0..slot {
-        if row.tokens[j]==row.tokens[slot] { return j }
+// The earlier hand slot which shares a pair with this one, or 9.
+priv fn paired_peer(p:Player,row:Vec<u64>,slot:u64) ->u64 {
+    if p.shown[slot]!=0 { return 9 }
+    let at:u64=0
+    for i in 0..slot { if p.shown[i]==0 { at+=1 } }
+    if at>=row.len() || link_kind(row[at])!=LINK_PAIR { return 9 }
+    let k:u64=0
+    for i in 0..slot {
+        if p.shown[i]!=0 { continue }
+        if row[k]==row[at] { return i }
+        k+=1
     }
     9
 }

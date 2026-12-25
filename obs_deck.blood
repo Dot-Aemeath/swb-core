@@ -38,16 +38,20 @@ priv fn public_replacement(c:DeckChange,tok:u64) ->bool {
     false
 }
 
-priv fn public_history_candidate(h:History,through:u16,filter:u16,tok:u64) ->bool {
-    if !match_entry(filter,BOOK[tok].packed) { return false }
-    for i in 0..std.num.min(through.to_u64(),256) {
-        if h.casualties[i].token.to_u64()==tok { return true }
-    }
-    false
+// A card which one public deck insertion could have copied, or 0. `extra` is
+// one more than the cost, where only the highest base cost was eligible.
+priv fn insertion_face(h:History,c:DeckChange,j:u64) ->u64 {
+    let tok=h.casualties[j].token.to_u64()
+    if tok==0 || !match_entry(c.filter,BOOK[tok].packed) { return 0 }
+    if c.extra>0 && (BOOK[tok].packed&127)+1!=c.extra.to_u64() { return 0 }
+    tok
 }
 
 priv fn public_insertion(h:History,c:DeckChange,tok:u64) ->bool {
-    if c.mode==1 { return public_history_candidate(h,c.first,c.filter,tok) }
+    if c.mode==1 {
+        for j in 0..std.num.min(c.first.to_u64(),256) { if insertion_face(h,c,j)==tok { return true } }
+        return false
+    }
     if c.mode==2 {
         for j in c.first.to_u64()..c.first.to_u64()+c.extra.to_u64() {
             if h.return_names[j].to_u64()==tok { return true }
@@ -57,27 +61,19 @@ priv fn public_insertion(h:History,c:DeckChange,tok:u64) ->bool {
     c.first.to_u64()==tok
 }
 
-priv fn public_hand_return(mut p:Player,i:u64,all:bool) {
+priv fn public_hand_return(mut p:Player,names:Vec<u16>) {
     let before=byte(p.left)
-    if all || p.cards==1 {
-        if (p.shown[i]!=0) {
-            public_deck_note(mut p.history,DeckChange {kind:OP_ADD_CARD_TO_DECK,first:token(p.hand[i]>>32).to_u16(),count:before})
-        } else if p.history.nchanges!=0 { public_deck_note(mut p.history,DeckChange {kind:OP_ADD_CARD_TO_DECK,count:before}) }
-        return
-    }
+    let count=names.len()
     let first=p.history.nreturns.to_u64()
-    let count:u64=0
-    for j in 0..p.cards {
-        if (p.shown[j]==0) { continue }
-        if first+count>=p.history.return_names.len() { count=0
-            break }
-        p.history.return_names[first+count]=token(p.hand[j]>>32).to_u16()
-        count+=1
-    }
-    if count!=0 {
+    if count==1 {
+        public_deck_note(mut p.history,DeckChange {kind:OP_ADD_CARD_TO_DECK,first:names[0],count:before})
+    } else if count!=0 && first+count<=p.history.return_names.len() {
+        for i in 0..count { p.history.return_names[first+i]=names[i] }
         p.history.nreturns=byte(first+count)
         public_deck_note(mut p.history,DeckChange {kind:OP_ADD_CARD_TO_DECK,mode:2,first:first.to_u16(),count:before,extra:count.to_i8()})
-    } else if p.history.nchanges!=0 { public_deck_note(mut p.history,DeckChange {kind:OP_ADD_CARD_TO_DECK,count:before}) }
+    } else if count!=0 || p.history.nchanges!=0 {
+        public_deck_note(mut p.history,DeckChange {kind:OP_ADD_CARD_TO_DECK,count:before})
+    }
 }
 
 // This test has no access to the actual draw. A replacement rules out
@@ -92,6 +88,16 @@ priv fn compatible_draw(h:History,through:u16,tok:u64) ->bool {
         if c.kind==OP_ADD_CARD_TO_DECK && ((c.mode==0 && c.first==0) || public_insertion(h,c,tok)) { return true }
     }
     true
+}
+
+priv fn token_in_deck_changes(h:History,tok:u64) ->bool {
+    for i in 0..h.nchanges.to_u64() {
+        let c=h.changes[i]
+        if c.kind==OP_REPLACE_DECK && public_replacement(c,tok) { return true }
+        if c.kind==OP_TRANSFORM_DECK_CARDS && c.first.to_u64()==tok { return true }
+        if c.kind==OP_ADD_CARD_TO_DECK && ((c.mode==0 && c.first==0) || public_insertion(h,c,tok)) { return true }
+    }
+    false
 }
 
 priv fn public_deck_reveal(mut p:Player,tok:u64,through:u16) {

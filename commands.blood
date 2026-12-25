@@ -55,7 +55,7 @@ priv fn command_play(mut g:Battle,s:u64,index:u64,mode:u64) {
     if enhanced { ev.flags=ev.flags|SIGNAL_ENHANCED }
     if (card&127)!=(info.packed&127) { ev.flags=ev.flags|SIGNAL_COST }
     g.played=ev
-    let played=Frame { tag:JOB_PLAYED,id:id.to_u32(),source,seat:byte(s),data:cat,origin:byte(bit_if((known!=0),1)|bit_if(concealed,2)|bit_if(held.origin>=4,4)|bit_if((held.source_token!=0),8)) }
+    let played=Frame { tag:JOB_PLAYED,id:id.to_u32(),source,seat:byte(s),data:cat,origin:byte(bit_if((known!=0),1)|bit_if(concealed,2)|bit_if(held.origin==4 || held.origin==5,4)|bit_if(held.source_token==ANCESTOR_TOKEN,8)|bit_if(held.source_token==ANCESTOR_OTHER,16)) }
     let auto=cat==CARD_FOLLOWER && suppress_enhance(g.players[s])
     if auto { played.phase=1 }
     stage(mut g,played)
@@ -70,7 +70,12 @@ priv fn command_play(mut g:Battle,s:u64,index:u64,mode:u64) {
     if mode!=0 { f.pc=form.body }
     if auto { f.pc=0 }
     else if info.burst!=0 && (mode==0 || enhanced) && bursts_for(mut g,f,info,gauge) { f.pc=0 }
-    submit(mut g,f)
+    if cat==CARD_AMULET && f.pc==0 {
+        // Without text, play and entry are announced before an absorbed
+        // stack departs. Its banish ability waits behind all of them.
+        g.flow.top-=1
+        played_return(mut g,played)
+    } else { submit(mut g,f) }
     if spell { queue_boost(mut g,s,1) }
     if cat==CARD_AMULET { initialize_stack(mut g,s,source,1) }
     schedule_events(mut g)
@@ -96,7 +101,7 @@ priv fn played_return(mut g:Battle,f:Frame) {
         mark(mut g,10,s,id)
         signal(mut g,EV_SPELL_RESOLVED,s,f.source,id,0)
         grave_arrival(mut g,s,id,1,(f.origin&1)!=0,f.source>>4)
-        flag_arrival(mut g.players[s].history,(f.origin&2)!=0,(f.origin&4)!=0,(f.origin&8)!=0)
+        flag_arrival(mut g.players[s].history,(f.origin&2)!=0,(f.origin&4)!=0,(f.origin>>3)&3)
     }
     if observing(g) {
         deliver(mut g,ev)
@@ -200,7 +205,7 @@ priv fn finish_drive_winner(mut g:Battle) {
     if g.played.category==CARD_SPELL {
         for j in 0..g.flow.top {
             let f=g.flow.stack[j]
-            if f.tag==JOB_PROGRAM && f.source==g.played.source && f.pc!=0 { g.incomplete=1 }
+            if f.tag==JOB_PROGRAM && f.source==g.played.source && (f.flags&8)!=0 && f.pc!=0 { g.incomplete=1 }
         }
         if (g.incomplete==0) { g.players[g.played.seat.to_u64()].bonus_shadows+=1 }
     }
@@ -215,12 +220,15 @@ priv fn finish_drive_winner(mut g:Battle) {
     g.flow.defer_events=0
     g.flow.activating=0
     g.flow.suspended=0
+    g.flow.held=0
+    g.flow.postponed=0
     g.flow.accounting=0
     g.flow.awaiting_dispatch=0
     g.flow.stored=0
     g.flow.hold_entry=0
     g.flow.turn_deferral=0
     g.flow.prior_departure=0
+    g.flow.departures=0
     g.flow.holding=0
     g.flow.running=0
     g.flow.steps=0
@@ -237,13 +245,17 @@ priv fn finish_drive_winner(mut g:Battle) {
 priv fn drive(mut g:Battle) {
     while g.winner==2 && g.request.count==0 {
         if g.flow.top==0 {
-            if g.flow.read!=g.flow.written { schedule_events(mut g) }
+            if g.flow.read!=g.flow.written || g.flow.suspended!=0 {
+                schedule_events(mut g)
+                if g.flow.top==0 { continue }
+            }
             else if g.deferred.size>0 { pending_words(mut g) }
             else { break }
         }
         g.flow.steps+=1
         if (g.trace.enabled!=0) { g.trace.steps+=1 }
         assert g.flow.steps<=32768
+        if g.flow.postponed!=0 { run_postponed(mut g) }
         g.flow.top-=1
         let job=g.flow.stack[g.flow.top]
         match job.tag {
@@ -252,6 +264,7 @@ priv fn drive(mut g:Battle) {
             JOB_PROGRAM => execute_instruction(mut g,job),
             JOB_EVENTS => next_notice(mut g),
             JOB_EVENT => next_stage(mut g,job),
+            JOB_RESTORE => restore_events(mut g,job),
             JOB_LISTENER => listen(mut g,job),
             JOB_LISTENER_END => { g.flow.defer_events-=1 },
             JOB_PLAYED => played_return(mut g,job),
@@ -287,10 +300,13 @@ priv fn drive(mut g:Battle) {
     if g.request.count==0 {
         g.strike=AttackFrame {}
         g.flow.suspended=0
+        g.flow.held=0
+        g.flow.postponed=0
         g.flow.accounting=0
         g.flow.awaiting_dispatch=0
         g.flow.snapshots=0
         g.flow.stored=0
+        g.flow.departures=0
         g.flow.steps=0
         g.flow.read=0
         g.flow.written=0

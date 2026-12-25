@@ -129,6 +129,12 @@ priv fn copy_price(c:CopyFace) ->u64 {
     natural((info.packed&127).to_i64()+c.state.cost.to_i64()-reduction)
 }
 
+// 1 copies one card of the other player and 2 a group of them. 3 is a
+// transform, 4 a tracked pair. 5 and 6 are like 1 and 2, but the public pool
+// of names has no known owner.
+priv fn grouped_copy(kind:u8) ->bool { kind==2 || kind==6 }
+priv fn ownerless_copy(kind:u8) ->bool { kind==5 || kind==6 }
+
 priv fn copy_group_active(p:Player,k:u64) ->bool {
     for i in 0..p.cards {
         if p.held[i].copy_group.to_u64()==k { return true }
@@ -191,13 +197,53 @@ priv fn merge_plain_candidate(mut p:Player,index:u64,tok:u64) {
     p.copy_pool=out
 }
 
+// The candidate at one row of a public casualty record, or 0. A shared draw
+// takes the first card of each name and never repeats one already revealed.
+priv fn history_face(p:Player,h:CardState,j:u64) ->u64 {
+    let tok=p.history.casualties[j].token.to_u64()
+    if tok==0 || (h.copy_filter!=0 && !match_entry(h.copy_filter,BOOK[tok].packed)) { return 0 }
+    if h.copy_group==0 { return tok }
+    for k in 0..p.copy_pool.exits.to_u64() {
+        if p.copy_pool.group[k]==h.copy_group && p.copy_pool.left[k]==tok { return 0 }
+    }
+    for k in 0..j {
+        let prior=p.history.casualties[k].token.to_u64()
+        if prior!=0 && BOOK[prior].name==BOOK[tok].name &&
+            (h.copy_filter==0 || match_entry(h.copy_filter,BOOK[prior].packed)) { return 0 }
+    }
+    tok
+}
+
+priv fn has_copy_exit(p:Player,k:u64) ->bool {
+    for j in 0..p.copy_pool.exits.to_u64() { if p.copy_pool.group[j].to_u64()==k { return true } }
+    false
+}
+
+priv fn history_width(h:CardState) ->u64 { std.num.min(h.copy_history.to_u64(),256) }
+
+priv fn history_match(p:Player,h:CardState,tok:u64) ->bool {
+    for j in 0..history_width(h) {
+        if p.history.casualties[j].token.to_u64()==tok { return history_face(p,h,j)==tok }
+    }
+    false
+}
+
 // A revealed name can correspond to several physical candidates. Record
 // the entire compatible set. A later known price can narrow the matching.
 priv fn record_copy_exit(mut p:Player,i:u64,tok:u64,paid:u8) {
     let h=p.held[i]
     let k=h.copy_group.to_u64()
-    if k==0 || h.copy_kind!=2 || (p.shown[i]!=0) || !only_copy_group(p,i) { return }
+    if k==0 || (p.shown[i]!=0) || !only_copy_group(p,i) { return }
     let n=p.copy_pool.exits.to_u64()
+    if h.copy_history!=0 {
+        if n>=9 || !history_match(p,h,tok) { return }
+        p.copy_pool.left[n]=tok
+        p.copy_pool.right[n]=0
+        p.copy_pool.group[n]=byte(k)
+        p.copy_pool.exits+=1
+        return
+    }
+    if !grouped_copy(h.copy_kind) { return }
     if n>=9 || p.copy_pool.count[k]==0 { return }
     let at=p.copy_pool.begin[k].to_u64()
     let low:u64=0
@@ -304,8 +350,8 @@ priv fn boost_copy_pool(mut p:Player,k:u64,n:u64) {
     p.copy_pool=out
 }
 
-priv fn fold_copy_pool_price(mut p:Player,k:u64,perm_delta:i64,timed_delta:i64,turn:u64) {
-    if k==0 || (perm_delta==0 && timed_delta==0) || p.copy_pool.count[k]==0 { return }
+priv fn fold_copy_pool_price(mut p:Player,k:u64,perm_delta:i64,timed_delta:i64,turn:u64,marks:u8) {
+    if k==0 || marks==0 || p.copy_pool.count[k]==0 { return }
     let out=copy_groups(p,k)
     let bit=copy_bit(k)
     out.price_unknown=out.price_unknown|(p.copy_pool.price_unknown&bit)
@@ -314,7 +360,7 @@ priv fn fold_copy_pool_price(mut p:Player,k:u64,perm_delta:i64,timed_delta:i64,t
     let at=p.copy_pool.begin[k].to_u64()
     for _ in 0..p.copy_pool.count[k].to_u64() {
         let c=unpack_face(p.copy_pool,mut at)
-        fold_copy_face_pub(mut c,perm_delta,timed_delta,turn,0,0,0)
+        fold_copy_face_pub(mut c,perm_delta,timed_delta,turn,marks,0,0,0)
         pack_face(mut out,k,c)
     }
     for j in 0..p.copy_pool.exits.to_u64() {
@@ -328,13 +374,11 @@ priv fn fold_copy_pool_price(mut p:Player,k:u64,perm_delta:i64,timed_delta:i64,t
     p.copy_pool=out
 }
 
-priv fn fold_copy_face_pub(mut c:CopyFace,perm_delta:i64,timed_delta:i64,reset:u64,pub_atk:i16,pub_hp:i16,pub_evo:u8) {
-    if perm_delta!=0 {
-        c.state.cost+=perm_delta.to_i16()
-        if c.state.reset_at!=0 { c.state.baseline+=perm_delta.to_i16() }
-        c.state.flags=c.state.flags|4
-    }
-    if timed_delta!=0 {
+priv fn fold_copy_face_pub(mut c:CopyFace,perm_delta:i64,timed_delta:i64,reset:u64,marks:u8,pub_atk:i16,pub_hp:i16,pub_evo:u8) {
+    c.state.cost+=perm_delta.to_i16()
+    if c.state.reset_at!=0 { c.state.baseline+=perm_delta.to_i16() }
+    c.state.flags=c.state.flags|(marks&4)
+    if (marks&8)!=0 {
         if c.state.reset_at==0 {
             c.state.baseline=c.state.cost
             c.state.reset_at=byte(reset)
@@ -401,7 +445,7 @@ priv fn record_copy_filter(mut g:Battle,f:Frame,op:Instruction,owner:u64) {
     let done:u16=0
     for j in 0..g.players[owner].cards {
         let h=g.players[owner].held[j]
-        if h.copy_kind==0 || h.copy_group==0 { continue }
+        if h.copy_kind==0 || ownerless_copy(h.copy_kind) || h.copy_group==0 { continue }
         let k=h.copy_group.to_u64()
         if g.players[owner].copy_pool.count[k]==0 { continue }
         let perm_delta=h.known_more.to_i64()-h.known_less.to_i64()
@@ -410,6 +454,7 @@ priv fn record_copy_filter(mut g:Battle,f:Frame,op:Instruction,owner:u64) {
         let pub_atk=h.public_atk
         let pub_hp=h.public_hp
         let pub_evo=h.public_evo
+        let marks=price_marks(h)
         fold_copy_price(mut h)
         h.public_atk=0
         h.public_hp=0
@@ -425,7 +470,7 @@ priv fn record_copy_filter(mut g:Battle,f:Frame,op:Instruction,owner:u64) {
         let at=g.players[owner].copy_pool.begin[k].to_u64()
         for _ in 0..g.players[owner].copy_pool.count[k].to_u64() {
             let c=unpack_face(g.players[owner].copy_pool,mut at)
-            fold_copy_face_pub(mut c,perm_delta,timed_delta,reset,pub_atk,pub_hp,pub_evo)
+            fold_copy_face_pub(mut c,perm_delta,timed_delta,reset,marks,pub_atk,pub_hp,pub_evo)
             if match_entry(op.filter,BOOK[c.token.to_u64()].packed) {
                 apply_copy_hand_op(mut c,op,g.turn)
             }

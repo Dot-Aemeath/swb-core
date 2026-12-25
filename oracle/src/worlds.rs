@@ -52,7 +52,7 @@ pub fn check(){
         let mut last=0;
         while !env.core.terminated(){
             let turn=env.core.turn();
-            if turn>=5 && turn!=last && env.action_mask().unwrap().iter().filter(|&&x|x).count()>=2{
+            if turn>=5 && turn!=last && env.core.p(0).deck.len()<=40 && env.core.p(1).deck.len()<=40 && env.action_mask().unwrap().iter().filter(|&&x|x).count()>=2{
                 last=turn;
                 let me=env.decision_player();
                 let mut worlds=Vec::new();

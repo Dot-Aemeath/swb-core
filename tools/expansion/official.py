@@ -15,7 +15,8 @@ import re
 import sqlite3
 import urllib.request
 
-BASE = Path(__file__).resolve().parents[3] / "swb-core" / "data" / "bundle.json"
+_DATA = Path(__file__).resolve().parents[3] / "swb-core" / "data"
+BASE = _DATA / "archive" / "bundle-982.json" if (_DATA / "archive" / "bundle-982.json").is_file() else _DATA / "bundle.json"
 INDEX = Path(__file__).with_name("official.json")
 ORIGIN = "https://shadowverse-wb.com"
 PACK = ORIGIN + "/web/CardSet/cardList?card_set_id={}"

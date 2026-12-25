@@ -187,7 +187,7 @@ priv fn summon_entity(mut g:Battle,s:u64,word:u64,mode:u64,created:bool,via:u64,
     if obj==0 { return 0 }
     let j=locate(g,obj)
     if via==7 { g.players[s].perm[j].reanimated=1 }
-    if via==6 || via==20 || via==22 { g.players[s].perm[j].copied=1 }
+    if via==6 || via==10 || via==20 || via==22 { g.players[s].perm[j].copied=1 }
     let amulet=g.players[s].perm[j].amulet
     let id=word>>32
     if (amulet==0) {
@@ -257,11 +257,11 @@ priv fn discard_card(mut g:Battle,f:Frame,s:u64,j:u64) {
     r.index=f.scope
     let created=g.players[s].created[j]
     let concealed=private_origin(g.players[s],j)
-    let transformed=g.players[s].held[j].origin>=4
+    let transformed=g.players[s].held[j].origin==4 || g.players[s].held[j].origin==5
     let inherited=g.players[s].held[j].source_token
     exit_hand(mut g.players[s],j)
     grave_arrival(mut g,s,id,7,(created!=0),source>>4)
-    flag_arrival(mut g.players[s].history,concealed,transformed,(inherited!=0))
+    flag_arrival(mut g.players[s].history,concealed,transformed,inherited)
     log_card(mut g.players[s].history,id,2,g.turn)
     mark(mut g,34,s,id)
     let ev=captured(g,EV_CARD_DISCARDED,s,source,id)
@@ -297,15 +297,14 @@ priv fn bounce(mut g:Battle,f:Frame,obj:u32,deck:bool,all_hand:bool=false) {
         let info=definition(card>>32)
         let adjustment=if (info.traits&PASS_SPELLBOOST_COST_REDUCTION)!=0 { boosts.to_i64() } else { 0 }
         let raw=(info.packed&127).to_i64()+held.cost.to_i64()-adjustment
-        if !all_hand { link_private_exit(mut g.players[s],false) }
-        public_hand_return(mut g.players[s],i,all_hand)
+        let names:Vec<u16>=[]
         if all_hand {
-            if (g.players[s].shown[i]==0) {
-                forget_ambiguous(mut g.players[s],0)
-                retire_tutors(mut g.players[s].history,0,255,0)
-            }
-            compact_hand(mut g.players[s],i)
-        } else { private_exit(mut g.players[s],i,0) }
+            retire_span(mut g.players[s])
+            obscure_private(mut g.players[s],i)
+            if g.players[s].shown[i]!=0 { names.push(book_index(card>>32).to_u16()) }
+        } else { names=private_exit(mut g.players[s],i,true) }
+        public_hand_return(mut g.players[s],names)
+        compact_hand(mut g.players[s],i)
         let index=insert_card(mut g,s,card,boosts)
         g.players[s].deck_prices[index]=DeckPrice {below_zero:byte(natural(-raw)),reset_at:held.reset_at,baseline:held.baseline,modified:held.flags&12}
         if held.reset_at!=0 { g.players[s].temporary_deck=1 }
@@ -339,7 +338,6 @@ priv fn bounce(mut g:Battle,f:Frame,obj:u32,deck:bool,all_hand:bool=false) {
             else if (u.concealed!=0) { 6 }
             else if (a.reanimated!=0) { 1 }
             else if (a.copied!=0) { 3 }
-            else if u.generated!=0 && u.id<90000000 { 2 }
             else { 0 }
         g.players[s].held[k]=CardState {entity:g.entities.to_u32(),fusion:a.fusion,origin,source_token:u.source_token}
         g.players[s].spells[k]=0
@@ -406,8 +404,8 @@ priv fn hand_effect(mut g:Battle,f:Frame,op:Instruction,obj:u32,a:i64,b:i64) ->b
         g.players[s].held[j].last=0
         g.players[s].held[j].extra_last=0
     } else if k==OP_BANISH_HAND {
-        link_private_exit(mut g.players[s],true)
-        private_exit(mut g.players[s],j,0)
+        let _names=private_exit(mut g.players[s],j,false)
+        compact_hand(mut g.players[s],j)
         exile_private(mut g,s,card>>32,1)
     } else if k==OP_SUMMON_FROM_HAND {
         if g.players[s].count<5 && info.category==CARD_FOLLOWER && match_entry(op.filter,card) {
@@ -490,7 +488,7 @@ priv fn inherit_hand(mut g:Battle,obj:u32,h:CardState) {
 
 priv fn exile_private(mut g:Battle,s:u64,id:u64,reason:u64) {
     let n=g.players[s].history.banished
-    g.players[s].history.exile[n&15]=book_index(id).to_u16()
+    g.players[s].history.exile[n&127]=book_index(id).to_u16()
     g.players[s].history.banished+=1
     note(mut g,39,s,id,0,0,reason)
     announce(mut g,EV_CARD_BANISHED,s,0,id)
@@ -507,7 +505,10 @@ priv fn change_pile(mut g:Battle,f:Frame,op:Instruction,s:u64,a:i64,b:i64) {
         return
     }
     if k==OP_REDRAW_HAND {
+        retire_span(mut g.players[s])
         g.players[s].history.tutor_count=0
+        clear_links(mut g.players[s].history.links)
+        g.players[s].history.ndiscounts=0
         let n=g.players[s].cards
         for _ in 0..n {
             let obj=hand_ref(g.players[s],s,0)

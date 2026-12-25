@@ -36,7 +36,17 @@ priv fn boost_hand(mut p: Player, amount: u64) {
     }
 }
 
-priv fn distribute(mut g: Battle, s: u64, amount: u64, face: bool) {
+priv fn reveal_dealer(mut g:Battle,f:Frame) {
+    let s=f.seat.to_u64()
+    let j=locate(g,f.source)
+    if f.emblem==0 && j<5 && owner_of(f.source)==s && (g.players[s].board[j].kw&16)!=0 {
+        signal(mut g,EV_AMBUSH_LOST,s,f.source,f.id.to_u64(),0)
+        g.players[s].board[j].kw-=16
+    }
+}
+
+priv fn distribute(mut g: Battle, f: Frame, amount: u64, face: bool) {
+    let s=f.seat.to_u64()
     let left=amount
     for j in 0..g.players[1-s].count {
         if left==0 { break }
@@ -45,10 +55,13 @@ priv fn distribute(mut g: Battle, s: u64, amount: u64, face: bool) {
         effect_hit(mut g,s,1-s,j,n)
         left-=n
     }
-    if face && left>0 {
+    let over=face && left>0
+    if over {
         burn(mut g,s,1-s,left)
-        if g.winner!=2 { note(mut g,23,g.active(),0,0,g.winner,0) }
+        left=0
     }
+    if left<amount { reveal_dealer(mut g,f) }
+    if over && g.winner!=2 { note(mut g,23,g.active(),0,0,g.winner,0) }
     clear_dead(mut g,1-s,false)
 }
 

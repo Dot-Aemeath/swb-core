@@ -1,0 +1,687 @@
+namespace swb
+
+// Fail-closed teacher search contract, V4 cached command validator,
+// and non-poisoning batch slot inspection helpers.
+
+priv const TC_NO_ACTION: u64 = 112
+priv const TC_GRAVE_NEXT_PAGE: u64 = 62
+
+// --- Strict pre-write V4 cached command validator ---
+
+priv enum V4CachedCmd {
+    PlayCard { hand_index: i64, mode_id: str }
+    BeginFusion
+    ActivateAmulet { amulet_id: i64 }
+    UseExtraPP
+    Simple
+}
+
+priv fn mode_kind_matches(mode_id: str, kind: u8) -> bool {
+    if mode_id == "enhance" { return kind == MODE_ENHANCE }
+    if mode_id == "accelerate" { return kind == MODE_ACCELERATE }
+    if mode_id == "crystallize" { return kind == MODE_CRYSTALLIZE }
+    false
+}
+
+priv fn write_v4_cached_action(cmd: V4CachedCmd, a: u64, p: Player, mut out: [u8]) -> Result<(), str> {
+    let cost: u64 = 0
+    let flags: u64 = 0
+    let check_extra = false
+    match cmd {
+        .PlayCard { hand_index, mode_id } => {
+            if hand_index < 0 || hand_index.to_u64() >= p.cards {
+                return .Err("Cached action references an absent hand slot")
+            }
+            let hi = hand_index.to_u64()
+            let card = p.hand[hi]
+            let cid = card >> 32
+            if mode_id.is_empty() {
+                cost = card & 127
+                flags = 0
+            } else {
+                let info = definition(cid)
+                let matched = false
+                if info.modes != 0 {
+                    let fm = FORMS[info.modes.to_u64()]
+                    if mode_kind_matches(mode_id, fm.kind) {
+                        cost = fm.cost.to_u64()
+                        flags = 1 << (fm.kind.to_u64() - 1)
+                        matched = true
+                    }
+                }
+                if !matched {
+                    return .Err("Invalid play mode in cached action")
+                }
+            }
+            check_extra = true
+        }
+        .BeginFusion => {
+            cost = 0
+            flags = 8
+        }
+        .ActivateAmulet { amulet_id } => {
+            if amulet_id <= 0 {
+                return .Err("Missing activation in cached action")
+            }
+            let found = for i in 0..p.count {
+                if p.board[i].entity.to_i64() == amulet_id {
+                    let act = definition(p.board[i].id).activation
+                    if act != 0 {
+                        cost = (act - 1).to_u64()
+                        flags = 16
+                        break true
+                    }
+                }
+            } else { false }
+            if !found {
+                return .Err("Missing activation in cached action")
+            }
+            check_extra = true
+        }
+        .UseExtraPP => {
+            cost = 0
+            flags = 32
+        }
+        .Simple => return .Ok(()),
+    }
+    if a >= 112 || 2 * a + 1 >= out.len() {
+        return .Err("Action exceeds V4 metadata slots")
+    }
+    let extra = check_extra && (p.pending != 0) && cost >= p.mana
+    out[2 * a] = byte(cost)
+    out[2 * a + 1] = byte(flags | bit_if(extra, 32))
+    .Ok(())
+}
+
+// --- Non-poisoning batch slot pool ---
+
+priv struct BatchSlotPool {
+    lanes: Vec<Lane>
+}
+
+priv fn pool_with_slot<T>(pool: BatchSlotPool, idx: u64, f: (Lane) -> Result<T, str>) -> Result<Option<T>, str> {
+    if idx >= pool.lanes.len() { return .Ok(.None) }
+    let v = f(pool.lanes[idx])?
+    .Ok(.Some(v))
+}
+
+priv fn pool_each_slot(pool: BatchSlotPool, f: (Lane) -> Result<(), str>) -> Result<(), str> {
+    for i in 0..pool.lanes.len() {
+        f(pool.lanes[i])?
+    }
+    .Ok(())
+}
+
+// --- EvalPosition (respects graveyard page and decision_player) ---
+
+priv struct EvalPosition {
+    state: Battle
+    perspective: u64
+    page: u64
+}
+
+priv fn apply_eval_page(g: Battle, page: u64) -> Battle {
+    let copy = g.clone()
+    if copy.request.kind == SELECT_GRAVE && copy.request.count != 0 {
+        copy.request.page = byte(page)
+        grave_page(mut copy)
+    }
+    copy
+}
+
+priv fn eval_encode_policy(p: EvalPosition, mut out: [u8]) -> Result<(), str> {
+    let w = out.len()
+    if w != 896 && w != 1024 && w != 1792 {
+        return .Err("unsupported observation width")
+    }
+    let g = apply_eval_page(p.state, p.page)
+    let seat = decide(g)
+    if w == 896 {
+        observe_v2(g, seat, mut out)
+    } else {
+        let m = g.mask()
+        observe_prepared(g, seat, w == 1792, m, mut out)
+    }
+    .Ok(())
+}
+
+priv fn eval_encode_value(p: EvalPosition, mut out: [u8]) -> Result<bool, str> {
+    let w = out.len()
+    if w != 896 && w != 1024 && w != 1792 {
+        return .Err("unsupported observation width")
+    }
+    let g = apply_eval_page(p.state, p.page)
+    let seat = decide(g)
+    if w == 896 {
+        observe_v2(g, seat, mut out)
+    } else {
+        let m = g.mask()
+        observe_prepared(g, seat, w == 1792, m, mut out)
+    }
+    .Ok(seat != p.perspective)
+}
+
+// --- Fail-closed Teacher Search Contract ---
+
+@derive(Copy, std.Eq)
+priv enum SearchIssue {
+    MissingOrNonFiniteValue
+    InvalidPolicyLength
+    NonFiniteLogit
+    InvalidWinValue
+    NonFiniteScore
+    Cancelled
+}
+
+priv fn issue_name(issue: SearchIssue) -> str {
+    match issue {
+        .MissingOrNonFiniteValue => "MissingOrNonFiniteValue"
+        .InvalidPolicyLength => "InvalidPolicyLength"
+        .NonFiniteLogit => "NonFiniteLogit"
+        .InvalidWinValue => "InvalidWinValue"
+        .NonFiniteScore => "NonFiniteScore"
+        .Cancelled => "Cancelled"
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum TeacherEvalKind {
+    Healthy
+    Missing
+    LateInf
+    ShortPolicy
+    LongPolicy
+    NanLogit
+    BadWin
+    HugeScore
+    Stop
+    PageProbe
+}
+
+priv struct PageProbeEntry {
+    stage: str
+    page: u64
+    target_tok: u64
+}
+
+priv struct TeacherEvalState {
+    kind: TeacherEvalKind
+    eval_rows: u64 = 0
+    leaf_calls: u64 = 0
+    fail_on_leaf: u64 = 5
+    probe_log: Vec<PageProbeEntry> = []
+}
+
+priv fn tc_f32_nan() -> f32 {
+    let z: f64 = 0.0
+    (z / z).to_f32()
+}
+
+priv fn tc_f32_inf() -> f32 {
+    let one: f64 = 1.0
+    let z: f64 = 0.0
+    (one / z).to_f32()
+}
+
+priv fn tc_f32_finite(x: f32) -> bool {
+    std.f64.is_finite(x.to_f64())
+}
+
+priv fn tc_u16_le(buf: [u8], off: u64) -> u64 {
+    buf[off].to_u64() | (buf[off + 1].to_u64() << 8)
+}
+
+priv fn tc_eval_cancelled(ev: TeacherEvalState) -> bool {
+    ev.kind == .Stop
+}
+
+priv fn tc_eval_win_value(ev: TeacherEvalState) -> f32 {
+    if ev.kind == .BadWin { -1.0 } else { 1.0 }
+}
+
+priv fn tc_probe_inspect(mut ev: TeacherEvalState, stage: str, p: EvalPosition) {
+    let row: [u8; 1024] = [0; 1024]
+    let seat = decide(p.state)
+    assert seat == p.perspective
+    assert eval_encode_policy(p, mut row) is .Ok(_)
+    let target = tc_u16_le(row, 226)
+
+    // Verify V2 (896) and V3 (1024) value rows match policy row & flip iff perspective != seat.
+    let own2: [u8; 896] = [0; 896]
+    let opp2: [u8; 896] = [0; 896]
+    let .Ok(flip_own2) = eval_encode_value(p, mut own2) else { assert false; return }
+    let .Ok(flip_opp2) = eval_encode_value(EvalPosition { state: p.state.clone(), perspective: 1 - seat, page: p.page }, mut opp2) else { assert false; return }
+    assert !flip_own2 && flip_opp2
+    for i in 0..896 { assert own2[i] == opp2[i] && own2[i] == row[i] }
+
+    let own3: [u8; 1024] = [0; 1024]
+    let opp3: [u8; 1024] = [0; 1024]
+    let .Ok(flip_own3) = eval_encode_value(p, mut own3) else { assert false; return }
+    let .Ok(flip_opp3) = eval_encode_value(EvalPosition { state: p.state.clone(), perspective: 1 - seat, page: p.page }, mut opp3) else { assert false; return }
+    assert !flip_own3 && flip_opp3
+    for i in 0..1024 { assert own3[i] == opp3[i] && own3[i] == row[i] }
+
+    // Verify V4 (1792) policy & value match, version byte == 4, and wrong width fails.
+    let pol4: [u8; 1792] = [0; 1792]
+    let val4: [u8; 1792] = [0; 1792]
+    assert eval_encode_policy(p, mut pol4) is .Ok(_)
+    let .Ok(flip4) = eval_encode_value(EvalPosition { state: p.state.clone(), perspective: 1 - seat, page: p.page }, mut val4) else { assert false; return }
+    assert flip4 && val4[0] == 4
+    for i in 0..1792 { assert pol4[i] == val4[i] }
+    let bad: [u8; 1791] = [0; 1791]
+    assert eval_encode_policy(p, mut bad) is .Err(_)
+
+    ev.probe_log.push(PageProbeEntry { stage: stage.clone(), page: p.page, target_tok: target })
+}
+
+priv fn tc_eval_policy_batch(mut ev: TeacherEvalState, stage: str, ps: [EvalPosition]) -> Option<Vec<f32>> {
+    if ev.kind == .PageProbe {
+        for i in 0..ps.len() { tc_probe_inspect(mut ev, stage, ps[i]) }
+        let out: Vec<f32> = []
+        for _ in 0..ps.len() {
+            for a in 0..112 { out.push(if a == TC_GRAVE_NEXT_PAGE { 1.0 } else { 0.0 }) }
+        }
+        return .Some(out)
+    }
+    let n = ps.len() * 112
+    let len = match ev.kind {
+        .ShortPolicy => if n > 0 { n - 1 } else { 0 }
+        .LongPolicy => n + 1
+        _ => n
+    }
+    let out: Vec<f32> = []
+    for _ in 0..len { out.push(0.0) }
+    match ev.kind {
+        .ShortPolicy | .LongPolicy | .Healthy | .BadWin | .HugeScore | .Stop | .PageProbe => .Some(out),
+        .NanLogit => {
+            if !out.is_empty() { out[out.len() - 1] = tc_f32_nan() }
+            .Some(out)
+        }
+        .Missing | .LateInf => .None,
+    }
+}
+
+priv fn tc_eval_values(mut ev: TeacherEvalState, ps: [EvalPosition], leaves: bool, mut out: [f32]) {
+    ev.eval_rows += ps.len()
+    match ev.kind {
+        .Missing => {
+            // Deliberately leave `out` untouched (pre-filled with NaN).
+        }
+        .LateInf => {
+            for x in mut out { x = 0.0 }
+            if leaves {
+                let c = ev.leaf_calls
+                ev.leaf_calls += 1
+                if c == ev.fail_on_leaf && !out.is_empty() {
+                    out[out.len() - 1] = tc_f32_inf()
+                }
+            }
+        }
+        .HugeScore => {
+            for x in mut out { x = 3.4028234e38 }
+        }
+        .PageProbe => {
+            let tag = if leaves { "leaf" } else { "beam" }
+            for i in 0..ps.len() { tc_probe_inspect(mut ev, tag, ps[i]) }
+            for x in mut out { x = 0.25 }
+        }
+        _ => {
+            for x in mut out { x = 0.125 }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct TeacherCfg {
+    worlds: u64 = 1
+    prior_k: u64 = 0
+    step_prior_k: u64 = 0
+    max_depth: u64 = 1
+    allow_privileged: bool = false
+}
+
+@derive(Copy)
+priv struct TeacherStats {
+    errors: u64 = 0
+    first_error: Option<SearchIssue> = .None
+}
+
+@derive(Copy)
+priv struct ScoredGroup {
+    action: u64
+    score: f32
+}
+
+priv struct TeacherAnalysis {
+    action: u64 = TC_NO_ACTION
+    trivial: bool = false
+    q_acts: Vec<u64> = []
+    q_vals: Vec<f32> = []
+    line: Vec<u64> = []
+    stats: TeacherStats = TeacherStats {}
+}
+
+priv fn tc_legal_acts(g: Battle) -> Vec<u64> {
+    let m = g.mask()
+    let out: Vec<u64> = []
+    for a in 0..112 {
+        if m.contains(a) { out.push(a) }
+    }
+    out
+}
+
+priv fn tc_validate_policy(logits: [f32], n_rows: u64) -> Option<SearchIssue> {
+    if logits.len() != n_rows * 112 { return .Some(.InvalidPolicyLength) }
+    for i in 0..logits.len() {
+        if !tc_f32_finite(logits[i]) { return .Some(.NonFiniteLogit) }
+    }
+    .None
+}
+
+priv fn tc_eval_checked(
+    mut ev: TeacherEvalState,
+    ps: [EvalPosition],
+    leaves: bool,
+    mut stats: TeacherStats,
+) -> Option<Vec<f32>> {
+    if tc_eval_cancelled(ev) {
+        stats.errors += 1
+        if stats.first_error.is_none() { stats.first_error = .Some(.Cancelled) }
+        return .None
+    }
+    let wv = tc_eval_win_value(ev)
+    if !tc_f32_finite(wv) || wv <= 0.0 {
+        stats.errors += 1
+        if stats.first_error.is_none() { stats.first_error = .Some(.InvalidWinValue) }
+        return .None
+    }
+    let out: Vec<f32> = []
+    let nan = tc_f32_nan()
+    for _ in 0..ps.len() { out.push(nan) }
+    tc_eval_values(mut ev, ps, leaves, mut out.items.slice_mut(0, ps.len()))
+    for i in 0..out.len() {
+        if !tc_f32_finite(out[i]) {
+            stats.errors += 1
+            if stats.first_error.is_none() { stats.first_error = .Some(.MissingOrNonFiniteValue) }
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+priv fn tc_fail_empty_groups(n: u64) -> Vec<Vec<ScoredGroup>> {
+    let empty: Vec<Vec<ScoredGroup>> = []
+    for _ in 0..n { empty.push([]) }
+    empty
+}
+
+priv fn teacher_plan_many(
+    roots: [EvalPosition],
+    mut ev: TeacherEvalState,
+    cfg: TeacherCfg,
+    mut stats: TeacherStats,
+) -> Vec<Vec<ScoredGroup>> {
+    let n = roots.len()
+    if n == 0 { return [] }
+    if tc_eval_cancelled(ev) {
+        stats.errors += 1
+        if stats.first_error.is_none() { stats.first_error = .Some(.Cancelled) }
+        return tc_fail_empty_groups(n)
+    }
+    let wv = tc_eval_win_value(ev)
+    if !tc_f32_finite(wv) || wv <= 0.0 {
+        stats.errors += 1
+        if stats.first_error.is_none() { stats.first_error = .Some(.InvalidWinValue) }
+        return tc_fail_empty_groups(n)
+    }
+    let step_logits: Option<Vec<f32>> = if cfg.step_prior_k > 0 {
+        let .Some(lg) = tc_eval_policy_batch(mut ev, "step", roots) else {
+            return tc_fail_empty_groups(n)
+        }
+        if tc_validate_policy(lg, n) is .Some(issue) {
+            stats.errors += 1
+            if stats.first_error.is_none() { stats.first_error = .Some(issue) }
+            return tc_fail_empty_groups(n)
+        }
+        .Some(lg)
+    } else { .None }
+
+    // Expand each root by legal actions (filtered by step_prior_k when set).
+    let child_world: Vec<u64> = []
+    let child_act: Vec<u64> = []
+    let child_pos: Vec<EvalPosition> = []
+    for wi in 0..n {
+        let r = roots[wi]
+        let acts = tc_legal_acts(r.state)
+        let keep = acts
+        if step_logits is .Some(lg) && cfg.step_prior_k > 0 && keep.len() > cfg.step_prior_k {
+            let ranked: Vec<u64> = []
+            for ai in 0..keep.len() {
+                let a = keep[ai]
+                let sc = lg[wi * 112 + a]
+                let pos = ranked.len()
+                ranked.push(a)
+                while pos > 0 && lg[wi * 112 + ranked[pos - 1]] < sc {
+                    ranked[pos] = ranked[pos - 1]
+                    pos -= 1
+                }
+                ranked[pos] = a
+            }
+            keep = ranked.slice(0, cfg.step_prior_k)
+        }
+        for ai in 0..keep.len() {
+            let a = keep[ai]
+            let next = apply_eval_page(r.state, r.page)
+            let _ = next.step(a)
+            let npage = if next.request.kind == SELECT_GRAVE && next.request.count != 0 {
+                next.request.page.to_u64()
+            } else { 0 }
+            child_world.push(wi)
+            child_act.push(a)
+            child_pos.push(EvalPosition { state: next, perspective: r.perspective, page: npage })
+        }
+    }
+    if child_pos.is_empty() { return tc_fail_empty_groups(n) }
+
+    // Beam evaluation followed by leaf evaluation (matches Rust plan_many boundary).
+    let .Some(_) = tc_eval_checked(mut ev, child_pos, false, mut stats) else {
+        return tc_fail_empty_groups(n)
+    }
+    let .Some(leaf_vals) = tc_eval_checked(mut ev, child_pos, true, mut stats) else {
+        return tc_fail_empty_groups(n)
+    }
+
+    let groups: Vec<Vec<ScoredGroup>> = tc_fail_empty_groups(n)
+    for ci in 0..child_pos.len() {
+        let wi = child_world[ci]
+        let v = leaf_vals[ci]
+        groups[wi].push(ScoredGroup { action: child_act[ci], score: v })
+    }
+    groups
+}
+
+priv fn teacher_analyze(
+    root: Battle,
+    cfg: TeacherCfg,
+    belief: ParsedBelief,
+    mut ev: TeacherEvalState,
+    seed: u64,
+) -> TeacherAnalysis {
+    let out = TeacherAnalysis {}
+    let seat = decide(root)
+    let page = if root.request.kind == SELECT_GRAVE && root.request.count != 0 {
+        root.request.page.to_u64()
+    } else { 0 }
+    let acts = tc_legal_acts(root)
+    if acts.len() <= 1 {
+        out.trivial = true
+        out.action = if acts.len() == 1 { acts[0] } else { TC_NO_ACTION }
+        return out
+    }
+    if tc_eval_cancelled(ev) {
+        out.stats.errors = 1
+        out.stats.first_error = .Some(.Cancelled)
+        return out
+    }
+    let wv = tc_eval_win_value(ev)
+    if !tc_f32_finite(wv) || wv <= 0.0 {
+        out.stats.errors = 1
+        out.stats.first_error = .Some(.InvalidWinValue)
+        return out
+    }
+    let root_pos = EvalPosition { state: root.clone(), perspective: seat, page }
+    if cfg.prior_k > 0 {
+        if tc_eval_policy_batch(mut ev, "root", [root_pos]) is .Some(lg) {
+            if tc_validate_policy(lg, 1) is .Some(issue) {
+                out.stats.errors = 1
+                out.stats.first_error = .Some(issue)
+                return out
+            }
+        }
+    }
+    let nw = std.num.max(cfg.worlds, 1)
+    let worlds: Vec<EvalPosition> = []
+    let rng = SearchRng.new(seed)
+    for wi in 0..nw {
+        let w = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+        let wrng = SearchRng.new(rng.next() ^ wi)
+        if !determinize_battle(root, seat, belief, mut wrng, cfg.allow_privileged, mut w) {
+            out.stats.errors = 1
+            out.stats.first_error = .Some(.Cancelled)
+            return out
+        }
+        worlds.push(EvalPosition { state: w, perspective: seat, page })
+    }
+    let groups = teacher_plan_many(worlds, mut ev, cfg, mut out.stats)
+    if out.stats.first_error.is_some() {
+        return out
+    }
+    // Aggregate scores across worlds per action; overflow to Inf fails closed!
+    let sums: Map<u64, f32> = Map.new()
+    let counts: Map<u64, u64> = Map.new()
+    for wi in 0..groups.len() {
+        for gi in 0..groups[wi].len() {
+            let item = groups[wi][gi]
+            let prev = sums.lookup(item.action) ?? 0.0
+            let next_sum = prev + item.score
+            if !tc_f32_finite(next_sum) {
+                out.stats.errors = 1
+                out.stats.first_error = .Some(.NonFiniteScore)
+                return out
+            }
+            sums.insert(item.action, next_sum)
+            counts.insert(item.action, (counts.lookup(item.action) ?? 0) + 1)
+        }
+    }
+    let best_a = TC_NO_ACTION
+    let best_v: f32 = -3.4028234e38
+    for ai in 0..acts.len() {
+        let a = acts[ai]
+        let c = counts.lookup(a) ?? 0
+        if c == 0 { continue }
+        let mean = (sums.lookup(a) ?? 0.0) / c.to_f32()
+        if !tc_f32_finite(mean) {
+            out.stats.errors = 1
+            out.stats.first_error = .Some(.NonFiniteScore)
+            return out
+        }
+        out.q_acts.push(a)
+        out.q_vals.push(mean)
+        if best_a == TC_NO_ACTION || mean > best_v {
+            best_a = a
+            best_v = mean
+        }
+    }
+    out.action = best_a
+    if best_a != TC_NO_ACTION { out.line.push(best_a) }
+    out
+}
+
+priv struct TeacherGameResult {
+    winner: Option<u64> = .None
+    error: Option<str> = .None
+    steps: u64 = 0
+}
+
+@derive(Copy)
+priv struct TeacherBatchRow {
+    game_idx: u64
+    q_mask: u8
+    obs_byte0: u8
+    q_val: f32
+}
+
+priv struct TeacherGenBatch {
+    rows: Vec<TeacherBatchRow> = []
+    results: Vec<TeacherGameResult> = []
+}
+
+@overflow(wrap)
+priv fn tc_mix_seed(seed: u64, ply: u64) -> u64 {
+    seed ^ (ply * 0x9e3779b97f4a7c15)
+}
+
+priv fn teacher_play_game(
+    init: Battle,
+    cfg: TeacherCfg,
+    belief: ParsedBelief,
+    mut ev: TeacherEvalState,
+    seed: u64,
+    game_idx: u64,
+    max_plies: u64,
+) -> (TeacherGameResult, Vec<TeacherBatchRow>) {
+    let g = init.clone()
+    let pending_rows: Vec<TeacherBatchRow> = []
+    let plies: u64 = 0
+    while g.winner == 2 && plies < max_plies {
+        let a = teacher_analyze(g, cfg, belief, mut ev, tc_mix_seed(seed, plies))
+        if a.stats.first_error is .Some(issue) {
+            return (TeacherGameResult { winner: .None, error: .Some(issue_name(issue)), steps: plies }, [])
+        }
+        if !a.trivial {
+            let obs: [u8; 1024] = [0; 1024]
+            observe(g, decide(g), false, mut obs)
+            let qv = if a.q_vals.is_empty() { 0.0 } else { a.q_vals[0] }
+            pending_rows.push(TeacherBatchRow { game_idx, q_mask: 1, obs_byte0: obs[0], q_val: qv })
+        }
+        if a.action == TC_NO_ACTION || !g.step(a.action) {
+            return (TeacherGameResult { winner: .None, error: .Some("illegal action"), steps: plies }, [])
+        }
+        plies += 1
+    }
+    let win: Option<u64> = if g.winner < 2 { .Some(g.winner) } else { .Some(0) }
+    (TeacherGameResult { winner: win, error: .None, steps: plies }, pending_rows)
+}
+
+priv fn teacher_generate(
+    games: [Battle],
+    teacher_count: u64,
+    cfg: TeacherCfg,
+    belief: ParsedBelief,
+    mut ev: TeacherEvalState,
+    seed: u64,
+    max_plies: u64,
+) -> TeacherGenBatch {
+    let batch = TeacherGenBatch {}
+    if teacher_count == 0 || teacher_count > 256 {
+        for _ in 0..games.len() {
+            batch.results.push(TeacherGameResult {
+                winner: .None,
+                error: .Some("expected 1..=256 teachers"),
+                steps: 0,
+            })
+        }
+        return batch
+    }
+    for gi in 0..games.len() {
+        let (res, rows) = teacher_play_game(games[gi], cfg, belief, mut ev, seed + gi, gi, max_plies)
+        let ok_game = res.error.is_none()
+        batch.results.push(res)
+        if ok_game {
+            for ri in 0..rows.len() {
+                batch.rows.push(rows[ri])
+            }
+        }
+    }
+    batch
+}

@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 436" role="img" aria-label="swb-core blood 分支，相对 Rust 版的速度倍率">
+<defs><linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5c0010"/><stop offset="1" stop-color="#d3122e"/></linearGradient>
+<linearGradient id="r" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#7a0014"/><stop offset="1" stop-color="#ee1c3b"/></linearGradient></defs>
+<rect width="1200" height="436" fill="#12060a"/>
+<path d="M0 0H1200V40C1163.0 40 1147.0 46 1147.0 62V104A17.0 17.0 0 0 1 1113.0 104V62C1113.0 46 1097.0 40 1097.0 40C1080.0 40 1064.0 46 1064.0 62V76A14.0 14.0 0 0 1 1036.0 76V62C1036.0 46 1020.0 40 1020.0 40C1001.0 40 985.0 46 985.0 62V140A20.0 20.0 0 0 1 945.0 140V62C945.0 46 929.0 40 929.0 40C910.0 40 894.0 46 894.0 62V64A14.0 14.0 0 0 1 866.0 64V62C866.0 46 850.0 40 850.0 40C831.0 40 815.0 46 815.0 62V112A15.0 15.0 0 0 1 785.0 112V62C785.0 46 769.0 40 769.0 40C748.0 40 732.0 46 732.0 62V52A17.0 17.0 0 0 1 698.0 52V62C698.0 46 682.0 40 682.0 40C660.0 40 644.0 46 644.0 62V88A14.0 14.0 0 0 1 616.0 88V62C616.0 46 600.0 40 600.0 40C573.0 40 557.0 46 557.0 62V58A17.0 17.0 0 0 1 523.0 58V62C523.0 46 507.0 40 507.0 40C486.0 40 470.0 46 470.0 62V104A15.0 15.0 0 0 1 440.0 104V62C440.0 46 424.0 40 424.0 40C406.0 40 390.0 46 390.0 62V66A15.0 15.0 0 0 1 360.0 66V62C360.0 46 344.0 40 344.0 40C326.0 40 310.0 46 310.0 62V150A20.0 20.0 0 0 1 270.0 150V62C270.0 46 254.0 40 254.0 40C234.0 40 218.0 46 218.0 62V74A13.0 13.0 0 0 1 192.0 74V62C192.0 46 176.0 40 176.0 40C154.0 40 138.0 46 138.0 62V118A18.0 18.0 0 0 1 102.0 118V62C102.0 46 86.0 40 86.0 40C71.0 40 55.0 46 55.0 62V60A15.0 15.0 0 0 1 25.0 60V62C25.0 46 9.0 40 9.0 40L0 40Z" fill="url(#b)"/>
+<ellipse cx="34.6" cy="58" rx="3.0" ry="6.6" fill="#fff" opacity=".35"/>
+<ellipse cx="113.5" cy="116" rx="3.6" ry="7.9" fill="#fff" opacity=".35"/>
+<ellipse cx="200.3" cy="72" rx="2.6" ry="5.7" fill="#fff" opacity=".35"/>
+<ellipse cx="282.8" cy="148" rx="4.0" ry="8.8" fill="#fff" opacity=".35"/>
+<ellipse cx="369.6" cy="64" rx="3.0" ry="6.6" fill="#fff" opacity=".35"/>
+<ellipse cx="449.6" cy="102" rx="3.0" ry="6.6" fill="#fff" opacity=".35"/>
+<ellipse cx="533.9" cy="56" rx="3.4" ry="7.5" fill="#fff" opacity=".35"/>
+<ellipse cx="625.0" cy="86" rx="2.8" ry="6.2" fill="#fff" opacity=".35"/>
+<ellipse cx="708.9" cy="50" rx="3.4" ry="7.5" fill="#fff" opacity=".35"/>
+<ellipse cx="794.6" cy="110" rx="3.0" ry="6.6" fill="#fff" opacity=".35"/>
+<ellipse cx="875.0" cy="62" rx="2.8" ry="6.2" fill="#fff" opacity=".35"/>
+<ellipse cx="957.8" cy="138" rx="4.0" ry="8.8" fill="#fff" opacity=".35"/>
+<ellipse cx="1045.0" cy="74" rx="2.8" ry="6.2" fill="#fff" opacity=".35"/>
+<ellipse cx="1123.9" cy="102" rx="3.4" ry="7.5" fill="#fff" opacity=".35"/>
+<path d="M150 208c26 38 44 62 44 90a44 44 0 0 1-88 0c0-28 18-52 44-90z" fill="url(#b)"/><path d="M128 300a22 22 0 0 0 16 22" stroke="#fff" stroke-width="6" stroke-linecap="round" fill="none" opacity=".5"/>
+<text x="222" y="282" font-family="Segoe UI,Noto Sans SC,Microsoft YaHei,sans-serif" font-size="62" font-weight="800" fill="#fff">swb-core</text><text x="224" y="328" font-family="Segoe UI,Noto Sans SC,Microsoft YaHei,sans-serif" font-size="32" font-weight="600" fill="#ff5a70">blood</text>
+<line x1="858" y1="182" x2="858" y2="394" stroke="#fff" stroke-opacity=".55" stroke-dasharray="4 5"/><text x="858" y="416" text-anchor="middle" font-family="Segoe UI,Noto Sans SC,Microsoft YaHei,sans-serif" font-size="16" fill="#d9c3c8">Rust 1×</text>
+<text x="726" y="211" text-anchor="end" font-family="Segoe UI,Noto Sans SC,Microsoft YaHei,sans-serif" font-size="18" fill="#f0dfe2">关键词对战</text><path d="M740 192h333.9a13 13 0 0 1 0 26h-333.9z" fill="url(#r)"/><text x="1096.9" y="212" font-family="Segoe UI,Noto Sans SC,Microsoft YaHei,sans-serif" font-size="19" font-weight="700" fill="#fff">2.94×</text>
+<text x="726" y="253" text-anchor="end" font-family="Segoe UI,Noto Sans SC,Microsoft YaHei,sans-serif" font-size="18" fill="#f0dfe2">固定世界推演</text><path d="M740 234h306.8a13 13 0 0 1 0 26h-306.8z" fill="url(#r)"/><text x="1069.8" y="254" font-family="Segoe UI,Noto Sans SC,Microsoft YaHei,sans-serif" font-size="19" font-weight="700" fill="#fff">2.71×</text>
+<text x="726" y="295" text-anchor="end" font-family="Segoe UI,Noto Sans SC,Microsoft YaHei,sans-serif" font-size="18" fill="#f0dfe2">完整构筑对战</text><path d="M740 276h269.0a13 13 0 0 1 0 26h-269.0z" fill="url(#r)"/><text x="1032.0" y="296" font-family="Segoe UI,Noto Sans SC,Microsoft YaHei,sans-serif" font-size="19" font-weight="700" fill="#fff">2.39×</text>
+<text x="726" y="337" text-anchor="end" font-family="Segoe UI,Noto Sans SC,Microsoft YaHei,sans-serif" font-size="18" fill="#f0dfe2">批量环境 V3</text><path d="M740 318h245.4a13 13 0 0 1 0 26h-245.4z" fill="url(#r)"/><text x="1008.4" y="338" font-family="Segoe UI,Noto Sans SC,Microsoft YaHei,sans-serif" font-size="19" font-weight="700" fill="#fff">2.19×</text>
+<text x="726" y="379" text-anchor="end" font-family="Segoe UI,Noto Sans SC,Microsoft YaHei,sans-serif" font-size="18" fill="#f0dfe2">搜索教师（无网络）</text><path d="M740 360h212.4a13 13 0 0 1 0 26h-212.4z" fill="url(#r)"/><text x="975.4" y="380" font-family="Segoe UI,Noto Sans SC,Microsoft YaHei,sans-serif" font-size="19" font-weight="700" fill="#fff">1.91×</text>
+</svg>

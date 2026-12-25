@@ -203,11 +203,7 @@ priv fn execute_effect(mut g:Battle,f:Frame,op:Instruction,obj:u32) {
             if blocked || g.players[t].board[i].hp<before { public_unique_payoff(mut g.players[s].history,op) }
             if g.players[t].board[i].hp==0 { mark_dead(mut g,t,i,3) }
         }
-        let j=locate(g,f.source)
-        if n>0 && f.emblem==0 && j<5 && owner_of(f.source)==s && (g.players[s].board[j].kw&16)!=0 {
-            signal(mut g,EV_AMBUSH_LOST,s,f.source,f.id.to_u64(),0)
-            g.players[s].board[j].kw-=16
-        }
+        if n>0 { reveal_dealer(mut g,f) }
         return
     }
     if k==OP_HEAL_LEADER {
@@ -289,8 +285,8 @@ priv fn execute_effect(mut g:Battle,f:Frame,op:Instruction,obj:u32) {
                     if g.flow.waiting[i].source==obj { g.flow.waiting[i].tribes=bits }
                 }
             }
-            for i in g.flow.read..g.flow.written {
-                if g.flow.emitted[i&63].source==obj { g.flow.emitted[i&63].tribes=bits }
+            for i in notice_base(g.flow)..g.flow.written {
+                if g.flow.emitted[i&127].source==obj { g.flow.emitted[i&127].tribes=bits }
             }
         }
     } else if k==OP_GRANT_ATTACK_ABILITY {
@@ -305,7 +301,7 @@ priv fn execute_effect(mut g:Battle,f:Frame,op:Instruction,obj:u32) {
     } else if k==OP_BANISH { remove_board(mut g,t,j,3) }
     else if k==OP_DESTROY {
         if perm.earth!=0 { signal(mut g,EV_EARTH_SIGIL_DESTROY_PREVENTED,t,obj,u.id,0) }
-        else if (perm.immune!=0) || protected_from_destroy(g,t,u) { signal(mut g,EV_EFFECT_DESTROY_PREVENTED,t,obj,u.id,0) }
+        else if (perm.immune!=0) || protected_from_destroy(g,t,j) { signal(mut g,EV_EFFECT_DESTROY_PREVENTED,t,obj,u.id,0) }
         else {
             if (op.flags&F_BIND_SUCCESSFUL_TARGETS)!=0 { bind_one(mut g,f,op,obj) }
             mark_dead(mut g,t,j,4)

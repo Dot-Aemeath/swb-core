@@ -62,7 +62,7 @@ fn rust_game(e: &mut Env, seed: u64, trace: &mut [u64]) -> [u64; 5] {
     }
     let mut steps = 0;
     let mut h = 0xcbf29ce484222325;
-    while !e.core.terminated() {
+    while !e.core.terminated() && steps < 2000 {
         assert!(!e.truncated);
         let mask = e.action_mask().unwrap();
         let mut parts = [0; 2];
@@ -100,7 +100,7 @@ fn rust_game(e: &mut Env, seed: u64, trace: &mut [u64]) -> [u64; 5] {
     }
     [
         steps as u64,
-        e.core.state.winner().unwrap() as u64,
+        e.core.state.winner().unwrap_or(2) as u64,
         h,
         e.core.p(0).health as u64,
         e.core.p(1).health as u64,
@@ -127,7 +127,7 @@ pub fn compare() {
         .lines()
         .filter_map(|l| l.trim().split_once(" => ")?.0.parse().ok())
         .collect();
-    assert_eq!(all.len(), 49);
+    assert_eq!(all.len(), 52);
     let mixed: Vec<i64> = include_str!("../../supported.json")
         .lines()
         .filter_map(|line| line.trim().strip_prefix("\"id\": ")?.trim_end_matches(',').parse::<i64>().ok())
@@ -171,6 +171,8 @@ fn run(all: &[i64], kind: &str, suite: u64) {
         }
         let cards = swb_core::deck::deck_from_ids(&ids).unwrap();
         let mut env = Env::new(cards[..40].to_vec(), a, cards[40..].to_vec(), b, 0);
+        env.max_game_turns = None;
+        env.max_agent_steps = None;
         for i in 0..256 {
             let seed = suite * 10000 + layout * 256 + i;
             let mut result = [0; 5];

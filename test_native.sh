@@ -6,7 +6,7 @@ source ./env.sh
 stage=$(mktemp -d)
 echo "Testing in $stage"
 export SWB_TEST_DATA="$PWD/../swb-core/data"
-cp ./*.blood fixtures/*.blood "$stage/"
+cp ./*.blood fixtures/*.blood python/_swb_host.c "$stage/"
 SWB_RULESET=reference SWB_TEST_PROGRAMS=1 SWB_GENERATED="$stage" python3 -B tools/bytecode.py
 cd "$stage"
 blood test "$@"

@@ -68,7 +68,12 @@ priv fn attach_peer(mut p:Player,slot:u64,source:u64) {
 // Hash only live shared possibilities. The copier may observe the specific
 // card they received, but cannot inspect cards the source owner did not give.
 priv fn candidate_key(pool:CopyPool,k:u64,key:u64) ->u64 {
-    if k==0 || pool.count[k]==0 { return key }
+    if k==0 { return key }
+    if pool.count[k]==0 {
+        let h=key
+        for j in 0..pool.exits.to_u64() { if pool.group[j].to_u64()==k { h=combine_key(h,pool.left[j]) } }
+        return h
+    }
     let start=pool.begin[k].to_u64()
     let end=start
     let h=combine_key(key,fields(pool.count[k].to_u64(),(pool.price_unknown&copy_bit(k)).to_u64(),0,0))

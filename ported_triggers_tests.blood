@@ -103,7 +103,7 @@ test "play_trigger_ordering::faith_ability_granted_during_fanfare_does_not_retro
     assert g.players[0].nleader>0 && g.players[0].leader[0].faith!=0
     let first=enter_card(mut g,0,definition(10001130).packed,0,false,true,0)
     announce(mut g,EV_FOLLOWER_SUMMONED,0,first,10001130)
-    let saved=g.flow.emitted[(g.flow.written-1)&63]
+    let saved=g.flow.emitted[(g.flow.written-1)&127]
     assert saved.source==first && saved.abilities==0
     g.players[0].leader[0].stacks=1
     g.players[0].leader[0].ability=3

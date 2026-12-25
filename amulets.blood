@@ -47,10 +47,10 @@ priv fn enter_card(mut g:Battle,s:u64,card:u64,mode:u64,derived:bool,played:bool
 @overflow(wrap)
 priv fn lost_amulet(mut p:Player,u:Unit,a:Permanent,reason:u64,turn:u64) {
     bury(mut p.history,u.id,reason,(u.generated!=0),u.entity)
-    flag_arrival(mut p.history,(u.concealed!=0),(a.transformed!=0),(u.source_token!=0))
+    flag_arrival(mut p.history,(u.concealed!=0),(a.transformed!=0),u.source_token)
     let t=book_index(u.id)
     let countdown=if a.crystal!=0 { FORMS[a.crystal.to_u64()].countdown } else { BOOK[t].countdown }
-    let flags=(reason-1) | bit_if(a.crystal!=0,16) | (origin_bits(u.id,(u.generated!=0))<<1) | bit_if((u.concealed!=0),128) | bit_if((u.source_token!=0),32)
+    let flags=(reason-1) | bit_if(a.crystal!=0,16) | (origin_bits(u.id,(u.generated!=0))<<1) | bit_if((u.concealed!=0),128) | bit_if(u.source_token==ANCESTOR_TOKEN,32)
     let record=LedgerEntry {token:t.to_u16(),kind:a.crystal,turn:byte(turn),source:countdown,flags:byte(flags),entity:u.entity.to_u16()}
     p.history.shrines[p.history.lost&63]=record
     p.history.prior_deaths[p.history.lost&63]=std.num.min(p.history.dead,65535).to_u16()
@@ -98,7 +98,7 @@ priv fn remove_board(mut g:Battle,s:u64,j:u64,reason:u8) {
     log_card(mut g.players[s].history,id,5,g.turn)
     public_banish(mut g.players[s].history,id,reason)
     let h=g.players[s].history.banished
-    g.players[s].history.exile[h&15]=book_index(id).to_u16()
+    g.players[s].history.exile[h&127]=book_index(id).to_u16()
     g.players[s].history.banished+=1
     let after=(g.flow.turn_deferral!=0) && (g.flow.prior_departure!=0)
     if observing(g) { deliver(mut g,ev) }
@@ -106,6 +106,7 @@ priv fn remove_board(mut g:Battle,s:u64,j:u64,reason:u8) {
     if after {
         // Captured eligibility cannot depend on an opponent's hidden hand.
         let release=retain_notice(mut g,ev)
+        release.counter=g.flow.departures
         defer_words(mut g,release)
     } else if observing(g) { deliver(mut g,ev) }
 }
@@ -139,6 +140,36 @@ priv fn merge_stacks(mut g:Battle,s:u64,obj:u32) {
     else { g.players[s].perm[index].clues+=byte(count) }
 }
 
+priv fn last_words_sibling(a:Frame,b:Frame) ->bool {
+    a.tag==JOB_PROGRAM && (a.flags&8)!=0 && a.trigger==TR_LAST_WORDS && b.trigger==TR_LAST_WORDS &&
+        a.emblem==0 && b.emblem==0 && a.source!=0 && a.source==b.source
+}
+
+// Stacks that entered during one text merge in entry order when it ends.
+// The first absorbs the later ones, which then have nothing left to do.
+@inline(never)
+@overflow(wrap)
+priv fn merge_entered(mut g:Battle,scope:u8) {
+    loop {
+        let found:u32=0
+        let age:u32=0
+        for s in 0..2 {
+            for i in 0..g.players[s].count {
+                if g.players[s].perm[i].merging!=scope { continue }
+                let entity=g.players[s].board[i].entity
+                if found==0 || entity<age {
+                    found=at_board(g,s,i)
+                    age=entity
+                }
+            }
+        }
+        if found==0 { return }
+        let s=owner_of(found)
+        g.players[s].perm[locate(g,found)].merging=0
+        merge_stacks(mut g,s,found)
+    }
+}
+
 priv fn initialize_stack(mut g:Battle,s:u64,obj:u32,n:u64) {
     let i=locate(g,obj)
     if i>=5 || (g.players[s].perm[i].amulet==0) { return }
@@ -156,7 +187,10 @@ priv fn initialize_stack(mut g:Battle,s:u64,obj:u32,n:u64) {
     while top>0 {
         top-=1
         if g.flow.stack[top].tag==JOB_PROGRAM && (g.flow.stack[top].flags&8)!=0 {
-            g.flow.stack[top].merge=obj
+            // Printed and granted Last Words of one record are one text.
+            while top>0 && last_words_sibling(g.flow.stack[top-1],g.flow.stack[top]) { top-=1 }
+            if g.flow.stack[top].merge==0 { g.flow.stack[top].merge=obj }
+            g.players[s].perm[i].merging=g.flow.stack[top].scope
             return
         }
     }

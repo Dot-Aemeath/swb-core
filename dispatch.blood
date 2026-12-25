@@ -8,6 +8,8 @@ priv const JOB_EVENT:u8=3
 priv const JOB_LISTENER:u8=4
 priv const JOB_LISTENER_END:u8=5
 priv const JOB_SETTLE:u8=6
+priv const JOB_RESTORE:u8=22
+priv const SUSPENDED_FRONT:u8=255
 priv const JOB_PLAYED:u8=7
 priv const JOB_ATTACK:u8=8
 priv const JOB_TURN:u8=9
@@ -39,8 +41,14 @@ priv fn retain_notice(mut g:Battle,ev:Notice) ->Frame {
 
 @inline(never)
 priv fn deliver_notice(mut g:Battle,job:Frame) {
-    let ev=g.flow.waiting[job.index.to_u64()]
-    deliver(mut g,ev)
+    deliver(mut g,g.flow.waiting[job.index.to_u64()])
+    // Every reaction waiting on one departed card joins a single queue.
+    while job.counter!=0 && g.flow.top!=0 {
+        let next=g.flow.stack[g.flow.top-1]
+        if next.tag!=JOB_RELEASE || next.counter!=job.counter { break }
+        g.flow.top-=1
+        deliver(mut g,g.flow.waiting[next.index.to_u64()])
+    }
     schedule_events(mut g)
 }
 
@@ -88,6 +96,9 @@ priv fn observing(g:Battle) -> bool {
         g.players[0].nleader|g.players[1].nleader)!=0
 }
 
+// The oldest notice still needed, including those a choice set aside.
+priv fn notice_base(r:Resolution) ->u64 { if r.held!=0 { r.held_base } else { r.read } }
+
 @overflow(wrap)
 priv fn deliver(mut g:Battle,ev:Notice) {
     if ev.kind==EV_FOLLOWER_SUMMONED && g.flow.holding!=0 {
@@ -107,8 +118,8 @@ priv fn deliver(mut g:Battle,ev:Notice) {
     }
     if (g.trace.enabled!=0) { trace_notice(mut g,ev) }
     let n=g.flow.written
-    assert n-g.flow.read<64
-    g.flow.emitted[n&63]=ev
+    assert n-notice_base(g.flow)<128
+    g.flow.emitted[n&127]=ev
     g.flow.written+=1
 }
 
@@ -124,23 +135,99 @@ priv fn suspend_callback(mut g:Battle) {
     // Even a combo/cooperation event without a subscriber occupies the
     // suspended event stack when a play first pauses before settlement.
     if (g.flow.accounting!=0) || g.flow.dispatch!=0 { g.flow.awaiting_dispatch=1 }
-    if g.flow.dispatch==0 || g.flow.defer_events!=0 { return }
-    let i=g.flow.top
-    while i>0 {
-        let job=g.flow.stack[i-1]
-        if job.tag==JOB_EVENT {
-            if job.phase!=3 && job.phase!=4 {
-                let slot=byte(i)
-                let depth=g.flow.suspended
-                if (depth==0 || g.flow.suspended_stack[depth-1]!=slot) && depth<8 {
-                    g.flow.suspended_stack[depth]=slot
-                    g.flow.suspended=depth+1
-                }
+    if g.flow.defer_events!=0 { return }
+    let slot:u8=0
+    if g.flow.dispatch!=0 {
+        let i=g.flow.top
+        while i>0 {
+            let job=g.flow.stack[i-1]
+            if job.tag==JOB_EVENT {
+                if job.phase==3 || job.phase==4 { return }
+                slot=byte(i)
+                break
             }
-            return
+            i-=1
         }
-        i-=1
     }
+    let depth=g.flow.suspended
+    if depth>=8 { return }
+    let unread=g.flow.read!=g.flow.written
+    if slot==0 || (depth!=0 && g.flow.suspended_stack[depth-1]==slot) {
+        // No event is open, so the choice stops the first waiting one.
+        if !unread { return }
+        let ev=g.flow.emitted[g.flow.read&127]
+        if ev.kind==EV_AMULET_DESTROYED && g.flow.activating!=0 { return }
+        slot=SUSPENDED_FRONT
+        if (ev.flags&SIGNAL_CRESTS_ONLY)==0 {
+            let at=g.flow.top
+            faith_event(mut g,ev)
+            if at!=0 && g.flow.top>at { postpone(mut g,at) }
+        }
+        unread=true
+    }
+    // The other waiting events return only after the suspended one is done.
+    if unread {
+        if g.flow.held==0 { g.flow.held_base=g.flow.read }
+        g.flow.held+=1
+    }
+    g.flow.suspended_stack[depth]=slot
+    g.flow.suspended_from[depth]=g.flow.read
+    g.flow.suspended_to[depth]=g.flow.written
+    g.flow.suspended=depth+1
+    g.flow.read=g.flow.written
+}
+
+// A faith ability reached during a choice waits for the chosen effect, and
+// then runs before the next sentence of the text which asked for the choice.
+priv fn postpone(mut g:Battle,at:u64) {
+    let chooser=g.flow.stack[at-1]
+    let top=g.flow.top
+    for i in at..top { g.flow.stack[i-1]=g.flow.stack[i] }
+    g.flow.stack[top-1]=chooser
+    g.flow.postponed=top-at
+    g.flow.postponed_at=top-1
+    g.flow.postponed_pc=chooser.pc
+}
+
+@inline(never)
+priv fn run_postponed(mut g:Battle) {
+    let at=g.flow.postponed_at
+    if g.flow.top>at+1 { return }
+    if g.flow.top==at+1 {
+        let next=g.flow.stack[at]
+        if next.pc==g.flow.postponed_pc { return }
+        let first=at-g.flow.postponed
+        let i=at
+        while i>first {
+            g.flow.stack[i]=g.flow.stack[i-1]
+            i-=1
+        }
+        g.flow.stack[first]=next
+    }
+    g.flow.postponed=0
+}
+
+priv fn release_held(mut g:Battle) {
+    g.flow.held-=1
+    let base=g.flow.read
+    for i in 0..g.flow.suspended {
+        if g.flow.suspended_from[i]!=g.flow.suspended_to[i] { base=std.num.min(base,g.flow.suspended_from[i]) }
+    }
+    for i in 0..g.flow.top {
+        let f=g.flow.stack[i]
+        if f.tag==JOB_RESTORE { base=std.num.min(base,f.limit.to_u64()) }
+    }
+    g.flow.held_base=base
+}
+
+priv fn restore_events(mut g:Battle,job:Frame) {
+    for i in job.limit.to_u64()..job.counter.to_u64() {
+        assert g.flow.written-notice_base(g.flow)<128
+        g.flow.emitted[g.flow.written&127]=g.flow.emitted[i&127]
+        g.flow.written+=1
+    }
+    release_held(mut g)
+    schedule_events(mut g)
 }
 
 @overflow(wrap)
@@ -150,6 +237,20 @@ priv fn schedule_events(mut g:Battle) {
         // selected operation, before the next sentence of the source program.
         g.flow.suspended-=1
         let slot=g.flow.suspended_stack[g.flow.suspended].to_u64()
+        let from=g.flow.suspended_from[g.flow.suspended]
+        let to=g.flow.suspended_to[g.flow.suspended]
+        let front=slot==SUSPENDED_FRONT.to_u64()
+        if from!=to {
+            stage(mut g,Frame {tag:JOB_RESTORE,limit:(from+bit_if(front,1)).to_u16(),counter:to.to_u16()})
+        }
+        if front {
+            let cursor=g.flow.dispatch
+            assert cursor<16
+            g.flow.events[cursor]=g.flow.emitted[from&127]
+            g.flow.dispatch+=1
+            stage(mut g,Frame {tag:JOB_EVENT,index:byte(cursor)})
+            break
+        }
         if slot==0 { continue }
         let i=slot-1
         if i<g.flow.top && g.flow.stack[i].tag==JOB_EVENT {
@@ -159,8 +260,10 @@ priv fn schedule_events(mut g:Battle) {
             break
         }
     }
-    if g.flow.read!=g.flow.written && g.flow.defer_events==0 {
-        stage(mut g,Frame { tag:JOB_EVENTS })
+    if g.flow.defer_events==0 {
+        if g.flow.read!=g.flow.written { stage(mut g,Frame { tag:JOB_EVENTS }) }
+        // An empty queue also completes the event a choice had suspended.
+        else if g.flow.dispatch==0 { g.flow.awaiting_dispatch=0 }
     }
 }
 
@@ -286,6 +389,10 @@ priv fn capture_watch(mut g:Battle,ev:Notice,s:u64,id:u64,source:u32,zone:u8,sta
                 f.health=ev.amount
                 f.flags=f.flags|1024
             }
+            if zone==ZONE_HAND {
+                let j=hand_slot(g,source)
+                if j<9 { f.counter=g.players[s].held[j].revision }
+            }
             if ev.kind==EV_TURN_ENDED && zone==ZONE_BOARD {
                 let saved=frame_for(g,s,source,id,TR_TURN_END)
                 f.attack=saved.attack
@@ -384,7 +491,10 @@ priv fn listen(mut g:Battle,job:Frame) {
         done=g.players[s].perm[i].progress
     } else if z==REF_HAND {
         i=hand_slot(g,f.source)
-        if i==9 || g.players[s].hand[i]>>32!=f.id.to_u64() { return }
+        // Another listener in this batch may have replaced the card with a
+        // new object of the same name. It did not see the event.
+        if i==9 || g.players[s].hand[i]>>32!=f.id.to_u64() || g.players[s].held[i].revision!=f.counter { return }
+        f.counter=0
         used=g.players[s].held[i].activated
         done=g.players[s].held[i].progress
         f.spells=g.players[s].spells[i]
@@ -412,22 +522,37 @@ priv fn listen(mut g:Battle,job:Frame) {
     submit(mut g,f)
 }
 
+priv fn crest_batch(g:Battle) ->bool {
+    for i in 0..g.flow.top {
+        let f=g.flow.stack[i]
+        if f.tag==JOB_EMBLEM || (f.tag==JOB_PROGRAM && f.emblem!=0) { return true }
+    }
+    false
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn next_notice(mut g:Battle) {
     if g.flow.defer_events!=0 { return }
     if g.flow.read==g.flow.written {
-        if g.flow.dispatch==0 { g.flow.awaiting_dispatch=0 }
-        if g.flow.dispatch==0 && g.flow.pending_death!=0 {
+        if g.flow.suspended!=0 {
+            schedule_events(mut g)
+            return
+        }
+        // The last queued reaction also completes whatever a choice suspended,
+        // so deaths it held back settle before the next sentence.
+        let open=g.flow.dispatch!=0 && (g.flow.awaiting_dispatch==0 || crest_batch(g))
+        if !open { g.flow.awaiting_dispatch=0 }
+        if !open && g.flow.pending_death!=0 {
             finish_damage(mut g)
             schedule_events(mut g)
         }
         return
     }
-    if g.flow.activating!=0 && g.flow.emitted[g.flow.read&63].kind==EV_AMULET_DESTROYED { return }
+    if g.flow.activating!=0 && g.flow.emitted[g.flow.read&127].kind==EV_AMULET_DESTROYED { return }
     let cursor=g.flow.dispatch
     assert cursor<16
-    g.flow.events[cursor]=g.flow.emitted[g.flow.read&63]
+    g.flow.events[cursor]=g.flow.emitted[g.flow.read&127]
     g.flow.read+=1
     g.flow.dispatch+=1
     stage(mut g,Frame {tag:JOB_EVENTS})
@@ -460,5 +585,13 @@ priv fn next_stage(mut g:Battle,job:Frame) {
         if (ev.flags&SIGNAL_SKIP_CRESTS)==0 { collect_emblems(mut g,ev,false) }
     } else {
         g.flow.dispatch-=1
+        // The chosen effect queued nothing, so this event was never reopened.
+        let depth=g.flow.suspended
+        if depth!=0 && g.flow.suspended_stack[depth-1].to_u64()==g.flow.top+1 {
+            let from=g.flow.suspended_from[depth-1]
+            let to=g.flow.suspended_to[depth-1]
+            g.flow.suspended=depth-1
+            if from!=to { stage(mut g,Frame {tag:JOB_RESTORE,limit:from.to_u16(),counter:to.to_u16()}) }
+        }
     }
 }

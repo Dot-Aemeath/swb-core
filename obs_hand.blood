@@ -66,6 +66,8 @@ priv fn note_price_delta(mut h:CardState,temporary:bool,delta:i64) {
 
 priv fn note_price(mut h:CardState,op:Instruction,delta:i64,base_cost:u64=0) {
     let temporary=op.duration!=0
+    // A change that cancels out still marks the card as changed.
+    h.public_flags=h.public_flags|byte(if temporary { 32 } else { 16 })
     if op.mode==COST_ADD {
         note_price_delta(mut h,temporary,delta)
     } else if op.mode==COST_SUBTRACT {
@@ -80,6 +82,7 @@ priv fn clear_temporary_price(mut h:CardState) {
     h.timed_less=0
     h.timed_more=0
     h.flags=h.flags&247
+    h.public_flags=h.public_flags&223
     h.public_cost=h.known_more.to_i16()-h.known_less.to_i16()
 }
 
@@ -145,17 +148,47 @@ priv fn note_hand_effect(mut g:Battle,f:Frame,op:Instruction,s:u64,j:u64,a:i64,b
 
 priv fn could_match(p:Player,j:u64,tok:u64) ->bool {
     let h=p.held[j]
+    if ownerless_copy(h.copy_kind) {
+        let grp=h.copy_group.to_u64()
+        if grp==0 || grp>=10 || p.copy_pool.count[grp]==0 { return true }
+        let at=p.copy_pool.begin[grp].to_u64()
+        for _ in 0..p.copy_pool.count[grp].to_u64() {
+            if unpack_face(p.copy_pool,mut at).token.to_u64()==tok { return true }
+        }
+        return false
+    }
     if h.anonymous_width!=0 { return true }
     if h.known_copy!=0 { return h.known_copy.to_u64()==tok }
-    if h.copy_history!=0 { return public_history_candidate(p.history,h.copy_history,h.copy_filter,tok) }
+    if h.copy_history!=0 { return history_match(p,h,tok) }
     if h.copy_kind!=0 { return true }
     if h.deck_step!=0 && !compatible_draw(p.history,h.deck_step,tok) { return false }
     tutor_compatible(p.history,h.tutor_source,tok)
 }
 
+priv fn has_hand_evidence(h:CardState) ->bool {
+    h.copy_kind!=0 || h.copy_group!=0 || h.copy_link!=0 || h.anonymous_width!=0 ||
+        h.known_copy!=0 || h.copy_history!=0 || h.copy_filter!=0 || h.deck_step!=0 ||
+        h.folded!=0 || h.folded_timed!=0 || h.known_more!=0 || h.known_less!=0 ||
+        h.timed_more!=0 || h.timed_less!=0 || h.public_cost!=0 || h.public_atk!=0 ||
+        h.public_hp!=0 || h.public_ability!=0 || h.random_public!=0 || h.public_boost!=0 ||
+        h.public_evo!=0 || h.public_flags!=0 || h.tutor_source!=0
+}
+
+priv fn retire_uncertain_boost_targets(mut p:Player,public:bool) {
+    let tok=token(10133310)
+    for i in 0..p.cards {
+        let h=p.held[i]
+        if public && (h.copy_kind==1 || h.copy_kind==2 || h.copy_kind==3) { continue }
+        if p.shown[i]==0 && has_hand_evidence(h) && could_match(p,i,tok) {
+            forget_runtime(mut p.held[i])
+        }
+    }
+}
+
 // A public spell can transform hidden cards. Do not preserve a discount
 // based on the absence of a private transform in the actual hand.
 priv fn visible_boost(mut p:Player,n:u64) {
+    retire_uncertain_boost_targets(mut p,true)
     retire_uncertain_boosts(mut p,n)
     let boosted:u16=0
     for i in 0..p.cards {
@@ -166,16 +199,17 @@ priv fn visible_boost(mut p:Player,n:u64) {
             let group=h.copy_group.to_u64()
             let perm_delta=h.known_more.to_i64()-h.known_less.to_i64()
             let timed_delta=h.timed_more.to_i64()-h.timed_less.to_i64()
-            if group!=0 && p.copy_pool.count[group]!=0 { fold_copy_price(mut h) }
+            let marks=price_marks(h)
+            // The recipient may know the group without its candidates.
+            let known=group!=0 && !ownerless_copy(h.copy_kind)
+            if known { fold_copy_price(mut h) }
             h.public_boost=byte(h.public_boost.to_u64()+n)
             p.held[i]=h
             if group!=0 && (boosted&copy_bit(group))==0 {
                 boosted=boosted|copy_bit(group)
-                if perm_delta!=0 || timed_delta!=0 { fold_copy_pool_price(mut p,group,perm_delta,timed_delta,h.reset_at.to_u64()) }
+                if known && marks!=0 { fold_copy_pool_price(mut p,group,perm_delta,timed_delta,h.reset_at.to_u64(),marks) }
                 boost_copy_pool(mut p,group,n)
             }
-        } else if h.tutor_source!=0 || h.public_cost!=0 || h.known_copy!=0 || h.copy_history!=0 || h.deck_step!=0 {
-            if could_match(p,i,token(10133310)) { forget_runtime(mut p.held[i]) }
         }
     }
 }
@@ -198,7 +232,7 @@ priv fn next_copy_group(p:Player) ->u8 {
 
 priv fn only_copy_group(p:Player,i:u64) ->bool {
     let group=p.held[i].copy_group
-    if group==0 || (p.held[i].copy_kind!=2 && p.held[i].copy_history==0) { return false }
+    if group==0 || (!grouped_copy(p.held[i].copy_kind) && p.held[i].copy_history==0) { return false }
     for j in 0..p.cards {
         if (p.shown[j]==0) && p.held[j].copy_group!=group { return false }
     }
@@ -206,10 +240,11 @@ priv fn only_copy_group(p:Player,i:u64) ->bool {
 }
 
 priv fn same_hand_runtime(a:CardState,b:CardState) ->bool {
-    a.known_more==b.known_more && a.known_less==b.known_less && a.timed_more==b.timed_more &&
+    a.public_cost==b.public_cost && a.known_more==b.known_more && a.known_less==b.known_less && a.timed_more==b.timed_more &&
         a.timed_less==b.timed_less && a.public_atk==b.public_atk && a.public_hp==b.public_hp &&
         a.public_ability==b.public_ability && a.random_public==b.random_public && a.public_evo==b.public_evo && a.public_flags==b.public_flags &&
-        a.public_boost==b.public_boost
+        a.public_boost==b.public_boost && a.uncertainty.discount==b.uncertainty.discount &&
+        a.uncertainty.surcharge==b.uncertainty.surcharge && a.uncertainty.extra_boosts==b.uncertainty.extra_boosts
 }
 
 priv fn same_public_origin(p:Player,i:u64,j:u64) ->bool {
@@ -268,7 +303,11 @@ priv fn fold_copy_price(mut h:CardState) {
     h.timed_less=0
     h.timed_more=0
     h.public_cost=0
+    h.public_flags=h.public_flags&207
 }
+
+// Permanent and temporary price marks, as card flags.
+priv fn price_marks(h:CardState) ->u8 { (h.public_flags>>2)&12 }
 
 priv fn boost_transform_limit(id:u64) ->u64 {
     let r=definition(id).reactions.to_u64()
@@ -285,17 +324,43 @@ priv fn boost_transform_limit(id:u64) ->u64 {
     0
 }
 
+priv fn has_uncertainty(h:CardState) ->bool {
+    h.uncertainty.discount!=0 || h.uncertainty.surcharge!=0 || h.uncertainty.extra_boosts!=0
+}
+
+// The real hand may no longer match a public name. A newly uncertain name
+// can interleave with any previously hidden slot of the same interval.
+priv fn retire_names(mut p:Player,mask:u64) {
+    if mask==0 { return }
+    let lo=p.uncertain_lo
+    let hi=p.uncertain_hi
+    let touched=false
+    for j in 0..p.cards {
+        if (mask&(1<<j))==0 { continue }
+        if public_span(p) && j>=lo && j<hi { touched=true }
+        p.shown[j]=0
+        forget_runtime(mut p.held[j])
+    }
+    clear_links(mut p.history.links)
+    if !touched { return }
+    let known=false
+    for j in lo..hi {
+        if p.shown[j]!=0 { known=true } else { forget_runtime(mut p.held[j]) }
+    }
+    if !known { p.uncertain_lo=0
+        p.uncertain_hi=0 }
+}
+
 priv fn retire_uncertain_boosts(mut p:Player,amount:u64) {
+    let mask:u64=0
     for j in 0..p.cards {
         let h=p.held[j]
         if p.shown[j]==0 || h.uncertainty.extra_boosts==0 { continue }
         let limit=boost_transform_limit(p.hand[j]>>32)
         let low=h.public_boost.to_u64()+amount
-        if low<limit && limit<=low+h.uncertainty.extra_boosts.to_u64() {
-            p.shown[j]=0
-            forget_runtime(mut p.held[j])
-        }
+        if low<limit && limit<=low+h.uncertainty.extra_boosts.to_u64() { mask=mask|(1<<j) }
     }
+    retire_names(mut p,mask)
 }
 
 priv fn record_hand_uncertainty(mut p:Player,op:Instruction,amount:u64) {
@@ -318,6 +383,7 @@ priv fn retire_uncertain_costs(mut p:Player,filter:u16) {
     if filter==0 { return }
     let f=FILTERS[filter.to_u64()]
     if f.lower==0 && f.upper==0 { return }
+    let mask:u64=0
     for i in 0..p.cards {
         if p.shown[i]==0 { continue }
         let h=p.held[i]
@@ -329,8 +395,8 @@ priv fn retire_uncertain_costs(mut p:Player,filter:u16) {
         let high=natural(base+u.surcharge.to_i64())
         let first=std.num.max(low,f.lower.to_u64())
         if first<=high && match_card(f,tok,first) && (low<first || (f.upper!=0 && high>=f.upper.to_u64())) {
-            p.shown[i]=0
-            forget_runtime(mut p.held[i])
+            mask=mask|(1<<i)
         }
     }
+    retire_names(mut p,mask)
 }

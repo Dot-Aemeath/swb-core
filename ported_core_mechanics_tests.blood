@@ -1168,7 +1168,7 @@ priv fn pcm_copy_after_banish(me:u64,cid:u64) {
     assert (unit_keywords(g.players[me],ci)&4)==0
     assert (unit_keywords(g.players[me],ci)&1)!=0
     assert (cp.ready!=0) && (cp.rush==0) && cp.remaining==1
-    assert (cp.source_token==0)
+    assert cp.source_token!=ANCESTOR_TOKEN
     assert g.step(0)
     let after_i=locate(g,cp_obj)
     assert after_i<5 && (unit_keywords(g.players[me],after_i)&1)==0

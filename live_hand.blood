@@ -35,14 +35,15 @@ priv fn live_hand_origin(h:CardState,created:bool,id:u64) ->Option<str> {
 }
 
 priv fn live_public_origin(h:CardState,created:bool,id:u64) ->Option<str> {
+    // A public token hides how it was made. Neither does a fused subject or a
+    // revealed copy name the hand card it started from.
+    if id>=90000000 { return .None }
+    if h.fusion!=0 || h.origin==2 || h.origin==5 || h.origin==6 || (h.origin==0 && !created) { return .Some("deck") }
     if h.origin==1 { return .Some("reanimated") }
     if h.origin==3 { return .Some("summoned_copy") }
     if h.origin==4 { return .Some("transformed") }
+    if h.origin==7 { return .Some("token") }
     if h.origin==8 { return .Some("unknown") }
-    let default_tok=id>=90000000
-    if h.origin==6 || (h.origin==0 && !created) { return .Some("deck") }
-    if h.origin==7 && !default_tok { return .Some("token") }
-    if h.origin==2 && default_tok { return .Some("generated") }
     .None
 }
 
@@ -66,8 +67,9 @@ priv fn restore_hand_card(mut g:Battle,s:u64,i:u64,r:LiveHand) ->bool {
         if h.origin==255 { return false }
         g.players[s].created[i]=bit8(h.origin!=0 && h.origin!=8)
         if h.origin==7 && (g.players[s].hand[i]>>32)>=90000000 { h.origin=0 }
+        if h.origin==2 && !r.private_copy { h.origin=0 }
     }
-    h.source_token=bit8(r.from_token)
+    h.source_token=if r.from_token { ANCESTOR_TOKEN } else if r.private_copy || (h.origin>=1 && h.origin<=5) { ANCESTOR_OTHER } else { 0 }
     if r.private_copy && h.origin==0 { h.origin=2 }
     g.players[s].spells[i]=r.spellboost.to_u8()
     h.gauge=r.ub_bonus.to_u8()
@@ -134,7 +136,7 @@ priv fn recover_known(mut p:Player,r:LiveKnownRuntime,turn:u64,own:bool) ->bool 
     h.random_public=one_of
     h.public_atk=k.atk
     h.public_hp=k.hp
-    h.public_flags=byte(bit_if(r.last_words_removed,2))
+    h.public_flags=(h.public_flags&48)|byte(bit_if(r.last_words_removed,2))
     h.uncertainty=r.uncertainty ?? HandUncertainty {}
     h.public_boost=r.spellboost.to_u8()
     h.public_evo=r.evolutions.to_u8()
@@ -146,7 +148,7 @@ priv fn recover_known(mut p:Player,r:LiveKnownRuntime,turn:u64,own:bool) ->bool 
         h.life_now=k.life_now
         h.life_later=k.life_later
         h.ability=h.public_ability
-        h.flags=h.flags|h.public_flags
+        h.flags=h.flags|(h.public_flags&15)
         h.gauge=r.union_bonus.to_u8()
         p.spells[i]=h.public_boost
         p.boosts[i]=h.public_evo
@@ -156,7 +158,7 @@ priv fn recover_known(mut p:Player,r:LiveKnownRuntime,turn:u64,own:bool) ->bool 
             h.origin=live_origin(name)
             if h.origin==255 { return false }
             p.created[i]=bit8(h.origin!=0 && h.origin!=8)
-            if h.origin==7 && (p.hand[i]>>32)>=90000000 { h.origin=0 }
+            if (h.origin==7 && (p.hand[i]>>32)>=90000000) || h.origin==2 { h.origin=0 }
         }
     }
     p.held[i]=h
@@ -220,9 +222,10 @@ priv fn restore_hand(mut g:Battle,s:u64,r:LiveSide,own:bool) ->bool {
         if row.tutor_source is .Some(source) {
             let t=live_id(source)
             if t==0 { return false }
-            h.tutor_source=t.to_u16()
+            // One past the token, as in Tutor.source.
+            h.tutor_source=(t+1).to_u16()
         }
-        if !known_prices(row.cost_modifiers,g.turn,0,mut h,own) { return false }
+        if !known_prices(row.cost_modifiers,g.turn,definition(g.players[s].hand[i]>>32).packed&127,mut h,own) { return false }
         g.players[s].held[i]=h
         if !own { refresh_price(mut g.players[s],i) }
     }
@@ -271,9 +274,9 @@ priv fn hand_view(g:Battle,s:u64,i:u64) ->LiveHand {
     let c=definition(id)
     let permanent=(word>>21)&511
     let initial=(c.packed>>21)&511
-    let result=LiveHand {origin:live_hand_origin(h,(p.created[i]!=0),id),from_token:(h.source_token!=0),
-        private_copy:private_origin(p,i),cost:.Some((word&127).to_i64()),
-        cost_modifiers:wire_prices(h.cost,h.baseline,h.reset_at,g,s),stat_modifiers:wire_hand_stats(h,g,s),
+    let result=LiveHand {origin:live_hand_origin(h,(p.created[i]!=0),id),from_token:h.source_token==ANCESTOR_TOKEN,
+        private_copy:h.origin==2 || h.origin==5,cost:.Some((word&127).to_i64()),
+        stat_modifiers:wire_hand_stats(h,g,s),
         spellboost:p.spells[i].to_i64(),ub_bonus:p.boosts[i].to_i64()+h.gauge.to_i64(),
         fusion_used:h.fused_at.to_u64()==g.turn,public_known:(p.shown[i]!=0),
         last_words_removed:(h.flags&2)!=0,effect_destroy_immunity:(h.flags&1)!=0,
@@ -281,8 +284,20 @@ priv fn hand_view(g:Battle,s:u64,i:u64) ->LiveHand {
         kw_removed:live_keywords((initial&(511^permanent)).to_u16())}
     if h.atk!=0 { result.atk=.Some(((c.packed>>14)&127).to_i64()+h.atk.to_i64()) }
     if h.hp!=0 { result.hp=.Some(((c.packed>>7)&127).to_i64()+h.hp.to_i64()) }
+    let known=visible_prices(g,s,i,s)
+    result.cost_modifiers=wire_own_prices(h,known,c.packed&127,g,s)
+    if result.stat_modifiers.is_empty() { wire_touched(mut result.cost_modifiers,h.flags,h.reset_at,g,s) }
     export_hand_grants(g,h,mut result.granted_last_words)
     result
+}
+
+priv fn visible_prices(g:Battle,s:u64,i:u64,viewer:u64) ->Vec<WireCost> {
+    let p:view Player=g.players[s]
+    let h=hand_evidence(p,i)
+    let reset=if h.reset_at!=0 { h.reset_at } else if h.public_cost!=h.baseline { p.held[i].reset_at } else { 0 }
+    let entries=wire_public_prices(h,definition(p.hand[i]>>32).packed&127,reset,g,viewer)
+    wire_touched(mut entries,(h.public_flags>>2)&12,reset,g,viewer)
+    entries
 }
 
 priv fn live_hand_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
@@ -295,8 +310,7 @@ priv fn live_hand_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
         if own || (p.shown[i]!=0) { r.hand.push((p.hand[i]>>32).to_i64()) }
         else { r.hand_hidden+=1 }
         if own { r.hand_info.push(hand_view(g,s,i)) }
-        let reset=if h.reset_at!=0 { h.reset_at } else if h.public_cost!=h.baseline { p.held[i].reset_at } else { 0 }
-        let cost_modifiers=wire_prices(h.public_cost,h.baseline,reset,g,viewer)
+        let cost_modifiers=visible_prices(g,s,i,viewer)
         if (p.shown[i]!=0) {
             let id=p.hand[i]>>32
             let card=id.to_i64()
@@ -316,7 +330,7 @@ priv fn live_hand_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
         } else if h.copy_kind==0 && h.known_copy==0 && h.copy_history==0 && (!cost_modifiers.is_empty() || h.deck_step!=0) {
             let row=LiveHiddenCost {slot:k,cost_modifiers}
             if h.deck_step!=0 { row.deck_step=.Some(h.deck_step.to_u64()) }
-            if h.tutor_source!=0 { row.tutor_source=.Some((BOOK[h.tutor_source.to_u64()].packed>>32).to_i64()) }
+            if h.tutor_source!=0 { row.tutor_source=.Some((BOOK[h.tutor_source.to_u64()-1].packed>>32).to_i64()) }
             r.hidden_costs.push(row)
         }
     }
@@ -359,6 +373,7 @@ priv fn live_deck_view(g:Battle,s:u64,mut r:LiveSide) {
         if (c.traits&PASS_SPELLBOOST_COST_REDUCTION)!=0 { delta+=boost }
         let info=LiveDeckInfo {spellboost:boost,cost_modifiers:wire_prices(delta.to_i16(),d.baseline,d.reset_at,g,s),
             stat_modifiers:wire_stats(atk.to_i16(),hp.to_i16())}
+        if info.stat_modifiers.is_empty() { wire_touched(mut info.cost_modifiers,d.modified,d.reset_at,g,s) }
         r.deck_info.push(.Some(info))
     }
 }

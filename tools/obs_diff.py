@@ -118,7 +118,7 @@ def main():
     args.show = list(filter(None,args.show.split(",")))
     args.methods = args.methods.split(",")
     global vocab
-    vocab = json.loads((blood.ROOT.parent / "swb-core/data/bundle.json").read_text())["cards"]
+    vocab = json.loads((blood.ROOT.parent / "swb-core/data/bundle.json").read_text(encoding="utf8"))["cards"]
     seeds = args.seeds or range(args.begin,args.begin+args.count)
     if not seeds:
         p.error("specify seeds or --count")

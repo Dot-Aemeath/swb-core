@@ -34,6 +34,7 @@ priv fn add_copy(mut g:Battle,s:u64,word:u64,src:u32,shown:bool) ->u32 {
     let boosts:u8=0
     if j<9 {
         h=g.players[t].held[j]
+        h.source_token=ancestor(h.source_token,word>>32,(g.players[t].created[j]!=0))
         h.revision=0
         h.activated=0
         h.progress=0
@@ -42,10 +43,12 @@ priv fn add_copy(mut g:Battle,s:u64,word:u64,src:u32,shown:bool) ->u32 {
     }
     g.entities+=1
     h.entity=g.entities.to_u32()
-    if j<9 || area(src)==0 { h.origin=2 }
+    if j<9 || area(src)==0 || !shown { h.origin=2 }
+    // The observer never learns where a face-down copy came from.
+    if j>=9 && !shown && h.source_token==0 { h.source_token=ANCESTOR_OTHER }
     if j<9 && t!=s {
         forget_runtime(mut h)
-        h.source_token=0
+        h.source_token=ANCESTOR_OTHER
         h.copy_kind=1
         g.players[s].has_copies=1
     }
@@ -71,13 +74,7 @@ priv fn duplicate(mut g:Battle,f:Frame,op:Instruction,obj:u32,a:i64,b:i64) {
     let n=natural(a)
     if k==OP_COPY_LEFTMOST_HAND_TO_HAND {
         let size=std.num.min(g.players[s].cards,n)
-        if g.players[s].uncertain_lo<size && g.players[s].uncertain_hi!=0 {
-            for i in g.players[s].uncertain_lo..g.players[s].uncertain_hi {
-                g.players[s].shown[i]=0
-            }
-            g.players[s].uncertain_lo=0
-            g.players[s].uncertain_hi=0
-        }
+        if g.players[s].uncertain_lo<size { retire_span(mut g.players[s]) }
         for j in 0..size {
             let source=hand_ref(g.players[s],s,j)
             let word=g.players[s].hand[j]
@@ -104,6 +101,7 @@ priv fn duplicate(mut g:Battle,f:Frame,op:Instruction,obj:u32,a:i64,b:i64) {
                 let slot=hand_slot(g,copy)
                 inherit_deck_entry(mut g.players[s],slot,card,g.players[1-s].deck_prices[ix],g.players[1-s].boosts_deck[ix])
                 g.players[s].held[slot].copy_kind=2
+                g.players[s].held[slot].source_token=ANCESTOR_OTHER
                 g.players[s].held[slot].copy_group=group
                 g.players[s].has_copies=1
                 bind_one(mut g,f,op,copy)
@@ -136,6 +134,7 @@ priv fn duplicate(mut g:Battle,f:Frame,op:Instruction,obj:u32,a:i64,b:i64) {
         let word=g.players[s].hand[j]
         let copy=summon_via(mut g,s,word,0,true,20)
         held.fusion=0
+        held.source_token=ancestor(held.source_token,word>>32,(g.players[s].created[j]!=0))
         inherit_hand(mut g,copy,held)
         bind_one(mut g,f,op,copy)
         return
@@ -167,10 +166,12 @@ priv fn duplicate(mut g:Battle,f:Frame,op:Instruction,obj:u32,a:i64,b:i64) {
     source.entity=g.players[s].board[to].entity
     source.remaining=source.capacity
     source.entered=byte(g.turn)
+    source.source_token=if owner!=s { ANCESTOR_OTHER } else { ancestor(source.source_token,source.id,(source.generated!=0)) }
     source.generated=1
     source.concealed=0
-    if owner!=s { source.source_token=0 }
     p.transformed=0
+    p.reanimated=0
+    p.copied=1
     source.spent=0
     source.ready=bit8((source.kw&3)!=0)
     source.rush=bit8((source.kw&3)==2)
@@ -230,20 +231,23 @@ priv fn history_choices(mut g:Battle,f:Frame,op:Instruction,amount:u64) {
         else { assert sample_indices(mut g.random,size,mut order[0..n]) }
     }
     let group=if !insert && !summon && n>1 { next_copy_group(g.players[s]) } else { 0 }
+    // A reused label must not inherit the exits of the draw which held it.
+    if group!=0 { g.players[s].copy_pool=copy_groups(g.players[s],0) }
     for i in 0..n {
         let j=selected[order[i]].to_u64()
         let record=if shrines { g.players[s].history.shrines[j] } else { g.players[s].history.casualties[j] }
         let card=BOOK[record.token.to_u64()].packed
         if insert {
             public_deck_note(mut g.players[s].history,DeckChange {kind:OP_ADD_CARD_TO_DECK,mode:1,
-                first:count.to_u16(),filter:op.filter,count:byte(g.players[s].left)})
+                first:count.to_u16(),filter:op.filter,
+                extra:if (op.flags&F_HIGHEST_BASE_COST_ONLY)!=0 { (high+1).to_i8() } else { 0 },count:byte(g.players[s].left)})
             insert_card(mut g,s,card,0)
             mark(mut g,37,s,card>>32)
             announce(mut g,EV_CARD_ADDED_TO_DECK,s,f.source,card>>32)
         } else if shrines {
             let obj=summon_via(mut g,s,card,record.kind.to_u64(),true,10)
-            if obj!=0 && (record.flags&32)!=0 {
-                g.players[s].board[locate(g,obj)].source_token=1
+            if obj!=0 {
+                g.players[s].board[locate(g,obj)].source_token=if (record.flags&32)!=0 { ANCESTOR_TOKEN } else { ANCESTOR_OTHER }
             }
             bind_one(mut g,f,op,obj)
         } else if summon {
@@ -255,6 +259,7 @@ priv fn history_choices(mut g:Battle,f:Frame,op:Instruction,amount:u64) {
                 g.players[s].held[index].copy_group=group
                 g.players[s].held[index].copy_history=g.players[s].history.dead.to_u16()
                 g.players[s].held[index].copy_filter=op.filter
+                g.players[s].has_copies=1
             }
         }
     }

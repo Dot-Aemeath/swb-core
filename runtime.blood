@@ -128,6 +128,7 @@ priv struct Permanent {
     random_a:u8=0
     random_b:u8=0
     leave_cause:u8=0
+    merging:u8=0
     aura_damage:i8=0
     aura_target:u8=0
 }
@@ -245,14 +246,14 @@ priv struct Binding {
 
 @repr(C)
 priv struct Resolution {
-    stack:[Frame;48]=[Frame {};48]
+    stack:[Frame;128]=[Frame {};128]
     top:u64=0
     removed:[Unit;16]=[Unit {};16]
     stripped:[Permanent;16]=[Permanent {};16]
     snapshots:u64=0
     bindings:[Binding;32]=[Binding {};32]
     bound:u64=0
-    emitted:[Notice;64]=[Notice {};64]
+    emitted:[Notice;128]=[Notice {};128]
     read:u64=0
     written:u64=0
     events:[Notice;16]=[Notice {};16]
@@ -261,6 +262,13 @@ priv struct Resolution {
     activating:u64=0
     suspended:u64=0
     suspended_stack:[u8;8]=[0;8]
+    suspended_from:[u64;8]=[0;8]
+    suspended_to:[u64;8]=[0;8]
+    held:u64=0
+    held_base:u64=0
+    postponed:u64=0
+    postponed_at:u64=0
+    postponed_pc:u16=0
     accounting:u8=0
     awaiting_dispatch:u8=0
     waiting:[Notice;24]=[Notice {};24]
@@ -268,6 +276,7 @@ priv struct Resolution {
     hold_entry:u8=0
     turn_deferral:u8=0
     prior_departure:u8=0
+    departures:u16=0
     holding:u8=0
     running:u64=0
     steps:u64=0
@@ -322,7 +331,7 @@ priv fn subject_id(g:Battle,obj:u32) ->u64 {
 
 priv fn stage(mut g:Battle,f:Frame) {
     let n=g.flow.top
-    assert n<48
+    assert n<128
     g.flow.stack[n]=f
     g.flow.top+=1
 }

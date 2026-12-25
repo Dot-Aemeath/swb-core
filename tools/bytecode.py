@@ -41,7 +41,7 @@ countdowns = dict(bundle["countdowns"])
 fusions = dict(bundle["fusion_defs"])
 invocations = dict(bundle["invocation_defs"])
 bursts = dict(bundle["union_burst_defs"])
-timing = (FILE.parent.parent / "src/types/timing.rs").read_text()
+timing = (FILE.parent.parent / "src/types/timing.rs").read_text(encoding="utf8")
 events = re.findall(r'\w+ = "([^"]+)"', timing.split("str_enum!(EventType {")[1].split("});")[0])
 triggers = re.findall(r'\w+ = "([^"]+)"', timing.split("str_enum!(Trigger {")[1].split("});")[0])
 types = {None: 0, "随从": 1, "法术": 2, "护符": 3}
@@ -71,7 +71,8 @@ extra_expr = ["controller_leader_damaged_this_turn", "controller_health", "oppon
 op_names = sorted({x["kind"] for x in all_ops} - set(extra_ops)) + extra_ops
 target_names = sorted({x["target"] for x in all_ops})
 expr_names = sorted(({x["type"] for x in walk(bundle) if "type" in x} | {"and", "or"}) - set(extra_expr)) + extra_expr
-events.append("leader_damaged")
+if "leader_damaged" not in events:
+    events.append("leader_damaged")
 assert 0 < len(cards) < 4096
 symbols = []
 
@@ -525,7 +526,7 @@ def generate():
     signature.update(play_forms=mode_labels,confirmations=confirmations)
     signature.update(source=DIGEST,bindings=bindings,options=options,emblems=emblem_ids,faith=faith_ids,
                      instructions=counts, tables={t.symbol:len(t.rows)-1 for t in tables})
-    (OUTPUT/"bytecode.json").write_text(json.dumps(signature,ensure_ascii=False,indent=2)+"\n",encoding="utf8")
+    (OUTPUT/"bytecode.json").write_text(json.dumps(signature,ensure_ascii=False,indent=2)+"\n",encoding="utf8",newline="\n")
     print(signature["tables"])
 
 

@@ -55,7 +55,7 @@ priv fn fixture_play(mut g:Battle,s:u64,id:u64) ->u64 {
     if id==10751310 { fixture_token(mut g,s,FIXTURE_MAMMOTH) }
     if id==90054320 { fixture_token(mut g,s,10354120) }
     let slot=give(mut g,s,id)
-    if id==10134310 {
+    if id==10134310 || id==11134120 {
         g.players[s].spells[slot]=8
         refresh_price(mut g.players[s],slot)
     }

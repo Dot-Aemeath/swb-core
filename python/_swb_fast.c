@@ -10,8 +10,14 @@
  *   $BLOOD_CC -O3 -shared -fPIC -pthread python/_swb_fast.c -ldl -o /tmp/libswb_fast.so
  */
 #define _GNU_SOURCE
+#ifdef _WIN32
+#include "_swb_win.h"
+#define SWB_API __declspec(dllexport)
+#else
 #include <dlfcn.h>
 #include <pthread.h>
+#define SWB_API
+#endif
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -228,7 +234,7 @@ static void *worker_main(void *raw) {
     return NULL;
 }
 
-void *swb_fast_pool_create(void *dl_handle, size_t lane_bytes, size_t n_threads) {
+SWB_API void *swb_fast_pool_create(void *dl_handle, size_t lane_bytes, size_t n_threads) {
     if (!dl_handle || lane_bytes == 0) {
         return NULL;
     }
@@ -299,7 +305,7 @@ void *swb_fast_pool_create(void *dl_handle, size_t lane_bytes, size_t n_threads)
     return pool;
 }
 
-void swb_fast_pool_destroy(void *raw) {
+SWB_API void swb_fast_pool_destroy(void *raw) {
     SwbFastPool *pool = (SwbFastPool *)raw;
     if (!pool) {
         return;
@@ -321,7 +327,7 @@ void swb_fast_pool_destroy(void *raw) {
     free(pool);
 }
 
-const char *swb_fast_pool_last_error(void *raw) {
+SWB_API const char *swb_fast_pool_last_error(void *raw) {
     SwbFastPool *pool = (SwbFastPool *)raw;
     if (!pool) {
         return "";
@@ -335,7 +341,7 @@ const char *swb_fast_pool_last_error(void *raw) {
  *   1 = swb_batch_rl rejected input (ValueError)
  *   2 = Blood runtime trap (RuntimeError)
  */
-int32_t swb_fast_batch_rl(
+SWB_API int32_t swb_fast_batch_rl(
     void *raw,
     void *state_base,
     size_t n,

@@ -1,0 +1,512 @@
+namespace swb
+
+// PIMC teacher over determinized worlds, ported from search/teacher.rs.
+// The caller owns the game, the belief and the network. Nothing is retained
+// between calls.
+
+// Unsigned configuration: worlds, own plan (beam, per_root, max_depth,
+// node_cap, leaf_top, step_prior), reply, reply plan (beam, max_depth,
+// node_cap, leaf_top, step_prior), reply_firsts, reply_per_first, reply_cap,
+// lethal_budget, threads, prior_k, net, policy, masks, width, neural_beam,
+// allow_privileged, prune.
+priv const TEACHER_CFG: u64 = 26
+// Floats: reply_weight, alpha, win, ephemeral, hand_card, hand_power,
+// hand_power_cap, evo_point, super_evo_point.
+priv const TEACHER_FLOATS: u64 = 9
+// Result: action, fault, lethal worlds, worlds, trivial, all lethal, seven
+// counters, score count, line length, 112 scored actions, then the line.
+priv const TEACHER_OUT: u64 = 256
+priv const TEACHER_LINE: u64 = 127
+
+@derive(Copy)
+priv struct ReplyCfg {
+    on: bool
+    firsts: u64
+    per_first: u64
+    cap: u64
+    weight: f32
+}
+
+priv struct WorldScore {
+    acts: Vec<u64> = []
+    q: Vec<f32> = []
+    lines: Vec<Vec<u64>> = []
+    lethal: bool = false
+}
+
+@derive(Copy)
+priv struct ReplyCand {
+    world: u64
+    first: u64
+    leaf: u64
+    slot: u64
+}
+
+priv fn WorldScore.find(w: WorldScore, a: u64) -> u64 {
+    for i in 0..w.acts.len() { if w.acts[i] == a { return i } }
+    w.acts.len()
+}
+
+// Games are too large for the stack of a Python thread.
+priv fn battle_buffer(n: u64) -> Vec<Battle> {
+    let out: Vec<Battle> = Vec.with_capacity(n)
+    ensure_battle_slots(mut out, n - 1)
+    out
+}
+
+priv fn follow_line(root: Battle, line: [u64], mut out: Battle) -> bool {
+    copy_battle_search(root, mut out, true)
+    for a in line {
+        if out.winner != 2 || !out.mask().contains(a) { return false }
+        apply_legal(mut out, a)
+    }
+    true
+}
+
+priv fn starts_with(line: [u64], prefix: [u64]) -> bool {
+    line.len() >= prefix.len() && seq_eq(line[0..prefix.len()], prefix)
+}
+
+// DFS and the beam may both find wins. Keep one public continuation per
+// first action before ranking, so incompatible follow-ups never add up.
+priv fn reconcile_wins(
+    worlds: [Battle], me: u64, support: Vec<WitnessSupport>, cfg: BeamCfg, j: Judge,
+    mut outs: Vec<PlanOut>, mut stats: SearchStats,
+) -> u64 needs { TeacherHost } {
+    let proposals: Vec<Vec<u64>> = []
+    for s in support { proposals.push(s.seq.clone()) }
+    for i in 0..outs.len() {
+        let found = Mask {}
+        for l in outs[i].leaves {
+            if l.done && l.value > 0.0 && !found.contains(l.first) {
+                found.enable(l.first)
+                proposals.push(leaf_line(outs[i], l.link))
+            }
+        }
+    }
+    if proposals.is_empty() { return PLAN_OK }
+    let routes = winning_paths_battle(worlds, me, proposals)
+    let extra: Vec<PlanOut> = []
+    let owner: Vec<u64> = []
+    let g = battle_buffer(1)
+    for r in routes {
+        for i in 0..worlds.len() {
+            let path = r.paths[i].clone()
+            let left: Vec<PlanLeaf> = []
+            let any = false
+            for l in outs[i].leaves {
+                if l.first == r.first {
+                    if !starts_with(leaf_line(outs[i], l.link), path) { continue }
+                    any = true
+                }
+                left.push(l)
+            }
+            outs[i].leaves = left
+            if any { continue }
+            // Beam or policy pruning may have dropped the common prefix.
+            if !follow_line(worlds[i], path, mut g[0]) { continue }
+            let one = PlanOut {}
+            let link: u32 = 0
+            one.links.push(PlanLink { parent: 0, action: 0 })
+            for a in path {
+                one.links.push(PlanLink { parent: link, action: a.to_u8() })
+                link = (one.links.len() - 1).to_u32()
+            }
+            add_leaf(g[0], me, r.first, link, cfg, j, mut one)
+            extra.push(one)
+            owner.push(i)
+        }
+    }
+    if extra.is_empty() { return PLAN_OK }
+    let keep: Vec<Vec<bool>> = []
+    for _ in 0..extra.len() { keep.push([true]) }
+    let bad = score_leaves(j, mut extra, keep, mut stats)
+    if bad != 0 { return bad }
+    for k in 0..extra.len() {
+        let i = owner[k]
+        let base = outs[i].links.len()
+        for n in 1..extra[k].links.len() {
+            let l = extra[k].links[n]
+            let parent = if l.parent == 0 { 0 } else { base + l.parent.to_u64() - 1 }
+            outs[i].links.push(PlanLink { parent: parent.to_u32(), action: l.action })
+        }
+        let leaf = extra[k].leaves[0]
+        leaf.link = (outs[i].links.len() - 1).to_u32()
+        outs[i].leaves.push(leaf)
+    }
+    PLAN_OK
+}
+
+// All worlds advance together: lethal searches, own-turn plans, then the
+// opponent's best reply to the promising leaves.
+priv fn world_scores(
+    worlds: [Battle], me: u64, cfg: BeamCfg, reply_cfg: BeamCfg, reply: ReplyCfg, j: Judge,
+    budget: u64, prune: bool, burst: BurstSet, forbidden: [u64], threads: u64,
+    mut stats: SearchStats, mut result: Vec<WorldScore>, mut certain: bool,
+) -> u64 needs { TeacherHost, std.tasks.Tasks } {
+    let n = worlds.len()
+    let lines: Vec<Vec<u64>> = []
+    let ids: Vec<u64> = []
+    for i in 0..n { ids.push(i) }
+    let found: Vec<LethalLine> = if threads > 1 && n > 1 {
+        let jobs = std.num.min(threads, n)
+        let parts: Vec<Vec<LethalLine>> = std.tasks.par_map_dynamic(ids[0..jobs], 1, { id =>
+            let part: Vec<LethalLine> = []
+            let tool = LethalTool {}
+            let i = id
+            while i < n {
+                part.push(tool.search(worlds[i], me, budget, prune, burst))
+                i += jobs
+            }
+            part
+        })
+        let merged: Vec<LethalLine> = []
+        for i in 0..n { merged.push(parts[i % jobs][i / jobs].clone()) }
+        merged
+    } else {
+        let tool = LethalTool {}
+        let all: Vec<LethalLine> = []
+        for i in 0..n { all.push(tool.search(worlds[i], me, budget, prune, burst)) }
+        all
+    }
+    for f in found {
+        stats.lethal_nodes += f.nodes
+        stats.lethal_skipped += bit_if(f.skipped, 1)
+        lines.push(f.line.clone())
+    }
+    let scratch = battle_buffer(1)
+    let support = lethal_support_battle(worlds, me, lines, mut scratch[0])
+    for s in support {
+        if s.wins != n { continue }
+        for _ in 0..n {
+            result.push(WorldScore { acts: [s.seq[0]], q: [j.win], lines: [s.seq.clone()], lethal: true })
+        }
+        certain = true
+        return PLAN_OK
+    }
+    let planner = Planner {}
+    let outs: Vec<PlanOut> = []
+    let bad = plan_many(worlds, me, cfg, j, forbidden, threads, mut planner, mut stats, mut outs)
+    if bad != 0 { return bad }
+    if !forbidden.is_empty() {
+        let empty = for o in outs { if !o.leaves.is_empty() { break false } } else { true }
+        if empty {
+            let again = plan_many(worlds, me, cfg, j, [], threads, mut planner, mut stats, mut outs)
+            if again != 0 { return again }
+        }
+    }
+    let mixed = reconcile_wins(worlds, me, support, cfg, j, mut outs, mut stats)
+    if mixed != 0 { return mixed }
+
+    // Leaves of each first action, best first, and the first actions ranked.
+    let cands: Vec<ReplyCand> = []
+    let roots: Vec<Battle> = []
+    let best_leaf: Vec<Vec<u64>> = []
+    let opp = 1 - me
+    for w in 0..n {
+        let order: Vec<u64> = []
+        for i in 0..outs[w].leaves.len() { order.push(rank_key(outs[w].leaves[i].value, i)) }
+        order.sort()
+        let groups: Vec<Vec<u64>> = []
+        for _ in 0..112 { groups.push([]) }
+        for key in order {
+            let i = key & 0x1fffffff
+            groups[outs[w].leaves[i].first].push(i)
+        }
+        let ranked: Vec<u64> = []
+        for a in 0..112 {
+            if !groups[a].is_empty() { ranked.push(rank_key(outs[w].leaves[groups[a][0]].value, a)) }
+        }
+        ranked.sort()
+        let score = WorldScore { lethal: !lines[w].is_empty() }
+        let tops: Vec<u64> = []
+        for key in ranked {
+            let a = key & 127
+            let i = groups[a][0]
+            score.acts.push(a)
+            score.q.push(outs[w].leaves[i].value)
+            score.lines.push(leaf_line(outs[w], outs[w].leaves[i].link))
+            tops.push(i)
+        }
+        best_leaf.push(tops)
+        if reply.on {
+            let left = reply.cap
+            for round in 0..reply.per_first {
+                if left == 0 { break }
+                for r in 0..std.num.min(reply.firsts, ranked.len()) {
+                    if left == 0 { break }
+                    let a = ranked[r] & 127
+                    if round >= groups[a].len() { continue }
+                    left -= 1
+                    let i = groups[a][round]
+                    let slot = NO_MOVE
+                    if !outs[w].leaves[i].done {
+                        let line = leaf_line(outs[w], outs[w].leaves[i].link)
+                        if !follow_line(worlds[w], line, mut scratch[0]) { return PLAN_BAD_WORLD }
+                        if decide(scratch[0]) == opp {
+                            slot = roots.len()
+                            ensure_battle_slots(mut roots, slot)
+                            copy_battle_search(scratch[0], mut roots[slot], true)
+                        }
+                    }
+                    cands.push(ReplyCand { world: w, first: a, leaf: i, slot })
+                }
+            }
+        }
+        result.push(score)
+    }
+    let answers: Vec<PlanOut> = []
+    let replied = plan_many(roots, opp, reply_cfg, j, [], threads, mut planner, mut stats, mut answers)
+    if replied != 0 { return replied }
+    if reply.on {
+        for w in 0..n {
+            let drops: f32 = 0.0
+            let count: u64 = 0
+            let seen = Mask {}
+            let value: [f32; 112] = [0.0; 112]
+            for c in cands {
+                if c.world != w { continue }
+                let leaf = outs[w].leaves[c.leaf]
+                let rv = leaf.value
+                if !leaf.done {
+                    let r = leaf.value
+                    if c.slot != NO_MOVE && !answers[c.slot].leaves.is_empty() {
+                        let best = answers[c.slot].leaves[0].value
+                        for l in answers[c.slot].leaves { best = std.num.max(best, l.value) }
+                        r = -best
+                    }
+                    rv = reply.weight * r + (1.0 - reply.weight) * leaf.value
+                }
+                drops += leaf.value - rv
+                count += 1
+                if !seen.contains(c.first) || rv > value[c.first] {
+                    seen.enable(c.first)
+                    value[c.first] = rv
+                    let at = result[w].find(c.first)
+                    result[w].lines[at] = leaf_line(outs[w], leaf.link)
+                }
+            }
+            let mean: f32 = if count == 0 { 0.0 } else { std.num.max(drops / count.to_f32(), 0.0) }
+            for i in 0..result[w].acts.len() {
+                let a = result[w].acts[i]
+                result[w].q[i] = if seen.contains(a) { value[a] } else { result[w].q[i] - mean }
+            }
+        }
+    }
+    for r in result { for v in r.q { if !f32_finite(v) { return PLAN_BAD_SCORE } } }
+    PLAN_OK
+}
+
+// The longest prefix on which two thirds of the worlds agree.
+priv fn consensus_line(result: Vec<WorldScore>, action: u64) -> Vec<u64> {
+    let prefix: Vec<u64> = [action]
+    let need = (2 * result.len() + 2) / 3
+    while true {
+        let k = prefix.len()
+        let votes: [u64; 112] = [0; 112]
+        for r in result {
+            let at = r.find(action)
+            if at == r.acts.len() { continue }
+            let line: view Vec<u64> = r.lines[at]
+            if line.len() > k && seq_eq(line[0..k], prefix) { votes[line[k]] += 1 }
+        }
+        let best: u64 = 0
+        for a in 1..112 { if votes[a] > votes[best] { best = a } }
+        if votes[best] == 0 || votes[best] < need { break }
+        prefix.push(best)
+    }
+    prefix
+}
+
+priv struct LethalLine {
+    line: Vec<u64> = []
+    nodes: u64 = 0
+    skipped: bool = false
+}
+
+priv struct LethalTool {
+    even: Vec<Battle> = []
+    odd: Vec<Battle> = []
+    seen: SeenSet = SeenSet {}
+}
+
+priv fn LethalTool.search(mut t: LethalTool, g: Battle, me: u64, budget: u64, prune: bool, burst: BurstSet) -> LethalLine {
+    if search_done(g, me) || budget == 0 { return LethalLine {} }
+    if prune && lethal_bound_battle(g, me, burst) < g.players[1 - me].hp { return LethalLine { skipped: true } }
+    let path: [u64; 32] = [0; 32]
+    let res = find_lethal_battle(g, me, budget, BurstSet {}, false, mut t.even, mut t.odd, mut t.seen, mut path)
+    let line: Vec<u64> = []
+    for i in 0..res.0 { line.push(path[i]) }
+    LethalLine { line, nodes: res.1 }
+}
+
+priv fn teacher_decide(
+    root: Battle, belief: ParsedBelief, burst: BurstSet, forbidden: [u64], u: [u64], f: [f32], seed: u64,
+    mut stats: SearchStats, mut out: [u64], mut q: [f32],
+) -> u64 needs { TeacherHost, std.tasks.Tasks } {
+    let me = decide(root)
+    let mask = root.mask()
+    let acts: Vec<u64> = []
+    for a in 0..112 { if mask.contains(a) { acts.push(a) } }
+    if acts.is_empty() { return PLAN_NO_LEGAL }
+    if acts.len() == 1 {
+        out[0] = acts[0]
+        out[4] = 1
+        return PLAN_OK
+    }
+    if root.phase < 2 {
+        let pick: u64 = 45
+        for i in 0..std.num.min(root.players[me].cards, 4) {
+            if (definition(root.players[me].hand[i] >> 32).packed & 127) > 3 { pick += 1 << i }
+        }
+        out[0] = if mask.contains(pick) { pick } else { acts[0] }
+        out[4] = 1
+        return PLAN_OK
+    }
+    let w = EvalWeights {
+        ephemeral: f[3], hand_card: f[4], hand_power: f[5], hand_power_cap: f[6], evo_point: f[7], super_evo_point: f[8],
+    }
+    let j = Judge {
+        net: u[19] != 0, policy: u[20] != 0, masks: u[21] != 0, width: u[22], neural_beam: u[23] != 0,
+        alpha: f[1], win: f[2], w,
+    }
+    let cfg = BeamCfg {
+        beam: u[1], per_root: u[2], max_depth: u[3], node_cap: u[4], leaf_top: u[5], by_first: true, step_prior: u[6],
+    }
+    let reply_cfg = BeamCfg {
+        beam: u[8], per_root: 1, max_depth: u[9], node_cap: u[10], leaf_top: u[11], by_first: false, step_prior: u[12],
+    }
+    let reply = ReplyCfg { on: u[7] != 0, firsts: u[13], per_first: u[14], cap: u[15], weight: f[0] }
+    let prior_k = u[18]
+    if prior_k != 0 && acts.len() > prior_k && j.net && j.policy {
+        let rows = NetRows {}
+        push_row(root, me, j, mut rows)
+        let logits: Vec<f32> = []
+        let bad = ask_policy(j, rows, mut logits)
+        if bad != 0 { return bad }
+        let kept: Vec<u64> = []
+        prior_actions(logits, acts, prior_k, mut kept)
+        cfg.narrowed = true
+        for a in kept { cfg.roots.enable(a) }
+    }
+    let n = if belief.mode == BELIEF_CHEAT { 1 } else { std.num.max(u[0], 1) }
+    let seeds = SearchRng.new(seed)
+    let worlds = battle_buffer(n)
+    for i in 0..n {
+        let rng = SearchRng.new(seeds.next())
+        if !determinize_battle(root, me, belief, mut rng, u[24] != 0, mut worlds[i]) { return PLAN_BAD_WORLD }
+    }
+    let result: Vec<WorldScore> = []
+    let certain = false
+    let bad = world_scores(worlds, me, cfg, reply_cfg, reply, j, u[16], u[25] != 0, burst, forbidden, u[17],
+        mut stats, mut result, mut certain)
+    if bad != 0 { return bad }
+
+    // A first action missing from a scored world takes that world's floor.
+    let sum: [f32; 112] = [0.0; 112]
+    let scored: u64 = 0
+    let seen = Mask {}
+    for r in result {
+        out[2] += bit_if(r.lethal, 1)
+        if r.q.is_empty() { continue }
+        scored += 1
+        let floor = r.q[0]
+        if certain { floor = -j.win } else { for v in r.q { floor = std.num.min(floor, v) } }
+        for a in acts {
+            let at = r.find(a)
+            if at < r.acts.len() { seen.enable(a) }
+            sum[a] += if at < r.acts.len() { r.q[at] } else { floor }
+        }
+    }
+    let count: u64 = 0
+    let best: u64 = 0
+    for a in acts {
+        if !seen.contains(a) { continue }
+        let v = sum[a] / scored.to_f32()
+        if !f32_finite(v) { return PLAN_BAD_SCORE }
+        out[15 + count] = a
+        q[count] = v
+        if v > q[best] { best = count }
+        count += 1
+    }
+    out[0] = if count == 0 { acts[0] } else { out[15 + best] }
+    out[3] = n
+    out[5] = bit_if(certain, 1)
+    out[13] = count
+    let line = consensus_line(result, out[0])
+    out[14] = std.num.min(line.len(), TEACHER_LINE)
+    for i in 0..out[14] { out[127 + i] = line[i] }
+    PLAN_OK
+}
+
+// The address of a C callback for the calling thread, or zero for none. Linux
+// libraries export Blood functions only, so the C setter needs this wrapper.
+@export("swb_set_evaluator")
+pub fn set_evaluator(address: u64) -> u32 {
+    provide { TeacherHost } { TeacherHost.connect(address) }
+    1
+}
+
+@export("swb_teacher")
+pub fn teacher_lane(
+    ls: [Lane], belief_words: [u64], belief_floats: [f64], burst_bits: [u64], forbidden: [u64],
+    u: [u64], f: [f32], seed: u64, mut out: [u64], mut q: [f32],
+) -> u32 {
+    if ls.len() != 1 || u.len() != TEACHER_CFG || f.len() != TEACHER_FLOATS || out.len() != TEACHER_OUT || q.len() != 112 { return 0 }
+    if burst_bits.len() != 0 && burst_bits.len() != 128 { return 0 }
+    if u[22] != 896 && u[22] != 1024 && u[22] != 1792 { return 0 }
+    for word in mut out { word = 0 }
+    out[0] = NO_MOVE
+    if ls[0].state.winner != 2 || ls[0].truncated != 0 { return 1 }
+    let .Some(belief) = parse_belief(belief_words, belief_floats, u[24] != 0) else { return 0 }
+    let stats = SearchStats {}
+    let fault = provide { TeacherHost, std.tasks.PoolTasks } {
+        teacher_decide(ls[0].state, belief, burst_from_bits(burst_bits), forbidden, u, f, seed, mut stats, mut out, mut q)
+    }
+    out[1] = fault
+    out[6] = stats.expanded
+    out[7] = stats.evaluated
+    out[8] = stats.eval_calls
+    out[9] = stats.leaves
+    out[10] = bit_if(fault != 0, 1)
+    out[11] = stats.lethal_nodes
+    out[12] = stats.lethal_skipped
+    1
+}
+
+@export("swb_public_key")
+pub fn public_key_lane(ls: [Lane], viewer: u64, mut out: [u64]) -> u32 {
+    if ls.len() != 1 || out.len() != 1 || viewer > 1 { return 0 }
+    out[0] = public_key(ls[0].state, viewer)
+    1
+}
+
+// Public positions expected along a proven line. The sample is only a guard
+// for reuse. Stop at a draw, a random outcome or the end of the turn.
+@export("swb_line_keys")
+pub fn line_keys(ls: [Lane], line: [u64], mut out: [u64]) -> u32 {
+    if ls.len() != 1 || out.len() != line.len() + 1 { return 0 }
+    out[0] = 0
+    if line.len() < 2 || ls[0].state.phase != 2 || ls[0].state.winner != 2 { return 1 }
+    let g: view Battle = ls[0].state
+    let me = decide(g)
+    let .Some(belief) = parse_belief([], [], false) else { return 0 }
+    let rng = SearchRng.new(public_key(g, me))
+    let e = battle_buffer(1)
+    if !determinize_battle(g, me, belief, mut rng, false, mut e[0]) { return 1 }
+    let turn = e[0].turn
+    let digest = e[0].random.digest()
+    let deck = e[0].players[me].left
+    let hand = e[0].players[1 - me].cards
+    let n: u64 = 0
+    for i in 0..line.len() - 1 {
+        if !e[0].mask().contains(line[i]) { break }
+        apply_legal(mut e[0], line[i])
+        if search_done(e[0], me) || e[0].turn != turn || e[0].random.digest() != digest || e[0].players[me].left != deck ||
+            e[0].players[1 - me].cards != hand { break }
+        n += 1
+        out[n] = public_key(e[0], me)
+    }
+    out[0] = n
+    1
+}

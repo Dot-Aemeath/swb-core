@@ -395,7 +395,7 @@ test "deck_pool::pools_reject_unknown_ids_off_class_tokens_and_too_few_distinct_
     assert small.len()==14 && c.restrict(3,small) is .None
 }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct ContractCardId {
     card_id:u64
 }
@@ -421,8 +421,8 @@ test "bundle::load_bundle_and_catalog" {
         assert false
         return
     }
-    assert b.cards.len()==982
-    assert b.rules.len()==1277
+    assert b.cards.len()==1064
+    assert b.rules.len()==1382
     let .Ok(c)=try std.json.decode<ContractCatalog>(index) else {
         assert false
         return

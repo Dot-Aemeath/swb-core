@@ -1091,6 +1091,7 @@ priv struct LiveSide {
     emblems:Vec<LiveEmblem>=[]
     faiths:Vec<LiveFaith>=[]
     leader_barrier_charges:i64=0
+    leader_damaged_this_turn:bool=false
     leader_damage_modifiers:Vec<WireLeader>=[]
     followers_evolved_this_match:i64=0
     cooperation:Option<i64>=.None
@@ -1322,6 +1323,10 @@ priv fn emit_LiveSide(r:LiveSide,mut out:str) {
     if r.leader_barrier_charges!=0 {
         wire_key(mut out,mut first,"leader_barrier_charges")
         out.push(std.json.encode(r.leader_barrier_charges))
+    }
+    if r.leader_damaged_this_turn {
+        wire_key(mut out,mut first,"leader_damaged_this_turn")
+        out.push(std.json.encode(r.leader_damaged_this_turn))
     }
     if !r.leader_damage_modifiers.is_empty() {
         wire_key(mut out,mut first,"leader_damage_modifiers")
@@ -1575,6 +1580,9 @@ priv struct LiveBoard {
     turn_end_destroy:Vec<str>=[]
     turn_end_banish:Vec<str>=[]
     granted_turn_end:Vec<LiveGrant>=[]
+    granted_attack:Vec<LiveGrant>=[]
+    ignores_ward:bool=false
+    extra_tribes:u32=0
     random_choice_history:Vec<std.json.Value>=[]
     listeners:Vec<LiveListener>=[]
     countdown:Option<i64>=.None
@@ -1770,6 +1778,23 @@ priv fn emit_LiveBoard(r:LiveBoard,mut out:str) {
                 emit_LiveGrant(r.granted_turn_end[i],mut out)
             }
             out.push("]")
+        }
+        if !r.granted_attack.is_empty() {
+            wire_key(mut out,mut first,"granted_attack")
+            out.push("[")
+            for i in 0..r.granted_attack.len() {
+                if i!=0 { out.push(",") }
+                emit_LiveGrant(r.granted_attack[i],mut out)
+            }
+            out.push("]")
+        }
+        if r.ignores_ward {
+            wire_key(mut out,mut first,"ignores_ward")
+            out.push(std.json.encode(r.ignores_ward))
+        }
+        if r.extra_tribes!=0 {
+            wire_key(mut out,mut first,"extra_tribes")
+            out.push(std.json.encode(r.extra_tribes))
         }
         if !r.random_choice_history.is_empty() {
             wire_key(mut out,mut first,"random_choice_history")

@@ -52,6 +52,7 @@ priv fn live_resources(r:LiveSide,second:bool) ->Option<Player> {
         uses:natural(r.extra_pp_uses ?? 0),evolved_count:r.followers_evolved_this_match.to_u64(),
         face_count:r.follower_leader_attacks_this_turn.to_u64(),previous_face:r.follower_leader_attacks_last_turn.to_u64(),
         face:bit8(r.follower_leader_attacks_this_turn>0),last_face:bit8(r.follower_leader_attacks_last_turn>0),
+        hurt:bit8(r.leader_damaged_this_turn),
         barrier:r.leader_barrier_charges.to_u64(),rally:natural(r.cooperation ?? 0)}
     if r.initial_deck_size is .Some(initial) {
         if initial>65534 { return .None }
@@ -136,7 +137,7 @@ priv fn side_view(lane:Lane,s:u64,viewer:u64) ->LiveSide {
         turns_started:p.turns.to_i64(),evolved_this_turn:(p.evolved!=0),super_evolved_this_turn:(p.super_used!=0),
         cards_played_this_turn:p.played.to_i64(),shadows:shadows(p).to_i64(),extra_pp_available:.Some((p.bonus!=0)),
         extra_pp_uses:.Some(p.uses.to_i64()),extra_pp_active:(p.paid!=0) || (p.pending!=0),extra_pp_pending:(p.pending!=0),deck_count:p.left,
-        leader_barrier_charges:p.barrier.to_i64(),followers_evolved_this_match:p.evolved_count.to_i64(),
+        leader_barrier_charges:p.barrier.to_i64(),leader_damaged_this_turn:(p.hurt!=0),followers_evolved_this_match:p.evolved_count.to_i64(),
         follower_leader_attacks_this_turn:p.face_count.to_i64(),follower_leader_attacks_last_turn:p.previous_face.to_i64()}
     if p.history.initial!=0 { r.initial_deck_size=.Some(p.history.initial.to_u64()-1) }
     if p.rally!=0 { r.cooperation=.Some(p.rally.to_i64()) }

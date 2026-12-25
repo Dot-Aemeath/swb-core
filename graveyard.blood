@@ -14,16 +14,21 @@ priv fn reanimate(mut g:Battle,f:Frame,op:Instruction,ceiling:u64) {
         if price>ceiling || price<best || c.category!=CARD_FOLLOWER { continue }
         if price>best { n=0
             best=price }
-        pool[n]=rec.token
+        pool[n]=j.to_u16()
         n+=1
     }
     if n==0 { return }
     if (g.seeded==0) && n>1 { g.chance=1
         return }
     let chosen=if (g.seeded!=0) { g.random.below(n) } else { 0 }
-    let copy=summon_via(mut g,s,BOOK[pool[chosen].to_u64()].packed,0,true,7)
+    let record=g.players[s].history.casualties[pool[chosen].to_u64()]
+    let word=BOOK[record.token.to_u64()].packed
+    let copy=summon_via(mut g,s,word,0,true,7)
     if copy!=0 {
-        signal(mut g,EV_REANIMATE_RESOLVED,s,copy,BOOK[pool[chosen].to_u64()].packed>>32,best)
+        g.players[s].board[locate(g,copy)].source_token=if (record.flags&128)!=0 { ANCESTOR_TOKEN }
+            else if (g.players[s].history.reanimated_deaths[pool[chosen].to_u64()]&2)!=0 { ANCESTOR_OTHER }
+            else { ancestor(0,word>>32,(record.flags&32)!=0) }
+        signal(mut g,EV_REANIMATE_RESOLVED,s,copy,word>>32,best)
         bind_one(mut g,f,op,copy)
     }
 }
@@ -118,14 +123,14 @@ priv fn use_grave(mut g:Battle,op:Instruction,obj:u32) {
         let i=g.players[s].count
         summon_entity(mut g,s,c.packed,0,created,5,item.entity.to_u32())
         signal(mut g,EV_GRAVEYARD_CARD_SUMMONED,s,at_board(g,s,i),c.packed>>32,1)
-        g.players[s].board[i].source_token=bit8((item.kind&4)!=0)
+        g.players[s].board[i].source_token=(item.kind>>2)&3
         set_origin(mut g,at_board(g,s,i),if (item.kind&2)!=0 { 4 } else { 0 },(item.kind&1)!=0)
     } else if op.kind==OP_RETURN_FROM_GRAVEYARD_TO_HAND {
         let j=g.players[s].cards
         if j>=9 { return }
         g.players[s].hand[j]=c.packed
         let origin=if (item.kind&2)!=0 { 4+(item.kind&1) } else if (item.kind&1)!=0 { 2 } else { 0 }
-        g.players[s].held[j]=CardState {entity:item.entity.to_u32(),origin,source_token:bit8((item.kind&4)!=0)}
+        g.players[s].held[j]=CardState {entity:item.entity.to_u32(),origin,source_token:(item.kind>>2)&3}
         g.players[s].spells[j]=0
         g.players[s].boosts[j]=0
         g.players[s].created[j]=bit8(created)

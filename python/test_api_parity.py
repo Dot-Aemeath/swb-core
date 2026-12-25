@@ -76,7 +76,7 @@ class ApiParityTests(unittest.TestCase):
         v1, v2 = sn.obs_v4_vocab_json(), sn.obs_v4_vocab_json()
         self.assertIs(v1, v2)
         vocab = json.loads(v1)
-        expected_cards = 1064 if _is_winter() else 982
+        expected_cards = 1064
         self.assertEqual(self.bundle_stats[0], expected_cards)
         self.assertEqual(vocab["count"], expected_cards)
         self.assertEqual(len(vocab["entries"]), expected_cards)
@@ -484,9 +484,7 @@ class ApiParityTests(unittest.TestCase):
             self.assertEqual(q_env.game(0).agent_steps, 0)
 
     def test_winter_build_smoke(self):
-        if not _is_winter():
-            self.skipTest("winter-only check")
-        # Ensure winter-exclusive cards work in both Game and BatchEnv
+        # Ensure Set 10011 cards work in both Game and BatchEnv
         winter_ids = [c["id"] for c in sn._index if c["id"] >= 11100000 and c["collectible"]]
         self.assertGreater(len(winter_ids), 50)
         pair = self._pair(1, 2)

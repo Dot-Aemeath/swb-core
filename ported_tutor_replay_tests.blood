@@ -629,7 +629,7 @@ test "replay_integrity::separate_public_evidence_for_private_world_sampling" {
     v3.players[0].uncertain_lo=0
     v3.players[0].uncertain_hi=1
     let v4=a.clone()
-    v4.players[0].history.fusion_links=1
+    assert store_links(mut v4.players[0].history.links,[[0]])
     let empty_decks:[u64;80]=[0;80]
     assert ptr_view_wire(ptr_lane_with_decks(a,empty_decks),0,0)!=ptr_view_wire(ptr_lane_with_decks(v1,empty_decks),0,0)
     assert ptr_view_wire(ptr_lane_with_decks(a,empty_decks),0,0)!=ptr_view_wire(ptr_lane_with_decks(v2,empty_decks),0,0)

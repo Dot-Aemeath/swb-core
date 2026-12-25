@@ -7,5 +7,9 @@ __pycache__/
 *.pyc
 *.pyo
 *.so
+*.dll
+*.lib
+*.exe
+*.pdb
 *.o
 

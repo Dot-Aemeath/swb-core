@@ -1,0 +1,427 @@
+namespace swb
+
+// Native Blood ports of bundle, bundle_contract, checked_commands, and
+// lib::bundle::{load,passives,validate} contract tests.
+
+priv fn bundle_data_dir() -> str needs { std.sys.Env } {
+    std.os.env("SWB_TEST_DATA") ?? "../swb-core/data"
+}
+
+priv fn raw_bundle_text() -> str needs { std.sys.Fs, std.sys.Env } {
+    contract_data("bundle.json")
+}
+
+priv fn replace_first_str(src: str, needle: str, with: str) -> str {
+    let .Ok(pos) = try src.find(needle) else { return src.clone() }
+    let out = std.bytes.Bytes.with_capacity(src.len() + with.len())
+    out.push_str(src[0..pos])
+    out.push_str(with)
+    out.push_str(src[pos + needle.len()..src.len()])
+    out.to_str() ?? src.clone()
+}
+
+priv fn resign_bundle(doc: std.json.Value) -> str {
+    let .Some(digest) = bundle_payload_digest(doc) else { return "" }
+    let .Object { keys, values } = doc else { return "" }
+    let out = std.bytes.Bytes.with_capacity(65536)
+    out.push_byte('{')
+    for i in 0..keys.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode(keys[i]))
+        out.push_byte(':')
+        if keys[i] == "rules_sha256" {
+            out.push_str(std.json.encode(digest))
+        } else {
+            canonical_json_into(values[i], mut out)
+        }
+    }
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+test "bundle::rule_identity_matches_the_canonical_payload" {
+    let raw = provide { std.sys.Host } { raw_bundle_text() }
+    let .Ok(doc) = try std.json.decode<std.json.Value>(raw) else {
+        assert false
+        return
+    }
+    let .Some(claimed_v) = jval_field(doc, "rules_sha256") else {
+        assert false
+        return
+    }
+    let .Some(claimed) = jval_str(claimed_v) else {
+        assert false
+        return
+    }
+    let .Some(computed) = bundle_payload_digest(doc) else {
+        assert false
+        return
+    }
+    assert computed == claimed
+}
+
+test "bundle::cached_bundle_does_not_masquerade_as_another_file" {
+    provide { std.sys.Host } {
+        let dir = bundle_data_dir()
+        let cache = BundleCache {}
+        let .Ok(first) = load_bundle_cached(mut cache, "$dir/bundle.json") else {
+            assert false
+            return
+        }
+        let .Ok(alias) = load_bundle_cached(mut cache, "$dir/./bundle.json") else {
+            assert false
+            return
+        }
+        assert first == alias
+        assert load_bundle_cached(mut cache, "$dir/catalog.json").is_err()
+        assert cache.rules_sha256 == first
+        assert cache.cards_len == 1064 && cache.rules_len == 1382
+    }
+}
+
+priv fn run_random_trainable_game(base: SeedTable, decks: [u64; 80], ca: u64, cb: u64, s: u64) -> (u64, u64) {
+    let lane = fixed_first(base, decks, s, ca, cb, s & 1)
+    let pol = base.seed(s * 31 + 7)
+    let steps: u64 = 0
+    while lane.state.winner == 2 && steps < 600 {
+        let m = lane.state.mask()
+        let legal: [u64; 112] = [0; 112]
+        let n: u64 = 0
+        for a in 0..112 {
+            if m.contains(a) {
+                legal[n] = a
+                n += 1
+            }
+        }
+        assert n > 0
+        let act = legal[pol.below(n)]
+        assert advance(mut lane, act)
+        steps += 1
+    }
+    (steps, state_key(lane.state))
+}
+
+test "bundle::random_play_over_trainable_pool" {
+    let raw_cat = provide { std.sys.Host } { contract_data("catalog.json") }
+    let .Ok(cat) = try std.json.decode<ContractCatalog>(raw_cat) else {
+        assert false
+        return
+    }
+    let trainable: Set<u64> = Set.new()
+    for id in cat.trainable { trainable.insert(id) }
+    let by_class: Vec<Vec<u64>> = []
+    for _ in 0..8 { by_class.push([]) }
+    for row in BOOK {
+        let id = row.packed >> 32
+        if id == 0 || !trainable.contains(id) { continue }
+        let cid = row.leader.to_u64()
+        if cid < 8 { by_class[cid].push(id) }
+    }
+    let base = SeedTable.new()
+    let rng = base.seed(20261205)
+    let total_steps: u64 = 0
+    let games: u64 = 120
+    for seed in 1..=games {
+        let classes: [u64; 2] = [0; 2]
+        let decks: [u64; 80] = [0; 80]
+        for side in 0..2 {
+            let cls = 1 + rng.below(7)
+            classes[side] = cls
+            let pool: Vec<u64> = []
+            for id in by_class[cls] { pool.push(id) }
+            for id in by_class[0] { pool.push(id) }
+            pool.sort()
+            let counts: Map<u64, u64> = Map.new()
+            let picked: u64 = 0
+            while picked < 40 {
+                let c = pool[rng.below(pool.len())]
+                let n = counts.lookup(c) ?? 0
+                if n < 3 {
+                    counts.insert(c, n + 1)
+                    decks[side * 40 + picked] = definition(c).packed
+                    picked += 1
+                }
+            }
+        }
+        let res = run_random_trainable_game(base, decks, classes[0], classes[1], seed)
+        total_steps += res.0
+        if seed % 30 == 0 {
+            let again = run_random_trainable_game(base, decks, classes[0], classes[1], seed)
+            assert res.0 == again.0 && res.1 == again.1
+        }
+    }
+    assert total_steps > 0
+}
+
+test "bundle_contract::inspection_concurrent_installation_and_every_nested_branch_agree" {
+    let raw = provide { std.sys.Host } { raw_bundle_text() }
+    let .Ok(report) = verify_bundle_text(raw) else {
+        assert false
+        return
+    }
+    let .Ok(doc) = try std.json.decode<std.json.Value>(raw) else {
+        assert false
+        return
+    }
+    // Independent raw walk over every object carrying (kind, target).
+    let independent = BundleReport {}
+    assert walk_ops_strict(doc, 0, mut independent) is .None
+    assert report.operations == independent.operations
+    assert report.max_depth == independent.max_depth
+    assert report.kinds.len() == independent.kinds.len()
+    let kind_keys = independent.kinds.keys_view()
+    for i in 0..kind_keys.len() {
+        let k = kind_keys[i]
+        assert (report.kinds.lookup(k) ?? 0) == (independent.kinds.lookup(k) ?? 999999)
+    }
+    assert report.depths.len() == independent.depths.len()
+    let depth_keys = independent.depths.keys_view()
+    for i in 0..depth_keys.len() {
+        let d = depth_keys[i]
+        assert (report.depths.lookup(d) ?? 0) == (independent.depths.lookup(d) ?? 999999)
+    }
+    // Verify compiled Blood tables cover all 1064 cards and second inspection agrees.
+    assert BOOK.len() == 1065
+    let .Ok(again) = verify_bundle_text(raw) else {
+        assert false
+        return
+    }
+    assert again.rules_sha256 == report.rules_sha256
+    assert again.source_sha256 == report.source_sha256
+    assert again.operations == report.operations
+}
+
+test "bundle_contract::nested_random_programs_preserve_activation_progress" {
+    let hit = "{\"type\":\"listener_activation_count_equals\",\"value\":2}"
+    let inner = "{\"kind\":\"damage_leader\",\"target\":\"own_leader\",\"amount\":1,\"conditions\":[$hit]}"
+    let cases: [str; 4] = [
+        "{\"kind\":\"random_choice\",\"target\":\"own_leader\",\"random_choice_options\":[{\"option_id\":\"one\",\"label\":\"pick\",\"operations\":[$inner]}]}",
+        "{\"kind\":\"random_choice\",\"target\":\"own_leader\",\"random_choice_options\":[{\"option_id\":\"two\",\"label\":\"pick\",\"conditions\":[$hit]}]}",
+        "{\"kind\":\"random_distribute\",\"target\":\"own_leader\",\"random_distribution_operations\":[[$inner]]}",
+        "{\"kind\":\"conditional\",\"target\":\"own_leader\",\"then_operations\":[$inner]}",
+    ]
+    for src in cases {
+        let .Some(v) = jval_from_str(src) else {
+            assert false
+            return
+        }
+        assert op_tracks_progress_json(v)
+    }
+    let .Some(simple) = jval_from_str("{\"kind\":\"damage_leader\",\"target\":\"own_leader\",\"amount\":1}") else {
+        assert false
+        return
+    }
+    assert !op_tracks_progress_json(simple)
+}
+
+test "checked_commands::invalid_comparison_and_malformed_negation_fail_during_deserialization" {
+    let .Some(bad_cmp) = jval_from_str("{\"type\":\"compare\",\"operator\":\"=<\",\"left\":{\"type\":\"constant\",\"value\":1},\"right\":{\"type\":\"constant\",\"value\":2}}") else {
+        assert false
+        return
+    }
+    assert validate_condition_json(bad_cmp) is .Some(_)
+    let bad_exprs: [str; 2] = [
+        "{\"type\":\"negate\"}",
+        "{\"type\":\"add\",\"values\":[{\"type\":\"negate\",\"values\":[]}]}",
+    ]
+    for raw in bad_exprs {
+        let .Some(v) = jval_from_str(raw) else {
+            assert false
+            return
+        }
+        assert validate_value_expr_json(v) is .Some(_)
+    }
+}
+
+test "lib::bundle::load::tests::payload_integrity_is_separate_from_file_identity" {
+    let text = provide { std.sys.Host } { raw_bundle_text() }
+    let .Ok(base) = verify_bundle_text(text) else {
+        assert false
+        return
+    }
+    // Tampering an operation amount without re-signing must fail rules_sha256 check.
+    let bad = replace_first_str(text, "\"amount\": 1", "\"amount\": 9")
+    if bad == text { bad = replace_first_str(text, "\"amount\":1", "\"amount\":9") }
+    assert bad != text
+    let .Err(err) = verify_bundle_text(bad) else {
+        assert false
+        return
+    }
+    assert err.contains("rules_sha256 mismatch")
+
+    // Re-signing the tampered payload produces a distinct rules_sha256.
+    let .Ok(bad_doc) = try std.json.decode<std.json.Value>(bad) else {
+        assert false
+        return
+    }
+    let resigned = resign_bundle(bad_doc)
+    let .Ok(edited) = verify_bundle_text(resigned) else {
+        assert false
+        return
+    }
+    assert edited.rules_sha256 != base.rules_sha256
+
+    // Adding harmless surrounding whitespace preserves rules_sha256 while changing source_sha256.
+    let .Ok(spaced) = verify_bundle_text(" $text\n") else {
+        assert false
+        return
+    }
+    assert base.rules_sha256 == spaced.rules_sha256
+    assert base.source_sha256 != spaced.source_sha256
+}
+
+test "lib::bundle::load::tests::misspelled_parameters_do_not_fall_back_to_defaults" {
+    let text = provide { std.sys.Host } { raw_bundle_text() }
+    let renamed = replace_first_str(text, "\"amount\":", "\"amout\":")
+    assert renamed != text
+    let .Ok(doc) = try std.json.decode<std.json.Value>(renamed) else {
+        assert false
+        return
+    }
+    let resigned = resign_bundle(doc)
+    let .Err(err) = verify_bundle_text(resigned) else {
+        assert false
+        return
+    }
+    assert err.contains("unknown field") && err.contains("amout")
+}
+
+test "lib::bundle::load::tests::unbound_programs_keep_owned_storage" {
+    let text = provide { std.sys.Host } { raw_bundle_text() }
+    let .Ok(doc) = try std.json.decode<std.json.Value>(text) else {
+        assert false
+        return
+    }
+    let .Some(rules_v) = jval_field(doc, "rules") else {
+        assert false
+        return
+    }
+    let .List { items: rules } = rules_v else {
+        assert false
+        return
+    }
+    let owned: Vec<std.json.Value> = []
+    for ri in 0..rules.len() {
+        let row = rules[ri]
+        if jval_field(row, "operations") is .Some(ops_v) {
+            if ops_v is .List { items: ops } && ops.len() > 0 {
+                owned.push(ops_v)
+            }
+        }
+    }
+    if jval_field(doc, "play_modes") is .Some(pm_v) {
+        if pm_v is .Object { keys: _, values: pm_vals } {
+            for mi in 0..pm_vals.len() {
+                if pm_vals[mi] is .List { items: modes } {
+                    for mj in 0..modes.len() {
+                        if jval_field(modes[mj], "operations") is .Some(ops_v) {
+                            if ops_v is .List { items: ops } && ops.len() > 0 {
+                                owned.push(ops_v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert owned.len() >= 1300 && rules.len() == 1382
+    // Unbound validation does not mutate compiled global BOOK/PROGRAM tables.
+    assert BOOK.len() == 1065 && PROGRAM.len() > 2000
+}
+
+test "lib::bundle::passives::tests::bad_passives_fail_before_any_match" {
+    let bad_rows: [str; 4] = [
+        "{\"card_id\":1,\"kind\":\"incoming_damage_replacement\",\"amount\":0}",
+        "{\"card_id\":1,\"kind\":\"non_intrinsic_keyword\",\"amount\":0}",
+        "{\"card_id\":1,\"kind\":\"non_intrinsic_keyword\",\"keyword\":\"入场曲\",\"amount\":0}",
+        "{\"card_id\":2,\"kind\":\"ignores_ward\",\"amount\":0}",
+    ]
+    for raw in bad_rows {
+        let .Some(v) = jval_from_str(raw) else {
+            assert false
+            return
+        }
+        let .Some(err) = validate_passives_json(1, [v]) else {
+            assert false
+            return
+        }
+        assert err.contains("card 1")
+    }
+    let .Some(dup_a) = jval_from_str("{\"card_id\":1,\"kind\":\"attacks_per_turn\",\"amount\":2}") else {
+        assert false
+        return
+    }
+    let .Some(dup_b) = jval_from_str("{\"card_id\":1,\"kind\":\"attacks_per_turn\",\"amount\":2}") else {
+        assert false
+        return
+    }
+    assert validate_passives_json(1, [dup_a, dup_b]) is .Some(_)
+    let .Some(typo) = jval_from_str("{\"card_id\":1,\"kind\":\"typo\",\"amount\":0}") else {
+        assert false
+        return
+    }
+    assert validate_passives_json(1, [typo]) is .Some(_)
+}
+
+test "lib::bundle::validate::tests::printed_followers_must_have_both_stats_before_installation" {
+    let bad_cases: [str; 3] = [
+        "{\"cards\":[{\"card_id\":10001110,\"card_type\":\"随从\",\"attack\":null,\"life\":1}]}",
+        "{\"cards\":[{\"card_id\":10001110,\"card_type\":\"随从\",\"attack\":1,\"life\":null}]}",
+        "{\"cards\":[{\"card_id\":10001110,\"card_type\":\"随从\",\"attack\":null,\"life\":null}]}",
+    ]
+    for raw in bad_cases {
+        let .Some(doc) = jval_from_str(raw) else {
+            assert false
+            return
+        }
+        let .Some(err) = validate_bundle_keys_json(doc) else {
+            assert false
+            return
+        }
+        assert err.contains("10001110") && err.contains("attack and life")
+    }
+    let .Some(ok_doc) = jval_from_str("{\"cards\":[{\"card_id\":10001110,\"card_type\":\"随从\",\"attack\":0,\"life\":1}]}") else {
+        assert false
+        return
+    }
+    assert validate_bundle_keys_json(ok_doc) is .None
+}
+
+test "lib::bundle::validate::tests::duplicate_rows_cannot_silently_replace_rules" {
+    let raw = provide { std.sys.Host } { raw_bundle_text() }
+    let .Ok(base_doc) = try std.json.decode<std.json.Value>(raw) else {
+        assert false
+        return
+    }
+    assert validate_bundle_keys_json(base_doc) is .None
+
+    let .Some(bad_act) = jval_from_str("{\"cards\":[{\"card_id\":10001110,\"card_type\":\"护符\"}],\"activation_defs\":[[10001110,{\"card_id\":10001111}]]}") else {
+        assert false
+        return
+    }
+    let .Some(err_act) = validate_bundle_keys_json(bad_act) else {
+        assert false
+        return
+    }
+    assert err_act.contains("activation_defs")
+
+    let .Some(bad_rule) = jval_from_str("{\"cards\":[{\"card_id\":10001110,\"card_type\":\"随从\",\"attack\":2,\"life\":2}],\"rules\":[{\"card_id\":10001110,\"trigger\":\"fanfare\",\"operations\":[]},{\"card_id\":10001110,\"trigger\":\"fanfare\",\"operations\":[]}]}") else {
+        assert false
+        return
+    }
+    let .Some(err_rule) = validate_bundle_keys_json(bad_rule) else {
+        assert false
+        return
+    }
+    assert err_rule.contains("rules: duplicate")
+
+    let .Some(bad_card) = jval_from_str("{\"cards\":[{\"card_id\":10001110,\"card_type\":\"随从\",\"attack\":2,\"life\":2},{\"card_id\":10001110,\"card_type\":\"随从\",\"attack\":2,\"life\":2}]}") else {
+        assert false
+        return
+    }
+    let .Some(err_card) = validate_bundle_keys_json(bad_card) else {
+        assert false
+        return
+    }
+    assert err_card.contains("cards: duplicate")
+}

@@ -963,7 +963,9 @@ test "public_worlds::a_face_down_copy_carries_only_its_later_visible_cost_and_bo
                 assert p.spells[i] == count && p.boosts[i] == 2
                 let wprices = wire_prices(p.held[i].cost, p.held[i].baseline, p.held[i].reset_at, env.state, who)
                 assert wprices.len() == 1
-                assert wprices[0].duration == "until_end_of_opponent_turn"
+                // A rebuilt position always has the viewer to move.
+                assert wprices[0].duration == (if k == 0 { "until_end_of_opponent_turn" } else { "until_end_of_turn" })
+                assert wprices[0].expires_for_player == .Some(0)
             }
         }
     }
@@ -1090,7 +1092,7 @@ test "public_worlds::public_copy_inherits_visible_modifiers_only_and_keeps_their
             assert ppw_hand_cost(p, i) == base_cost + 1
             let wp = wire_prices(p.held[i].cost, p.held[i].baseline, p.held[i].reset_at, sample.state, 1 - owner)
             assert wp.len() == 1
-            assert wp[0].duration == "until_end_of_opponent_turn"
+            assert wp[0].duration == (if k == 2 { "until_end_of_turn" } else { "until_end_of_opponent_turn" })
         }
     }
 }
@@ -1222,7 +1224,7 @@ test "public_worlds::bouncing_a_card_preserves_visible_origins_without_identifyi
     real.state.players[0].mana = 3
     let copy = ppw_private_copy(10001110)
     let added = real.clone()
-    added.state.players[0].held[0].origin = 2
+    // Origin 2 would be a private copy. An ordinary grant only sets created.
     added.state.players[0].created[0] = 1
     added.state.players[0].shown[0] = 1
     let forced = added.clone()
@@ -1829,7 +1831,7 @@ test "public_worlds::playing_a_confirmed_artifact_keeps_the_adjacent_copy_pairs_
     let other = ppw_reload(e, 0, 0)
     assert e.state.step(PPW_PLAY + 3)
     assert other.state.step(PPW_PLAY + 3)
-    assert e.state.players[0].history.fusion_links == other.state.players[0].history.fusion_links
+    assert e.state.players[0].history.links.count.to_u64() == other.state.players[0].history.links.count.to_u64()
     ppw_same_sample(e, other)
     for seed in 0..32 {
         let h = ppw_sample_hand(e, seed)
@@ -2443,7 +2445,7 @@ test "public_worlds::private_deck_banish_and_transform_are_not_reveals" {
         ppw_transform_hand(mut e.state, 0, 0, 10032310)
         assert e.state.players[0].history.reveals == 0
         assert project_live(e, 1, 7).opp.banished.is_empty()
-        assert project_live(e, 0, 7).me.banished.len() == std.num.min(n_ban, 16)
+        assert project_live(e, 0, 7).me.banished.len() == n_ban
         if k == 0 { a = e } else { b = e }
     }
     assert ppw_view_json(a, 1, 7) == ppw_view_json(b, 1, 7)

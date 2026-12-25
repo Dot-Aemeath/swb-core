@@ -79,7 +79,7 @@ priv fn permanent_key(g:Battle,hash:u64,s:u64,j:u64,viewer:u64) ->u64 {
     let flags=bit_if((u.ready!=0),1)|bit_if((u.rush!=0),2)|bit_if((u.spent!=0),4)|bit_if((u.evolved!=0),8)|
         bit_if((u.super!=0),16)|bit_if(u.entered!=0 && a.amulet==0,32)|bit_if(u.super_at.to_u64()==g.turn,64)|
         bit_if((u.temporary_attacks!=0),128)|bit_if((viewer<2 && viewer!=s && u.id>=90000000) || (!hidden && u.generated!=0),256)|
-        bit_if((viewer==s || viewer==2) && (u.source_token!=0),512)
+        bit_if((viewer==s || viewer==2) && u.source_token==ANCESTOR_TOKEN,512)
     h=combine_key(h,fields(u.kw,u.given.to_u64(),flags,u.capacity.to_u64()|(u.remaining.to_u64()<<8)))
     let status=bit_if((a.amulet!=0),1)|bit_if((a.reanimated!=0),2)|bit_if((a.transformed!=0) && !hidden,4)|
         bit_if((a.silenced!=0),8)|bit_if((a.no_last!=0),16)|bit_if((a.immune!=0),32)|bit_if((a.ignore_ward!=0),64)|
@@ -97,6 +97,7 @@ priv fn permanent_key(g:Battle,hash:u64,s:u64,j:u64,viewer:u64) ->u64 {
     h=combine_key(h,fields(biased(a.life_now),biased(a.life_later),biased(a.buff_now),biased(a.buff_later)))
     h=combine_key(h,fields(biased(a.life_start),a.start_owner.to_u64(),a.leave.to_u64(),
         a.banish_timing.to_u64()|(a.destroy_timing.to_u64()<<8)))
+    if a.merging!=0 { h=combine_key(h,a.merging.to_u64()) }
     if a.restore_keywords!=0 { h=combine_key(h,a.restore_keywords.to_u64()) }
     if a.aura_target!=0 {
         let t_seat=(a.aura_target&3).to_u64()-1
@@ -125,10 +126,21 @@ priv fn held_key(g:Battle,hash:u64,s:u64,j:u64,viewer:u64) ->u64 {
     if hidden {
         h=combine_key(h,p.hand[j]>>32)
         h=combine_key(h,fields(c.public_boost.to_u64(),c.public_evo.to_u64(),c.public_ability.to_u64(),c.public_flags.to_u64()))
+        let u=c.uncertainty
+        if u.surcharge!=0 || u.discount!=0 || u.extra_boosts!=0 {
+            h=combine_key(h,fields(u.surcharge.to_u64(),u.discount.to_u64(),u.extra_boosts.to_u64(),0))
+        }
     } else {
+        let u=c.uncertainty
+        if u.surcharge!=0 || u.discount!=0 || u.extra_boosts!=0 {
+            h=combine_key(h,fields(u.surcharge.to_u64(),u.discount.to_u64(),u.extra_boosts.to_u64(),0))
+        }
         h=combine_key(h,p.hand[j])
-        h=combine_key(h,fields(p.spells[j].to_u64(),p.boosts[j].to_u64(),c.gauge.to_u64(),
-            c.origin.to_u64()|bit_if((p.created[j]!=0),256)|bit_if((c.source_token!=0),512)))
+        let eff_origin:u64=if c.origin==0 && (p.created[j]!=0) {
+            if (p.hand[j]>>32)>=90000000 { 7 } else { 9 }
+        } else { c.origin.to_u64() }
+        h=combine_key(h,fields(p.spells[j].to_u64(),p.boosts[j].to_u64()+c.gauge.to_u64(),0,
+            eff_origin|bit_if((p.created[j]!=0),256)|bit_if(c.source_token==ANCESTOR_TOKEN,512)))
         h=combine_key(h,fields(c.progress.to_u64(),bit_if(c.activated.to_u64()==g.turn,1),c.display.to_u64(),c.last.to_u64()))
         if c.extra_last!=0 { h=grant_key(g,h,c.extra_last) }
         if c.retired_keywords!=0 || c.restore_keywords!=0 || has_held_duration(c) {
@@ -171,6 +183,7 @@ priv fn ledger_key(hash:u64,item:LedgerEntry,opp:bool,grave:bool) ->u64 {
     if opp && grave && (cause==8 || cause==9) { return combine_key(hash,cause.to_u64()) }
     let info=item.flags.to_u64()
     let kind=item.kind.to_u64()
+    if grave { kind=kind&7 }
     if opp {
         if grave {
             let concealed=(kind&1)!=0
@@ -207,13 +220,23 @@ priv fn history_key(hash:u64,p:Player,opp:bool,public_view:bool) ->u64 {
     for i in 0..std.num.min(t.entered,8) { h=combine_key(h,t.entries[i].to_u64()) }
     for i in 0..std.num.min(t.dead,256) {
         h=ledger_key(h,t.casualties[i],opp,false)
-        if t.reanimated_deaths[i]!=0 { h=combine_key(h,1) }
+        if (t.reanimated_deaths[i]&1)!=0 { h=combine_key(h,1) }
     }
     for i in 0..std.num.min(t.lost,64) { h=ledger_key(h,t.shrines[i],opp,false) }
     for i in 0..std.num.min(t.gy,256) { h=ledger_key(h,t.cemetery[i],opp,true) }
     for i in 0..std.num.min(t.exile_count,8) { h=combine_key(h,t.public_exile[i].to_u64()) }
     for i in 0..t.nreturns.to_u64() { h=combine_key(h,t.return_names[i].to_u64()) }
-    if (t.fusion_links!=0) { h=combine_key(h,1) }
+    for j in 0..9 {
+        if t.before_transform[j]!=0 { h=combine_key(h,(j<<16)|t.before_transform[j].to_u64()) }
+    }
+    if t.links.count!=0 {
+        h=combine_key(h,t.links.count.to_u64())
+        for i in 0..t.links.count.to_u64() {
+            let row=link_row(t.links,i)
+            h=combine_key(h,row.len())
+            for c in row { h=combine_key(h,c) }
+        }
+    }
     for i in 0..t.ndiscounts.to_u64() { h=combine_key(h,t.discounts[i].to_u64()) }
     for j in 0..t.nchanges.to_u64() {
         let d=t.changes[j]
@@ -229,14 +252,12 @@ priv fn history_key(hash:u64,p:Player,opp:bool,public_view:bool) ->u64 {
         h=combine_key(h,known)
         for i in 0..t.tutor_count {
             let r=t.tutors[i]
-            if r.filter==0 {
-                let f=r.spec
-                h=combine_key(h,fields(f.card.to_u64(),f.name.to_u64(),f.keyword.to_u64(),f.costs.to_u64()))
-                h=combine_key(h,fields(f.lower.to_u64()|(f.upper.to_u64()<<8),f.life_min.to_u64()|(f.life_max.to_u64()<<8),
-                    f.category.to_u64()|(f.leader.to_u64()<<8),f.tribe.to_u64()|(f.base_cost.to_u64()<<8)))
-                for tkn in r.names { h=combine_key(h,tkn.to_u64()) }
-            }
-            h=combine_key(h,fields(r.source.to_u64(),r.filter.to_u64(),r.price.to_u64()|(r.group.to_u64()<<8),r.step.to_u64()))
+            let f=if r.filter!=0 { FILTERS[r.filter.to_u64()] } else { declared_filter(r.spec) }
+            h=combine_key(h,fields(f.card.to_u64(),f.name.to_u64(),f.keyword.to_u64(),f.costs.to_u64()))
+            h=combine_key(h,fields(f.lower.to_u64()|(f.upper.to_u64()<<8),f.life_min.to_u64()|(f.life_max.to_u64()<<8),
+                f.category.to_u64()|(f.leader.to_u64()<<8),f.tribe.to_u64()|(f.base_cost.to_u64()<<8)))
+            for tkn in r.names { h=combine_key(h,tkn.to_u64()) }
+            h=combine_key(h,fields(r.source.to_u64(),0,r.price.to_u64()|(r.group.to_u64()<<8),r.step.to_u64()))
         }
     }
     h
@@ -247,7 +268,7 @@ priv fn player_key(g:Battle,hash:u64,s:u64,viewer:u64) ->u64 {
     let p: view Player = g.players[s]
     let opp=viewer!=2 && viewer!=s
     let flags=bit_if((p.evolved!=0),1)|bit_if((p.super_used!=0),2)|bit_if((p.bonus!=0),4)|bit_if((p.pending!=0),8)|
-        bit_if((p.paid!=0),16)|bit_if((p.hurt!=0),32)|bit_if((p.prevented!=0),64)|bit_if((p.won_empty!=0),128)|
+        bit_if((p.paid!=0),16)|bit_if((p.prevented!=0),64)|bit_if((p.won_empty!=0),128)|
         bit_if((p.face!=0),256)|bit_if((p.last_face!=0),512)
     let h=combine_key(hash,fields(p.class_id,p.hp,p.max_hp,p.turns))
     h=combine_key(h,fields(p.mana,p.maximum,p.ep,p.sep))
@@ -270,7 +291,9 @@ priv fn player_key(g:Battle,hash:u64,s:u64,viewer:u64) ->u64 {
         h=combine_key(h,l.cid.to_u64())
         h=combine_key(h,fields(l.definition.to_u64(),l.countdown.to_u64(),l.progress.to_u64(),l.second.to_u64()))
         h=combine_key(h,fields(l.faith.to_u64(),l.stacks.to_u64(),l.bonus.to_u64(),l.grant.to_u64()))
-        h=combine_key(h,fields(l.ability.to_u64(),l.before.to_u64(),l.order.to_u64(),
+        let rank:u64=0
+        for k in 0..p.nleader { if p.leader[k].order<l.order { rank+=1 } }
+        h=combine_key(h,fields(l.ability.to_u64(),l.before.to_u64(),rank,
             bit_if(l.activated.to_u64()==g.turn,1)|bit_if(l.used_second.to_u64()==g.turn,2)))
         h=combine_key(h,l.random_a.to_u64()|(l.random_b.to_u64()<<8))
     }
@@ -334,7 +357,7 @@ priv fn queue_key(g:Battle,hash:u64,viewer:u64) ->u64 {
 
 priv fn position_key(g:Battle,viewer:u64) ->u64 {
     let h=combine_key(0xcbf29ce484222325,g.turn)
-    h=combine_key(h,fields(g.first,g.active(),g.winner,g.phase))
+    h=combine_key(h,fields(g.first,g.active(),g.winner,g.phase|(bit_if(g.invoked_end_turn.to_u64()==g.turn,1)<<8)))
     if g.request.count!=0 { h=queue_key(g,h,viewer) }
     if viewer==2 { h=combine_key(h,g.random.digest()) }
     for s in 0..2 { h=player_key(g,h,s,viewer) }

@@ -152,7 +152,7 @@ test "live copy_constraints, unplaced discounts, and hand_links roundtrip with p
         return }
     assert (l.state.players[1].has_copies!=0) && l.state.players[1].history.ndiscounts==1 && l.state.players[1].history.discounts[0]==2
     assert l.state.players[1].held[0].copy_kind==2 && l.state.players[1].held[1].copy_link==1
-    assert l.state.players[1].copy_pool.exits==1 && (l.state.players[1].history.fusion_links!=0)
+    assert l.state.players[1].copy_pool.exits==1 && l.state.players[1].history.links.count.to_u64()==1
     let view=project_live(l,0,15)
     assert view.opp.unplaced_copy_discounts.len()==1 && view.opp.unplaced_copy_discounts[0]==2
     assert view.opp.copy_constraints.len()==2 && view.opp.copy_constraints[0].candidates.len()==2

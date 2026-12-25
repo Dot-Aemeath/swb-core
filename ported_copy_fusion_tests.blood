@@ -612,7 +612,7 @@ priv fn pcf_with_grant(other: u64, slot: u64) -> Lane {
     let idx = l.state.players[0].cards
     l.state.entities += 1
     l.state.players[0].hand[idx] = definition(10001120).packed
-    l.state.players[0].held[idx] = CardState { entity: l.state.entities.to_u32(), origin: 2 }
+    l.state.players[0].held[idx] = CardState { entity: l.state.entities.to_u32() }
     l.state.players[0].shown[idx] = 1
     l.state.players[0].created[idx] = 1
     l.state.players[0].cards += 1
@@ -1982,7 +1982,7 @@ test "copy_candidates::a_copied_hand_listener_observes_the_next_card_but_not_the
     let idx = e.state.players[0].cards
     e.state.entities += 1
     e.state.players[0].hand[idx] = definition(10001120).packed
-    e.state.players[0].held[idx] = CardState { entity: e.state.entities.to_u32(), origin: 2 }
+    e.state.players[0].held[idx] = CardState { entity: e.state.entities.to_u32() }
     e.state.players[0].shown[idx] = 1
     e.state.players[0].created[idx] = 1
     e.state.players[0].cards += 1

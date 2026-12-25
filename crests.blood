@@ -143,7 +143,13 @@ priv fn finish_emblem(mut g:Battle,f:Frame) {
     let i=leader_slot(g,f.emblem)
     if i==12 || (f.flags&64)!=0 { return }
     let s=f.seat.to_u64()
-    let once=REACTIONS[f.limit.to_u64()].once!=0
+    let r=REACTIONS[f.limit.to_u64()]
+    let once=r.once!=0
+    // Two simultaneous events can both start the text. Only the first of
+    // them spends the use, as the second finds no use left to record.
+    let a=g.players[s].leader[i]
+    if once && (if f.index==0 { a.activated } else { a.used_second }).to_u64()==g.turn { return }
+    if r.limit!=0 && (if f.index==0 { a.progress } else { a.second })>=r.limit.to_u16() { return }
     if f.index==0 {
         g.players[s].leader[i].progress+=1
         if once { g.players[s].leader[i].activated=byte(g.turn) }
@@ -247,6 +253,8 @@ priv fn boost_next(mut g:Battle,job:Frame) {
                 if next.counter==0 { next.index+=1
                     next.counter=next.limit }
                 stage(mut g,next)
+                // This boost settles the events of the play before the text.
+                g.flow.accounting=0
                 announce(mut g,EV_SPELLBOOSTED,s,hand_ref(g.players[s],s,i),id)
                 schedule_events(mut g)
                 return
@@ -265,10 +273,35 @@ priv fn can_invoke(g:Battle,job:Frame) ->bool {
     false
 }
 
+// The turn-start scan is decided before crests act. A deck they change says
+// nothing about the cards which were in it.
+priv fn open_invocation(g:Battle,s:u64) ->Frame {
+    let job=Frame {tag:JOB_INVOKE,seat:byte(s),trigger:TR_TURN_START,
+        limit:g.players[s].left.to_u16(),counter:g.players[s].history.deck_step}
+    for i in 0..g.players[s].left {
+        let info=definition(deck_at(g,s,i)>>32)
+        if info.invocation!=0 && INVOCATIONS[info.invocation.to_u64()].phase==TR_TURN_START {
+            job.index=1
+            break
+        }
+    }
+    job
+}
+
 priv fn invocation(mut g:Battle,job:Frame) {
     let s=job.seat.to_u64()
     if g.players[s].count==5 { return }
     let begin=job.trigger==TR_TURN_START
+    if begin && job.index==0 {
+        if g.players[s].left==job.limit.to_u64() && g.players[s].history.deck_step==job.counter {
+            public_missed_invocation(mut g,job)
+        }
+        return
+    }
+    if !begin {
+        if g.invoked_end_turn.to_u64()==g.turn { return }
+        g.invoked_end_turn=byte(g.turn)
+    }
     for offset in 0..g.players[s].left {
         let i=if begin { g.players[s].left-1-offset } else { offset }
         let card=deck_at(g,s,i)
@@ -293,5 +326,5 @@ priv fn invocation(mut g:Battle,job:Frame) {
         schedule_events(mut g)
         return
     }
-    public_missed_invocation(mut g,job)
+    if !begin { public_missed_invocation(mut g,job) }
 }

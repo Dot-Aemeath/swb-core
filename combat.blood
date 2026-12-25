@@ -46,7 +46,7 @@ priv fn attack_effect(mut g: Battle, s: u64, amount: u64, destroy: bool) {
     let j=find_unit(g.players[other],serial)
     if j==5 { return }
     if destroy {
-        if protected_from_destroy(g,other,g.players[other].board[j]) { return }
+        if protected_from_destroy(g,other,j) { return }
         g.players[other].board[j].hp=0
     } else {
         effect_hit(mut g,s,other,j,amount)
@@ -55,8 +55,9 @@ priv fn attack_effect(mut g: Battle, s: u64, amount: u64, destroy: bool) {
 }
 
 @inline
-priv fn protected_from_destroy(g: Battle, owner: u64, u: Unit) -> bool {
-    ((u.super!=0) && owner==g.active()) || immune_to_destroy(u.id)
+priv fn protected_from_destroy(g: Battle, owner: u64, j: u64) -> bool {
+    let p: view Player = g.players[owner]
+    ((p.board[j].super!=0) && owner==g.active()) || (p.perm[j].silenced==0 && immune_to_destroy(p.board[j].id))
 }
 
 // Apply combat prevention before calculating drain. A shield can prevent
@@ -78,7 +79,7 @@ priv fn combat_hit(mut g: Battle, owner: u64, j: u64, source: Unit) -> u64 {
         g.players[owner].board[j].hp-=actual
         note(mut g,18,1-owner,0,u.id,actual,0)
     }
-    if (source.kw&8)!=0 && (g.players[owner].perm[j].immune==0) && !protected_from_destroy(g,owner,u) {
+    if (source.kw&8)!=0 && (g.players[owner].perm[j].immune==0) && !protected_from_destroy(g,owner,j) {
         g.players[owner].board[j].hp=0
     }
     if (g.trace.enabled!=0) {
@@ -111,10 +112,10 @@ priv fn exchange_hits(mut g: Battle, seat: u64, i: u64, j: u64) {
         if dying { begin_batch(mut g) }
     }
     if g.players[seat].board[i].hp==0 {
-        remove_fallen(mut g,seat,if (d.kw&8)!=0 && (g.players[seat].perm[i].immune==0) && !protected_from_destroy(g,seat,a) { 4 } else { 2 })
+        remove_fallen(mut g,seat,if (d.kw&8)!=0 && (g.players[seat].perm[i].immune==0) && !protected_from_destroy(g,seat,i) { 4 } else { 2 })
     }
     if g.players[other].board[j].hp==0 {
-        remove_fallen(mut g,other,if (a.kw&8)!=0 && (g.players[other].perm[j].immune==0) && !protected_from_destroy(g,other,d) { 4 } else { 2 })
+        remove_fallen(mut g,other,if (a.kw&8)!=0 && (g.players[other].perm[j].immune==0) && !protected_from_destroy(g,other,j) { 4 } else { 2 })
     }
     if earlier!=0 && g.deferred.size>earlier {
         // Combat's own stabilization opens its window before the deferred

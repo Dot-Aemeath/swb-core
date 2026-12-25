@@ -120,6 +120,7 @@ pub struct Battle {
     priv pick: u64 = 11
     priv spell_power: u64 = 0
     priv alternate_start:u8=0
+    priv invoked_end_turn:u8=0
     priv incomplete:u8=0
     priv chance:u8=0
     priv seeded:u8=0
@@ -179,11 +180,12 @@ priv fn player_begin(mut p: Player, second: bool) {
     p.face = 0
     if second && p.turns == 6 && p.uses == 1 { p.bonus = 1 }
     for i in 0..p.count {
+        p.board[i].entered = 0
+        if p.perm[i].amulet != 0 { continue }
         p.board[i].ready = 1
         p.board[i].rush = 0
         p.board[i].spent = 0
         p.board[i].remaining=p.board[i].capacity
-        p.board[i].entered = 0
     }
 }
 

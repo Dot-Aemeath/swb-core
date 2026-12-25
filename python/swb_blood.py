@@ -1,4 +1,4 @@
-"""Python access to the independent Linux Blood library. No Rust dependency."""
+"""Python access to the independent Blood library. No Rust dependency."""
 from __future__ import annotations
 
 import ctypes as ct
@@ -10,12 +10,27 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "out" / os.environ.get("SWB_BLOOD_BUILD", "")
-LIB = ct.CDLL(str(BUILD / "libswb.so"))
+# The single-file extension sets PACKED: the rule library, the embedded
+# files and its own path.
+PACKED = globals().get("PACKED")
+LIB = ct.CDLL(PACKED[0] if PACKED else str(BUILD / ("swb.dll" if os.name == "nt" else "libswb.so")))
 U = ct.c_uint64
 BUNDLE_PATH = BUILD / "bundle.json"
 if not BUNDLE_PATH.is_file():
     BUNDLE_PATH = ROOT.parent / "swb-core/data/bundle.json"
-BUNDLE_DIGEST = "8f297f859f1ab89114630ee6d5746dda75c7c5a6c74ab6dece2aab9a17a7b4d6"
+
+
+def asset(name):
+    """Bytes of a file which belongs to this build."""
+    if PACKED:
+        return PACKED[1][name]
+    if name == "bundle.json":
+        return BUNDLE_PATH.read_bytes()
+    paths = [BUILD / name, ROOT / name, ROOT / "python" / name]
+    return next((p for p in paths if p.is_file()), paths[0]).read_bytes()
+
+
+BUNDLE_DIGEST = "a372c97164217b5577b92cc7c23d520670ed5a216eb39fe866add247d53b74b4"
 if hasattr(LIB, "swb_bundle_id"):
     LIB.swb_bundle_id.argtypes = [U]
     LIB.swb_bundle_id.restype = U
@@ -59,7 +74,7 @@ class Catalog:
     """Use the reviewed bundle only, and expose stable row indices."""
 
     def __init__(self):
-        raw = BUNDLE_PATH.read_bytes()
+        raw = asset("bundle.json")
         if hashlib.sha256(raw).hexdigest() != BUNDLE_DIGEST:
             raise ValueError("Unreviewed rules bundle")
         self.cards = json.loads(raw)["cards"]

@@ -58,8 +58,7 @@ pub fn battles(ids: [u64], seeds: [u64], mut results: [u64], mut trace: [u64]) -
         let .Some(g) = deal_battle(base, cards, seed, first, second) else { return 0 }
         let steps: u64 = 0
         let h: u64 = 0xcbf29ce484222325
-        while g.winner == 2 {
-            if steps >= 2000 { return 0 }
+        while g.winner == 2 && steps < 2000 {
             let m = g.mask()
             let action = pick_rollout(m,mut r)
             if action >= 112 { return 0 }
@@ -96,7 +95,7 @@ pub fn battles(ids: [u64], seeds: [u64], mut results: [u64], mut trace: [u64]) -
 priv const M1_MAX_CANDS: u64 = 32
 priv const M1_MAX_PREFIX: u64 = 16
 priv const M1_MAX_VISITED: u64 = 32
-priv const M1_MAX_WIN_PATHS: u64 = 4
+priv const M1_MAX_WIN_PATHS: u64 = 16
 priv const M1_POS_U64: u64 = 16
 priv const M1_CAND_U64: u64 = 24
 priv const M1_SLOT_U64: u64 = 12 + 2 * M1_MAX_VISITED
@@ -163,8 +162,7 @@ priv fn parse_m1_cfg(u: [u64], f: [f32]) -> Option<M1Cfg> {
     })
 }
 
-@export("swb_m1_sizes")
-pub fn m1_sizes(n_pos: u64, worlds: u64, max_cands: u64, mut out: [u64]) -> u32 {
+priv fn m1_sizes_impl(n_pos: u64, worlds: u64, max_cands: u64, mut out: [u64]) -> u32 {
     if out.len() < 5 || n_pos == 0 { return 0 }
     let w = std.num.max(worlds, 1)
     let mc = if max_cands == 0 { M1_MAX_CANDS } else { std.num.min(max_cands, M1_MAX_CANDS) }
@@ -184,6 +182,11 @@ pub fn m1_sizes(n_pos: u64, worlds: u64, max_cands: u64, mut out: [u64]) -> u32 
     out[3] = f32_len
     out[4] = max_rows
     1
+}
+
+@export("swb_m1_sizes")
+pub fn m1_sizes(n_pos: u64, worlds: u64, max_cands: u64, mut out: [u64]) -> u32 {
+    m1_sizes_impl(n_pos, worlds, max_cands, mut out)
 }
 
 // --- M1 Helpers (face attacks, hand play slots, sequencing, vacuous, combo) ---
@@ -227,6 +230,19 @@ priv fn m1_can_hit_ally(t: u8) -> bool {
         t == T_RANDOM_ANY_UNIT_OR_LEADER
 }
 
+// A stored target can be an ally when the same list selected it from a zone
+// holding allies.
+priv fn m1_key_hits_ally(start: u64, key: u8) -> bool {
+    if key == 0 { return false }
+    let pc = start
+    while pc != 0 {
+        let op = PROGRAM[pc]
+        if op.key == key && m1_can_hit_ally(op.target) { return true }
+        pc = if op.more != 0 { pc + 1 } else { 0 }
+    }
+    false
+}
+
 priv fn m1_ops_cost_attacks(start: u64, depth: u64) -> bool {
     if start == 0 || depth > 8 { return false }
     let pc = start
@@ -237,7 +253,8 @@ priv fn m1_ops_cost_attacks(start: u64, depth: u64) -> bool {
             k == OP_DISTRIBUTE_DAMAGE || k == OP_RETURN_TO_HAND || k == OP_RETURN_TO_DECK ||
             k == OP_TRANSFORM || k == OP_TRANSFORM_BOARD_FROM_RANDOM_OWN_DECK ||
             (k == OP_BUFF_UNIT && (op.amount < 0 || op.extra < 0))
-        if harmful && m1_can_hit_ally(op.target) { return true }
+        if harmful && (m1_can_hit_ally(op.target) ||
+            (op.target == T_PREVIOUS_TARGET && m1_key_hits_ally(start, op.key))) { return true }
         if op.body != 0 && m1_ops_cost_attacks(op.body.to_u64(), depth + 1) { return true }
         if op.alt != 0 && m1_ops_cost_attacks(op.alt.to_u64(), depth + 1) { return true }
         if op.size != 0 && (k == OP_CHOOSE_ONE || k == OP_RANDOM_CHOICE) {
@@ -410,6 +427,12 @@ priv fn m1_expr_combo(expr_idx: u64, depth: u64) -> u64 {
     best
 }
 
+priv fn m1_is_immediate_branch(kind: u8) -> bool {
+    kind == OP_CONDITIONAL || kind == OP_TARGET_EXISTS || kind == OP_OPTIONAL ||
+        kind == OP_REPEAT || kind == OP_EARTH_RITE || kind == OP_NECROMANCY ||
+        kind == OP_CHOOSE_ONE || kind == OP_RANDOM_CHOICE || kind == OP_RANDOM_DISTRIBUTE
+}
+
 priv fn m1_ops_combo(start: u64, depth: u64) -> u64 {
     if start == 0 || depth > 8 { return 0 }
     let best: u64 = 0
@@ -417,13 +440,15 @@ priv fn m1_ops_combo(start: u64, depth: u64) -> u64 {
     while pc != 0 {
         let op = PROGRAM[pc]
         if op.condition != 0 { best = std.num.max(best, m1_expr_combo(op.condition.to_u64(), 0)) }
-        if op.body != 0 { best = std.num.max(best, m1_ops_combo(op.body.to_u64(), depth + 1)) }
-        if op.alt != 0 { best = std.num.max(best, m1_ops_combo(op.alt.to_u64(), depth + 1)) }
-        if op.size != 0 && (op.kind == OP_CHOOSE_ONE || op.kind == OP_RANDOM_CHOICE) {
-            for i in 0..op.size.to_u64() {
-                let br = BRANCHES[op.first.to_u64() + i]
-                if br.condition != 0 { best = std.num.max(best, m1_expr_combo(br.condition.to_u64(), 0)) }
-                if br.body != 0 { best = std.num.max(best, m1_ops_combo(br.body.to_u64(), depth + 1)) }
+        if m1_is_immediate_branch(op.kind) {
+            if op.body != 0 { best = std.num.max(best, m1_ops_combo(op.body.to_u64(), depth + 1)) }
+            if op.alt != 0 { best = std.num.max(best, m1_ops_combo(op.alt.to_u64(), depth + 1)) }
+            if op.size != 0 && (op.kind == OP_CHOOSE_ONE || op.kind == OP_RANDOM_CHOICE || op.kind == OP_RANDOM_DISTRIBUTE) {
+                for i in 0..op.size.to_u64() {
+                    let br = BRANCHES[op.first.to_u64() + i]
+                    if br.condition != 0 { best = std.num.max(best, m1_expr_combo(br.condition.to_u64(), 0)) }
+                    if br.body != 0 { best = std.num.max(best, m1_ops_combo(br.body.to_u64(), depth + 1)) }
+                }
             }
         }
         pc = if op.more != 0 { pc + 1 } else { 0 }
@@ -766,8 +791,7 @@ priv fn m1_record_stage_scores(mut state_u64: [u64], mut state_f32: [f32]) -> bo
 
 // Phase 0: determinize public worlds, run lethal + consensus winning_paths,
 // short-circuit trivial/shared-win roots, encode root policy obs batch.
-@export("swb_m1_prepare")
-pub fn m1_prepare(
+priv fn m1_prepare_impl(
     lanes: [Lane],
     seeds: [u64],
     belief_u64: [u64],
@@ -791,7 +815,7 @@ pub fn m1_prepare(
     let n_pos = lanes.len()
     let n_worlds = if belief.mode == BELIEF_CHEAT { 1 } else { cfg.worlds }
     let req: [u64; 5] = [0; 5]
-    if m1_sizes(n_pos, n_worlds, M1_MAX_CANDS, mut req) == 0 { return 0 }
+    if m1_sizes_impl(n_pos, n_worlds, M1_MAX_CANDS, mut req) == 0 { return 0 }
     if worlds_buf.len() < req[0] || state_u64.len() < req[2] || state_f32.len() < req[3] { return 0 }
 
     let pos_off: u64 = 16
@@ -984,6 +1008,125 @@ pub fn m1_prepare(
     1
 }
 
+@export("swb_m1_prepare")
+pub fn m1_prepare(
+    lanes: [Lane],
+    seeds: [u64],
+    belief_u64: [u64],
+    belief_f64: [f64],
+    burst_bits: [u64],
+    cfg_u64: [u64],
+    cfg_f32: [f32],
+    mut worlds_buf: [Battle],
+    mut slots_buf: [Battle],
+    mut state_u64: [u64],
+    mut state_f32: [f32],
+    mut obs_out: [u8],
+    mut mask_out: [u8],
+    mut step_info: [u64],
+) -> u32 {
+    m1_prepare_impl(lanes, seeds, belief_u64, belief_f64, burst_bits, cfg_u64, cfg_f32,
+        mut worlds_buf, mut slots_buf, mut state_u64, mut state_f32, mut obs_out, mut mask_out, mut step_info)
+}
+
+@derive(Copy)
+priv struct M1ComboCand {
+    root_action: u64 = 0
+    len: u64 = 0
+    seq: [u64; 3] = [0; 3]
+    log_pi: f32 = 0.0
+    priority: f32 = 0.0
+    goal_action: u64 = 0
+}
+
+priv fn m1_propose_combos(root: Battle, acts: [u64], r_acts: [u64], r_lp: [f32]) -> Vec<M1ComboCand> {
+    let out: Vec<M1ComboCand> = []
+    if root.request.count != 0 { return out }
+    let n_acts = acts.len()
+    let cur_combo = root.players[0].played + 1
+    let p_slot: [u64; 36] = [0; 36]
+    let p_act: [u64; 36] = [0; 36]
+    let p_price: [u64; 36] = [0; 36]
+    let p_thr: [u64; 36] = [0; 36]
+    let p_norm: [bool; 36] = [false; 36]
+    let np: u64 = 0
+    for i in 0..n_acts {
+        let a = acts[i]
+        let sl = m1_play_slot(a)
+        if sl >= root.players[0].cards { continue }
+        let fm = m1_form_for_action(root, a)
+        if fm == 65535 { continue }
+        let hand_cost = root.players[0].hand[sl] & 127
+        let price = if fm == 0 { hand_cost } else { FORMS[fm].cost.to_u64() }
+        let thr = m1_action_combo_target(root, a)
+        let k = np
+        while k > 0 && (p_price[k - 1] > price || (p_price[k - 1] == price && p_slot[k - 1] > sl)) {
+            p_slot[k] = p_slot[k - 1]
+            p_act[k] = p_act[k - 1]
+            p_price[k] = p_price[k - 1]
+            p_thr[k] = p_thr[k - 1]
+            p_norm[k] = p_norm[k - 1]
+            k -= 1
+        }
+        p_slot[k] = sl
+        p_act[k] = a
+        p_price[k] = price
+        p_thr[k] = thr
+        p_norm[k] = fm == 0
+        np += 1
+    }
+    let scratch = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+    for gi in 0..np {
+        if out.len() >= 4 { break }
+        if p_thr[gi] <= cur_combo || p_thr[gi] - cur_combo > 2 { continue }
+        let needed = p_thr[gi] - cur_combo
+        let mana = root.players[0].mana
+        if mana < p_price[gi] { continue }
+        let budget = mana - p_price[gi]
+        let found_c = false
+        for ai in 0..np {
+            if found_c { break }
+            if !p_norm[ai] || p_slot[ai] == p_slot[gi] || p_price[ai] > budget { continue }
+            if needed == 1 {
+                let seq2: [u64; 2] = [p_act[ai], p_act[gi]]
+                if m1_replay_prefix(root, seq2, true, mut scratch) {
+                    let flp: f32 = for k in 0..r_acts.len() { if r_acts[k] == p_act[ai] { break r_lp[k] } } else { -6.0 }
+                    let glp: f32 = for k in 0..r_acts.len() { if r_acts[k] == p_act[gi] { break r_lp[k] } } else { -6.0 }
+                    out.push(M1ComboCand {
+                        root_action: p_act[ai],
+                        len: 2,
+                        seq: [p_act[ai], p_act[gi], 0],
+                        log_pi: flp,
+                        priority: if glp > flp { glp } else { flp },
+                        goal_action: p_act[gi],
+                    })
+                    found_c = true
+                }
+            } else {
+                for bi in (ai + 1)..np {
+                    if !p_norm[bi] || p_slot[bi] == p_slot[gi] || p_price[ai] + p_price[bi] > budget { continue }
+                    let seq3: [u64; 3] = [p_act[ai], p_act[bi], p_act[gi]]
+                    if m1_replay_prefix(root, seq3, true, mut scratch) {
+                        let flp: f32 = for k in 0..r_acts.len() { if r_acts[k] == p_act[ai] { break r_lp[k] } } else { -6.0 }
+                        let glp: f32 = for k in 0..r_acts.len() { if r_acts[k] == p_act[gi] { break r_lp[k] } } else { -6.0 }
+                        out.push(M1ComboCand {
+                            root_action: p_act[ai],
+                            len: 3,
+                            seq: [p_act[ai], p_act[bi], p_act[gi]],
+                            log_pi: flp,
+                            priority: if glp > flp { glp } else { flp },
+                            goal_action: p_act[gi],
+                        })
+                        found_c = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 // Phase 0 -> Stage 1 candidate generation from root policy logits.
 priv fn m1_select_candidates(
     logits_in: [f32],
@@ -1054,96 +1197,12 @@ priv fn m1_select_candidates(
         let top1_is_vacuous = m1_vacuous_in_all(worlds_buf[w_base..w_base + n_worlds], top1_a, mut scratch)
 
         // Optional combo_prefixes (up to 4 verified 1- or 2-card prefixes).
-        let combo_n: u64 = 0
-        let combo_first: [u64; 4] = [0; 4]
-        let combo_len: [u64; 4] = [0; 4]
-        let combo_seq: [u64; 12] = [0; 12]
-        let combo_lp: [f32; 4] = [0.0; 4]
-        let combo_prio: [f32; 4] = [0.0; 4]
-        let alt_order = false
-        if cfg.combo_prefixes && worlds_buf[w_base].request.count == 0 {
-            let cur_combo = worlds_buf[w_base].players[0].played + 1
-            let p_slot: [u64; 36] = [0; 36]
-            let p_act: [u64; 36] = [0; 36]
-            let p_price: [u64; 36] = [0; 36]
-            let p_thr: [u64; 36] = [0; 36]
-            let p_norm: [bool; 36] = [false; 36]
-            let np: u64 = 0
-            for i in 0..n_acts {
-                let a = acts[i]
-                let sl = m1_play_slot(a)
-                if sl >= worlds_buf[w_base].players[0].cards { continue }
-                let fm = m1_form_for_action(worlds_buf[w_base], a)
-                if fm == 65535 { continue }
-                let hand_cost = worlds_buf[w_base].players[0].hand[sl] & 127
-                let price = if fm == 0 { hand_cost } else { FORMS[fm].cost.to_u64() }
-                let thr = m1_action_combo_target(worlds_buf[w_base], a)
-                let k = np
-                while k > 0 && (p_price[k - 1] > price || (p_price[k - 1] == price && p_slot[k - 1] > sl)) {
-                    p_slot[k] = p_slot[k - 1]
-                    p_act[k] = p_act[k - 1]
-                    p_price[k] = p_price[k - 1]
-                    p_thr[k] = p_thr[k - 1]
-                    p_norm[k] = p_norm[k - 1]
-                    k -= 1
-                }
-                p_slot[k] = sl
-                p_act[k] = a
-                p_price[k] = price
-                p_thr[k] = thr
-                p_norm[k] = fm == 0
-                np += 1
-            }
-            for gi in 0..np {
-                if combo_n >= 4 { break }
-                if p_thr[gi] <= cur_combo || p_thr[gi] - cur_combo > 2 { continue }
-                let needed = p_thr[gi] - cur_combo
-                let mana = worlds_buf[w_base].players[0].mana
-                if mana < p_price[gi] { continue }
-                let budget = mana - p_price[gi]
-                let found_c = false
-                for ai in 0..np {
-                    if found_c { break }
-                    if !p_norm[ai] || p_slot[ai] == p_slot[gi] || p_price[ai] > budget { continue }
-                    if needed == 1 {
-                        let seq2: [u64; 2] = [p_act[ai], p_act[gi]]
-                        if m1_replay_prefix(worlds_buf[w_base], seq2, true, mut scratch) {
-                            let flp: f32 = for k in 0..n_acts { if r_acts[k] == p_act[ai] { break r_lp[k] } } else { -6.0 }
-                            let glp: f32 = for k in 0..n_acts { if r_acts[k] == p_act[gi] { break r_lp[k] } } else { -6.0 }
-                            combo_first[combo_n] = p_act[ai]
-                            combo_len[combo_n] = 2
-                            combo_seq[combo_n * 3] = p_act[ai]
-                            combo_seq[combo_n * 3 + 1] = p_act[gi]
-                            combo_lp[combo_n] = flp
-                            combo_prio[combo_n] = if glp > flp { glp } else { flp }
-                            if p_act[gi] == top1_a { alt_order = true }
-                            combo_n += 1
-                            found_c = true
-                        }
-                    } else {
-                        for bi in (ai + 1)..np {
-                            if !p_norm[bi] || p_slot[bi] == p_slot[gi] || p_price[ai] + p_price[bi] > budget { continue }
-                            let seq3: [u64; 3] = [p_act[ai], p_act[bi], p_act[gi]]
-                            if m1_replay_prefix(worlds_buf[w_base], seq3, true, mut scratch) {
-                                let flp: f32 = for k in 0..n_acts { if r_acts[k] == p_act[ai] { break r_lp[k] } } else { -6.0 }
-                                let glp: f32 = for k in 0..n_acts { if r_acts[k] == p_act[gi] { break r_lp[k] } } else { -6.0 }
-                                combo_first[combo_n] = p_act[ai]
-                                combo_len[combo_n] = 3
-                                combo_seq[combo_n * 3] = p_act[ai]
-                                combo_seq[combo_n * 3 + 1] = p_act[bi]
-                                combo_seq[combo_n * 3 + 2] = p_act[gi]
-                                combo_lp[combo_n] = flp
-                                combo_prio[combo_n] = if glp > flp { glp } else { flp }
-                                if p_act[gi] == top1_a { alt_order = true }
-                                combo_n += 1
-                                found_c = true
-                                break
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let combos: Vec<M1ComboCand> = if cfg.combo_prefixes {
+            m1_propose_combos(worlds_buf[w_base], acts[..n_acts], r_acts[..n_acts], r_lp[..n_acts])
+        } else { [] }
+        let alt_order = for ci in 0..combos.len() {
+            if combos[ci].goal_action == top1_a { break true }
+        } else { false }
 
         let n_support = state_u64[po + 10]
         if n_support == 0 && top1_p >= cfg.skip_prob && !top1_is_evo && !top1_is_wipe &&
@@ -1309,21 +1368,22 @@ priv fn m1_select_candidates(
             }
         }
         // Append verified combo prefixes.
-        for ci in 0..combo_n {
+        for ci in 0..combos.len() {
             if nc >= M1_MAX_CANDS { break }
+            let cc = combos[ci]
             let co = cands_off + (pi * M1_MAX_CANDS + nc) * M1_CAND_U64
             let fco = f_cands_off + (pi * M1_MAX_CANDS + nc) * 4
-            state_u64[co] = combo_first[ci]
+            state_u64[co] = cc.root_action
             state_u64[co + 1] = 1
             state_u64[co + 2] = 0
             state_u64[co + 3] = 1
             state_u64[co + 4] = 0
             state_u64[co + 5] = 0
-            state_u64[co + 6] = combo_len[ci]
-            for j in 0..combo_len[ci] { state_u64[co + 7 + j] = combo_seq[ci * 3 + j] }
+            state_u64[co + 6] = cc.len
+            for j in 0..cc.len { state_u64[co + 7 + j] = cc.seq[j] }
             state_f32[fco] = 0.0
-            state_f32[fco + 1] = combo_lp[ci]
-            state_f32[fco + 2] = combo_prio[ci]
+            state_f32[fco + 1] = cc.log_pi
+            state_f32[fco + 2] = cc.priority
             state_f32[fco + 3] = 0.0
             nc += 1
         }
@@ -1460,8 +1520,7 @@ priv fn m1_select_candidates(
 // Advance M1 state machine by consuming one NetServer evaluation batch
 // (vals_in[:n_rows], logits_in[:n_rows * 112]) and producing the next batch.
 // step_info[0]: 1 = need another NetServer eval (n_rows=step_info[1]), 2 = DONE.
-@export("swb_m1_step")
-pub fn m1_step(
+priv fn m1_step_impl(
     vals_in: [f32],
     logits_in: [f32],
     cfg_u64: [u64],
@@ -1653,12 +1712,29 @@ pub fn m1_step(
     0
 }
 
+@export("swb_m1_step")
+pub fn m1_step(
+    vals_in: [f32],
+    logits_in: [f32],
+    cfg_u64: [u64],
+    cfg_f32: [f32],
+    worlds_buf: [Battle],
+    mut slots_buf: [Battle],
+    mut state_u64: [u64],
+    mut state_f32: [f32],
+    mut obs_out: [u8],
+    mut mask_out: [u8],
+    mut step_info: [u64],
+) -> u32 {
+    m1_step_impl(vals_in, logits_in, cfg_u64, cfg_f32, worlds_buf,
+        mut slots_buf, mut state_u64, mut state_f32, mut obs_out, mut mask_out, mut step_info)
+}
+
 // Finalize all positions after M1_PHASE_DONE.
 // pos_out[n_pos * 7]: [action, n_cands, lethal_worlds, worlds, skipped, avg_steps, avg_rows]
 // cand_acts[n_pos * 32]: root_action per candidate
 // cand_vals[n_pos * 32 * 3]: (mean_q, score_with_prior, log_prob) per candidate
-@export("swb_m1_finish")
-pub fn m1_finish(
+priv fn m1_finish_impl(
     cfg_u64: [u64],
     cfg_f32: [f32],
     state_u64: [u64],
@@ -1836,4 +1912,17 @@ pub fn m1_finish(
         pos_out[p_dst + 6] = avg_rows
     }
     1
+}
+
+@export("swb_m1_finish")
+pub fn m1_finish(
+    cfg_u64: [u64],
+    cfg_f32: [f32],
+    state_u64: [u64],
+    state_f32: [f32],
+    mut pos_out: [u64],
+    mut cand_acts: [u64],
+    mut cand_vals: [f32],
+) -> u32 {
+    m1_finish_impl(cfg_u64, cfg_f32, state_u64, state_f32, mut pos_out, mut cand_acts, mut cand_vals)
 }

@@ -153,6 +153,7 @@ priv fn handoff(mut g:Battle,s:u64) ->bool {
     g.players[s].paid=0
     g.players[s].mana=std.num.min(g.players[s].mana,g.players[s].maximum)
     g.players[s].played=0
+    g.players[s].activities=0
     g.players[s].history.activation_count=0
     g.players[s].attacks=0
     g.players[0].hurt=0
@@ -259,8 +260,7 @@ priv fn opening_window(mut g:Battle) {
     order_frames(mut g,base)
     g.flow.turn_deferral=1
     stage(mut g,Frame { tag:JOB_SETTLE,phase:1 })
-    let invoke=Frame {tag:JOB_INVOKE,seat:byte(seat),trigger:TR_TURN_START}
-    if can_invoke(g,invoke) { stage(mut g,invoke) }
+    if can_invoke(g,Frame {seat:byte(seat),trigger:TR_TURN_START}) { stage(mut g,open_invocation(g,seat)) }
     stage(mut g,Frame {tag:JOB_OPEN,seat:byte(seat),phase:2})
     let opening=captured(g,EV_TURN_STARTED,seat,0,0)
     g.flow.hold_entry=1
@@ -305,7 +305,7 @@ priv fn turn_leave(mut g:Battle,job:Frame) {
     if j>=5 { return }
     let s=job.seat.to_u64()
     if job.phase==1 { remove_board(mut g,s,j,3) }
-    else if (g.players[s].perm[j].immune==0) && !protected_from_destroy(g,s,g.players[s].board[j]) {
+    else if (g.players[s].perm[j].immune==0) && !protected_from_destroy(g,s,j) {
         mark_dead(mut g,s,j,4)
         finish_damage(mut g)
     }

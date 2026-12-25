@@ -125,7 +125,7 @@ priv fn material_sequence(g:Battle,idx:u64) ->i64 {
 }
 
 priv fn attach_fusion_material(mut g:Battle,pi:u64,target_head:u16,is_spent:bool,m:LiveMaterial,
-    mut recs:[FusionRec;128],mut nrecs:u64) ->Option<u16> {
+    mut recs:[FusionRec;128],mut nrecs:u64,after:u16=0) ->Option<u16> {
     let into_tok=live_id(m.into_card)
     if into_tok==0 || BOOK[into_tok].fusion==0 { return .None }
     let form=FUSIONS[BOOK[into_tok].fusion.to_u64()]
@@ -158,7 +158,9 @@ priv fn attach_fusion_material(mut g:Battle,pi:u64,target_head:u16,is_spent:bool
                     return .None
                 }
                 let orig=g.materials.rows[prev.mat_idx.to_u64()-1]
-                if orig.prev==target_head {
+                // Rows order the subjects. The other side may already hold
+                // a copy of this one, ahead of an earlier fusion.
+                if orig.prev==target_head && prev.mat_idx>after {
                     return .Some(prev.mat_idx)
                 }
                 // Reuse the exact stored material token/metadata in a linked node for this subject.
@@ -201,8 +203,29 @@ priv fn attach_fusion_material(mut g:Battle,pi:u64,target_head:u16,is_spent:bool
     .Some(idx)
 }
 
+// When a subject last fused, in public order. Rust ranks a missing number last
+// and a material which the other side consumed first.
+priv fn fused_rank(f:LiveFusion) ->i64 {
+    if f.materials.is_empty() { return 0 }
+    let m=f.materials[f.materials.len()-1]
+    if m.other_owner { 0 } else if m.sequence>0 { m.sequence } else { 65536 }
+}
+
 priv fn restore_side_fusions(mut g:Battle,pi:u64,side:LiveSide,mut recs:[FusionRec;128],mut nrecs:u64) ->bool {
-    for f in side.fusions {
+    let last:u16=0
+    // The rows order the subjects, while the owner's list follows the hand.
+    let order:Vec<u64>=[]
+    for i in 0..side.fusions.len() {
+        order.push(i)
+        let j=i
+        while j>0 && fused_rank(side.fusions[order[j-1]])>fused_rank(side.fusions[i]) {
+            order[j]=order[j-1]
+            j-=1
+        }
+        order[j]=i
+    }
+    for at in order {
+        let f=side.fusions[at]
         if f.materials.is_empty() { return false }
         let is_hand=f.zone=="hand"
         let is_board=f.zone=="board"
@@ -226,11 +249,12 @@ priv fn restore_side_fusions(mut g:Battle,pi:u64,side:LiveSide,mut recs:[FusionR
                 seen_seq.push(m.sequence)
                 seen_own.push(owner)
             }
-            let .Some(next)=attach_fusion_material(mut g,pi,head,false,m,mut recs,mut nrecs) else { return false }
+            let .Some(next)=attach_fusion_material(mut g,pi,head,false,m,mut recs,mut nrecs,last) else { return false }
             head=next
         }
         if is_hand {
             g.players[pi].held[f.slot].fusion=head
+            last=head
             if f.used_this_turn { g.players[pi].held[f.slot].fused_at=byte(g.turn) }
         } else {
             g.players[pi].perm[f.slot].fusion=head

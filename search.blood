@@ -23,8 +23,7 @@ priv fn copy_history_search(src: History, mut dst: History, activities: u64) {
     dst.reveals = src.reveals
     dst.nreturns = src.nreturns
     dst.before_transform=src.before_transform
-    dst.links = src.links.clone()
-    dst.fusion_links = src.fusion_links
+    copy_links(src.links,mut dst.links)
     dst.ndiscounts = src.ndiscounts
     dst.draw_group = src.draw_group
     dst.activation_count = src.activation_count
@@ -191,12 +190,20 @@ priv fn copy_resolution_search(src: Resolution, mut dst: Resolution, req_selecte
     dst.activating = src.activating
     dst.suspended = src.suspended
     dst.suspended_stack = src.suspended_stack
+    dst.suspended_from = src.suspended_from
+    dst.suspended_to = src.suspended_to
+    dst.held = src.held
+    dst.held_base = src.held_base
+    dst.postponed = src.postponed
+    dst.postponed_at = src.postponed_at
+    dst.postponed_pc = src.postponed_pc
     dst.accounting = src.accounting
     dst.awaiting_dispatch = src.awaiting_dispatch
     dst.stored = src.stored
     dst.hold_entry = src.hold_entry
     dst.turn_deferral = src.turn_deferral
     dst.prior_departure = src.prior_departure
+    dst.departures = src.departures
     dst.holding = src.holding
     dst.running = src.running
     dst.steps = src.steps
@@ -218,8 +225,9 @@ priv fn copy_resolution_search(src: Resolution, mut dst: Resolution, req_selecte
     if src.bound != 0 {
         for i in 0..src.bound { dst.bindings[i] = src.bindings[i] }
     }
-    if src.read != src.written {
-        for i in src.read..src.written { dst.emitted[i & 63] = src.emitted[i & 63] }
+    let first = notice_base(src)
+    if first != src.written {
+        for i in first..src.written { dst.emitted[i & 127] = src.emitted[i & 127] }
     }
     if src.dispatch != 0 {
         for i in 0..src.dispatch { dst.events[i] = src.events[i] }
@@ -255,6 +263,7 @@ priv fn copy_battle_search(src: Battle, mut dst: Battle, copy_rng: bool) {
     dst.winner = src.winner
     dst.phase = src.phase
     dst.alternate_start = src.alternate_start
+    dst.invoked_end_turn = src.invoked_end_turn
     dst.strike = src.strike
     dst.tape.enabled = 0
     dst.tape.ended = 0
@@ -283,35 +292,13 @@ priv fn copy_battle_search(src: Battle, mut dst: Battle, copy_rng: bool) {
     }
 }
 
-// Zero-alloc open-addressed transposition table with O(1) generation clear.
-priv struct SeenSet {
-    keys: [u64; 8192] = [0; 8192]
-    stamps: [u16; 8192] = [0; 8192]
-    gen: u16 = 1
-}
+// Exact transposition set. It grows with the search instead of forgetting
+// nodes, which matches the reference at any budget.
+priv struct SeenSet { set: KeySet = KeySet {} }
 
-priv fn SeenSet.reset(mut s: SeenSet) {
-    if s.gen == 65535 {
-        for i in 0..8192 { s.stamps[i] = 0 }
-        s.gen = 1
-    } else {
-        s.gen += 1
-    }
-}
+priv fn SeenSet.reset(mut s: SeenSet) { s.set.reset() }
 
-priv fn SeenSet.insert(mut s: SeenSet, key: u64) -> bool {
-    let idx = (key ^ (key >> 32) ^ (key >> 13)) & 8191
-    for _ in 0..32 {
-        if s.stamps[idx] != s.gen {
-            s.stamps[idx] = s.gen
-            s.keys[idx] = key
-            return true
-        }
-        if s.keys[idx] == key { return false }
-        idx = (idx + 1) & 8191
-    }
-    true
-}
+priv fn SeenSet.insert(mut s: SeenSet, key: u64) -> bool { s.set.insert(key) }
 
 // O(1) bitset for burst-card lethal pruning. Positive ids mark non-combat
 // damage cards; negative ids mark PP restoration / cost reduction cards.
@@ -383,7 +370,6 @@ priv fn defender_can_lose_to_reactions(g: Battle, defender: u64) -> bool {
             if op_risks_defender_loss(gr.pc.to_u64(), 0) { return true }
             cur = gr.prev.to_u64()
         }
-        if (a.silenced!=0) { continue }
         let id = u.id
         if op_risks_defender_loss(entrypoint(id, TR_LAST_WORDS), 0) ||
             op_risks_defender_loss(entrypoint(id, TR_CLASH), 0) ||
@@ -438,7 +424,8 @@ priv fn boundary_has_effects(g: Battle, me: u64) -> bool {
     let countdown = false
     for i in 0..op_p.count {
         let a = op_p.perm[i]
-        if (a.amulet!=0) && a.countdown != 0 && a.countdown <= 1 {
+        // Clocks are stored as one plus the number shown on the card.
+        if (a.amulet!=0) && a.countdown != 0 && a.countdown <= 2 {
             countdown = true
             let id = op_p.board[i].id
             for tr in [TR_LAST_WORDS, TR_COUNTDOWN_EXPIRED] {
@@ -453,12 +440,6 @@ priv fn boundary_has_effects(g: Battle, me: u64) -> bool {
         }
     }
     if draws > op_p.left { return true }
-    if countdown {
-        for i in 0..op_p.nleader {
-            let l = op_p.leader[i]
-            if l.faith != 0 && (l.grant != 0 || l.ability != 0) { return true }
-        }
-    }
     for pi in 0..2 {
         let p: view Player = g.players[pi]
         let ending = pi == me
@@ -467,15 +448,17 @@ priv fn boundary_has_effects(g: Battle, me: u64) -> bool {
             let u = p.board[i]
             let a = p.perm[i]
             let tok = book_index(u.id)
-            if (a.silenced==0) && (reaction_listens_boundary(tok, ZONE_BOARD, ending, countdown) ||
-                op_boundary_non_trivial(entrypoint(u.id, timing))) { return true }
+            // Printed text counts even on a silenced card. This only decides
+            // whether END_TURN is worth stepping, never what it does.
+            if reaction_listens_boundary(tok, ZONE_BOARD, ending, countdown) ||
+                op_boundary_non_trivial(entrypoint(u.id, timing)) { return true }
             if (a.amulet==0) && (a.destroy_timing != 0 || a.banish_timing != 0 ||
                 a.turn_end != 0 || a.extra_end != 0 || a.life_now > 0 || a.life_later > 0) { return true }
         }
         for i in 0..p.nleader {
             let l = p.leader[i]
             if l.definition == 0 { continue }
-            if !ending && l.countdown == 1 { return true }
+            if !ending && l.countdown == 2 { return true }
             let e = EMBLEMS[l.definition.to_u64()]
             let r = e.reactions.to_u64()
             while r != 0 {
@@ -491,7 +474,8 @@ priv fn boundary_has_effects(g: Battle, me: u64) -> bool {
         if countdown || p.count < 5 {
             for j in 0..p.left {
                 let inv = definition(deck_at(g, pi, j) >> 32).invocation.to_u64()
-                if inv != 0 && INVOCATIONS[inv].phase == timing { return true }
+                if inv != 0 && INVOCATIONS[inv].phase == timing &&
+                    condition(g, Frame { seat: byte(pi), trigger: timing }, INVOCATIONS[inv].condition, 0) { return true }
             }
         }
     }
@@ -535,7 +519,6 @@ priv fn direct_handoff(g: Battle, me: u64) -> bool {
             let u = p.board[i]
             let a = p.perm[i]
             if (a.amulet==0) && (a.turn_end != 0 || a.extra_end != 0) { return true }
-            if (a.silenced!=0) { continue }
             if op_deals_leader_damage(entrypoint(u.id, timing), 0) { return true }
             let r = definition(u.id).reactions.to_u64()
             while r != 0 {
@@ -575,7 +558,7 @@ priv fn lethal_bound_battle(g: Battle, me: u64, burst: BurstSet) -> u64 {
     }
     for i in 0..q.nleader {
         let tok = book_index(q.leader[i].cid.to_u64())
-        if burst_has(burst.pos, tok) { return 255 }
+        if q.leader[i].faith == 0 && burst_has(burst.pos, tok) { return 255 }
     }
     for i in 0..q.count {
         if (q.perm[i].amulet==0) && (q.perm[i].turn_end != 0 || q.perm[i].extra_end != 0) { return 255 }
@@ -588,7 +571,7 @@ priv fn lethal_bound_battle(g: Battle, me: u64, burst: BurstSet) -> u64 {
         if burst_has(burst.mana, book_index(p.board[i].id)) { mana_card = true }
     }
     for i in 0..p.nleader {
-        if burst_has(burst.mana, book_index(p.leader[i].cid.to_u64())) { mana_card = true }
+        if p.leader[i].faith == 0 && burst_has(burst.mana, book_index(p.leader[i].cid.to_u64())) { mana_card = true }
     }
     let mana: u64 = if mana_card { 255 } else { p.mana + bit_if((p.bonus!=0), 1) }
     let dmg: u64 = 0
@@ -614,7 +597,7 @@ priv fn lethal_bound_battle(g: Battle, me: u64, burst: BurstSet) -> u64 {
         let tok = book_index(id)
         let info = BOOK[tok]
         let cost = c & 127
-        if cost > mana && spellboost_rate(id) == 0 {
+        if cost > mana && spellboost_rate(id) != 2 {
             let playable_alt = info.fusion != 0 || entrypoint(id, TR_DISCARDED) != 0 || hand_listener(id)
             if !playable_alt {
                 let m = info.modes.to_u64()
@@ -942,7 +925,9 @@ priv struct WinningRoute {
 }
 
 priv fn choose_winning(
-    world_slots: [u64],
+    // Worlds of this branch, as positions in worlds. Kept on the heap, since
+    // a full game per level would exhaust a normal thread's stack.
+    members: [u64],
     worlds: [Battle],
     me: u64,
     lines: Vec<Vec<u64>>,
@@ -959,6 +944,8 @@ priv fn choose_winning(
     }
     actions.sort()
     let best: u64 = 0
+    let states: Vec<Battle> = []
+    ensure_battle_slots(mut states, members.len())
     for ai in 0..actions.len() {
         let action = actions[ai]
         let tails: Vec<Vec<u64>> = []
@@ -976,19 +963,18 @@ priv fn choose_winning(
         let wins: u64 = 0
         let branch_keys: Vec<u64> = []
         let branch_slots: Vec<Vec<u64>> = []
-        let branch_worlds: Vec<Vec<Battle>> = []
-        for j in 0..world_slots.len() {
-            let next = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
-            copy_battle_search(worlds[j], mut next, true)
-            if search_done(next, me) || !next.mask().contains(action) {
+        for j in 0..members.len() {
+            let root: view Battle = worlds[members[j]]
+            if search_done(root, me) || !root.mask().contains(action) {
                 ok = false
                 break
             }
-            apply_legal(mut next, action)
-            if next.winner == me {
+            copy_battle_search(root, mut states[j], true)
+            apply_legal(mut states[j], action)
+            if states[j].winner == me {
                 wins += 1
-            } else if !tails.is_empty() && !search_done(next, me) {
-                let pk = public_key(next, me)
+            } else if !tails.is_empty() && !search_done(states[j], me) {
+                let pk = public_key(states[j], me)
                 let bi = branch_keys.len()
                 for k in 0..branch_keys.len() {
                     if branch_keys[k] == pk { bi = k
@@ -997,27 +983,24 @@ priv fn choose_winning(
                 if bi == branch_keys.len() {
                     branch_keys.push(pk)
                     branch_slots.push([])
-                    branch_worlds.push([])
                 }
                 branch_slots[bi].push(j)
-                branch_worlds[bi].push(next)
             }
         }
         if !ok { continue }
         let sub: Vec<Vec<u64>> = []
-        for _ in 0..world_slots.len() { sub.push([]) }
+        for _ in 0..members.len() { sub.push([]) }
         for bi in 0..branch_keys.len() {
-            wins += choose_winning(branch_slots[bi], branch_worlds[bi], me, tails, mut sub)
+            wins += choose_winning(branch_slots[bi], states, me, tails, mut sub)
         }
         if wins > best {
             best = wins
-            for j in 0..world_slots.len() {
-                let slot = world_slots[j]
+            for j in 0..members.len() {
                 let seq = sub[j].clone()
                 seq.push(action)
-                result[slot] = seq
+                result[members[j]] = seq
             }
-            if wins == world_slots.len() { break }
+            if wins == members.len() { break }
         }
     }
     best
@@ -1051,7 +1034,7 @@ priv fn winning_paths_battle(worlds: [Battle], me: u64, proposals: Vec<Vec<u64>>
         }
         let res: Vec<Vec<u64>> = []
         for _ in 0..worlds.len() { res.push([]) }
-        if choose_winning(root_slots, worlds, me, group, mut res) == worlds.len() {
+        if choose_winning(root_slots, worlds, me, group, mut res) > 0 {
             for wi in 0..res.len() {
                 let n = res[wi].len()
                 let lo: u64 = 0
@@ -1083,10 +1066,14 @@ priv fn public_root(row: [u64]) -> Option<Battle> {
     let p = Player { turns: row[1], mana: row[2], ep: row[3], sep: row[4],
         evolved: bit8(row[5] != 0), bonus: bit8(row[6] != 0), pending: bit8(row[7] != 0),
         uses: row[8], hp: row[9], cards: row[12], left: row[74] }
+    let next_eid: u32 = 1
     for i in 0..p.cards {
         let c = card_data(row[13+i])
         if c == 0 { return .None }
         p.hand[i] = c
+        p.held[i].entity = next_eid
+        next_eid += 1
+        if hand_listener(c >> 32) { p.hand_watch += 1 }
         if row.len()==87 {
             if row[77+i]>255 { return .None }
             p.spells[i]=byte(row[77+i])
@@ -1102,30 +1089,49 @@ priv fn public_root(row: [u64]) -> Option<Battle> {
         p.paid=bit8((row[76]&1)!=0)
         p.last_face=bit8((row[76]&2)!=0)
     }
-    let foe = Player { hp: row[10], left: row[11], cards: 0 }
-    let g = Battle { first: row[0], turn: row[0]+1, players: [p,foe], deck: [0; 80] }
+    let turn_num = if row[0] == 0 { 2 * row[1] - 1 } else { 2 * row[1] }
+    let foe_turns = if row[0] == 0 { row[1] - 1 } else { row[1] }
+    let foe = Player { hp: row[10], left: row[11], cards: 0, turns: foe_turns, maximum: std.num.min(10, foe_turns) }
+    let g = Battle { first: row[0], turn: turn_num, players: [p,foe], deck: [0; 80] }
     for seat in 0..2 {
         g.players[seat].count = row[22+seat]
         for i in 0..row[22+seat] {
             let k = 24 + seat*25 + 5*i
             let card = card_data(row[k])
             if card == 0 || (card & 0x40000000) != 0 || row[k+1] > 255 || row[k+2] == 0 || row[k+2] > 255 ||
-                row[k+3] > 511 || row[k+4] > 131071 { return .None }
+                row[k+3] > 511 || row[k+4] > 1048575 { return .None }
             let flags = row[k+4]
             // Bits 5..12 store extra barriers. Bits 13..14 and 15..16
             // encode extra remaining attacks and extra capacity independently.
-            let limit=std.num.max(attack_limit(row[k]).to_u64(),1+(flags>>15))
+            // Bits 17..19 encode attack restrictions (units/leader) and silence.
+            let limit=std.num.max(attack_limit(row[k]).to_u64(),1+((flags>>15)&3))
             let left:u64=if (flags&4)!=0 { 0 } else { 1+((flags>>13)&3) }
             if left>limit || (left==0 && (flags&1)!=0) { return .None }
-            let listener=definition(row[k]).reactions.to_u64()
+            let info = definition(row[k])
+            let listener=info.reactions.to_u64()
+            let silenced = (flags & (1 << 19)) != 0
+            let printed_kw = intrinsic(info) & 511
+            let kw_bits = row[k+3].to_u16()
+            let given = if silenced { kw_bits } else { kw_bits & (511 ^ printed_kw) }
+            let retired = if silenced { 0 } else { (printed_kw & (511 ^ kw_bits)) & (511 ^ 80) }
             g.players[seat].history.entered+=1
             if listener!=0 { g.players[seat].listeners+=1 }
             g.players[seat].board[i] = Unit { id: row[k], attack: row[k+1], hp: row[k+2],
+                max_hp: row[k+2], raw_attack: row[k+1].to_i32(), raw_max: row[k+2].to_i32(),
+                entity: next_eid, given,
                 capacity:byte(limit), remaining:byte(left),
-                kw: row[k+3], spare:byte((flags>>5)&255), serial:(i+1).to_u32(), listens:byte(listener), ready: bit8((flags & 1) != 0), rush: bit8((flags & 2) != 0),
+                kw: row[k+3], spare:byte((flags>>5)&255), serial:(i+1).to_u32(), listens:bit8(listener!=0),
+                entered: bit8((flags & 2) != 0),
+                ready: bit8((flags & 1) != 0), rush: bit8((flags & 2) != 0),
                 spent: bit8((flags & 4) != 0), evolved: bit8((flags & 8) != 0), super: bit8((flags & 16) != 0) }
+            g.players[seat].perm[i].retired_keywords = retired
+            g.players[seat].perm[i].silenced = bit8(silenced)
+            if (flags & (1 << 17)) != 0 { g.players[seat].perm[i].ban_units = 255 }
+            if (flags & (1 << 18)) != 0 { g.players[seat].perm[i].ban_leader = 255 }
+            next_eid += 1
         }
     }
+    g.entities = next_eid.to_u64() + 1
     .Some(g)
 }
 
