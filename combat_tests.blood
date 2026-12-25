@@ -1,0 +1,148 @@
+namespace swb
+
+// Mirrors swb-core/tests/combat_timing.rs. Set up the state directly so
+// these assertions do not depend on deck order or random-policy coverage.
+priv fn duel(s: u64, id: u64, promoted: bool) -> Battle {
+    let g=Battle { players:[Player {cards:0},Player {cards:0}], deck:[0;80], first:s }
+    let a=summon(card_data(id))
+    a.ready=1
+    a.rush=0
+    a.super=bit8(promoted)
+    a.evolved=bit8(promoted)
+    a.serial=1
+    g.players[s].count=1
+    g.players[s].history.entered=1
+    g.players[s].board[0]=a
+    g.players[1-s].board[0]=Unit { id:10001110, hp:1, max_hp:2, attack:5, serial:1 }
+    g.players[1-s].count=1
+    g.players[1-s].history.entered=1
+    g.tape.enabled=1
+    g
+}
+
+test "Victoria spends one attack even if declaration prevents combat" {
+    for s in 0..2 {
+        for promoted in 0..2 {
+            let g=duel(s,90074130,promoted==1)
+            g.players[s].board[0].attack=6+3*promoted
+            g.players[s].board[0].kw=18
+            g.players[1-s].board[0].hp=6+promoted
+            g.players[1-s].board[0].max_hp=6+promoted
+            g.players[1-s].board[0].super=bit8(promoted==0)
+            let before=g.players[s].board[0].hp
+            assert g.step(11)
+            assert g.players[1-s].hp==20-promoted
+            assert g.players[1-s].count==0 && g.players[1-s].history.gy==1
+            assert g.players[s].count==1 && g.players[s].board[0].hp==before
+            assert g.players[s].attacks==1 && (g.players[s].face==0)
+            assert (g.players[s].board[0].kw&16)==0
+            assert g.players[s].board[0].remaining==0 && !g.mask().contains(10)
+            assert g.strike.defender==0 && g.deferred.size==0
+            assert g.tape.size==6+2*promoted
+            assert (g.tape.words[4]&255)==20
+        }
+    }
+}
+
+test "real declaration listener destroys the defender before combat" {
+    for s in 0..2 {
+        let g=duel(s,10011130,true)
+        g.players[s].count=2
+        g.players[s].board[1]=summon(card_data(10963110))
+        entry(mut g.players[s].history,10963110,false,1)
+        register_unit(mut g,s,1)
+        assert g.step(11)
+        assert g.players[1-s].hp==19 && g.players[1-s].count==0
+        assert g.tape.size==8 && (g.tape.words[2]&255)==16
+        assert (g.tape.words[4]&255)==20 && (g.tape.words[6]&255)==18
+        assert g.strike.defender==0
+    }
+}
+
+test "only the declared opposing object can pay once" {
+    let g=duel(0,10001110,true)
+    g.strike=AttackFrame { seat:0, attacker:1, defender:1, promoted:1 }
+    destroyed_target(mut g,0,1)
+    destroyed_target(mut g,1,2)
+    assert g.players[1].hp==20
+    // Replacing a target with another copy in the same slot cannot retarget.
+    g.players[1].board[0].serial=2
+    attack_effect(mut g,0,0,true)
+    assert g.players[1].count==1 && g.players[1].hp==20
+    destroyed_target(mut g,1,1)
+    destroyed_target(mut g,1,1)
+    assert g.players[1].hp==19 && g.tape.size==2
+}
+
+test "two Medusa declarations spend two attacks and never hit a shifted copy" {
+    for s in 0..2 {
+        let g=duel(s,10154120,true)
+        g.players[1-s].board[1]=g.players[1-s].board[0]
+        g.players[1-s].board[1].serial=2
+        g.players[1-s].count=2
+        assert g.step(11)
+        assert g.players[1-s].count==1 && g.players[1-s].board[0].serial==2
+        assert g.players[1-s].hp==19 && g.players[s].board[0].remaining==2
+        assert g.step(11)
+        assert g.players[1-s].count==0 && g.players[1-s].hp==18
+        assert g.players[s].board[0].remaining==1 && g.step(10)
+        assert g.players[1-s].hp==18-g.players[s].board[0].attack
+        assert !g.step(10)
+    }
+}
+
+test "removal precedes bonus and drain, lethal bonus prevents healing" {
+    for s in 0..2 {
+        for lethal in 0..2 {
+            let g=duel(s,10001110,true)
+            g.players[s].board[0].kw=32
+            g.players[s].board[0].attack=3
+            g.players[s].hp=10
+            if lethal==1 { g.players[1-s].hp=1 }
+            assert g.step(11)
+            assert (g.tape.words[4]&255)==20 && (g.tape.words[6]&255)==18
+            if lethal==1 {
+                assert g.winner==s && g.players[s].hp==10 && g.tape.size==8
+            } else {
+                assert g.players[s].hp==13 && g.players[1-s].hp==19
+                assert (g.tape.words[8]&255)==17
+            }
+        }
+    }
+}
+
+test "Bane defeats a barrier but the prevented hit cannot drain" {
+    for bane in 0..2 {
+        let g=duel(0,10001110,true)
+        g.players[0].hp=10
+        g.players[0].board[0].kw=32+8*bane
+        g.players[1].board[0].kw=64
+        assert g.step(11)
+        assert g.players[1].hp==20-bane && g.players[1].count==1-bane
+        assert g.players[0].hp==10 && (g.tape.words[2]&255)==19
+    }
+}
+
+test "mutual combat still drains before enemy Last Words" {
+    let g=duel(1,10001110,false)
+    g.players[1].hp=1
+    g.players[1].board[0].kw=32
+    g.players[1].board[0].attack=2
+    g.players[0].board[0].id=10601110
+    assert g.step(11)
+    assert g.players[0].count==0 && g.players[1].count==0
+    assert g.players[1].hp==2 && g.winner==2
+    assert g.deferred.size==0
+}
+
+test "attack grants survive the reaction window and refresh next turn" {
+    let g=duel(0,11061120,false)
+    let before=g.players[0].board[0]
+    assert g.step(11)
+    assert g.players[0].board[0].attack==before.attack+2
+    assert g.players[0].board[0].hp==before.hp+2
+    assert g.players[0].board[0].remaining==1
+    assert g.step(10) && !g.step(10)
+    begin_turn(mut g)
+    assert g.players[0].board[0].remaining==2
+}

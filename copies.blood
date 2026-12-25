@@ -1,0 +1,260 @@
+namespace swb
+
+priv fn remember_unit(mut g:Battle,s:u64,i:u64) -> u8 {
+    let n=g.flow.snapshots
+    assert n<16
+    g.flow.removed[n]=g.players[s].board[i]
+    g.flow.stripped[n]=g.players[s].perm[i]
+    g.flow.snapshots+=1
+    byte(n+1)
+}
+
+priv fn bound_card(g:Battle,f:Frame,op:Instruction,obj:u32) ->u64 {
+    let id=subject_id(g,obj)
+    if id!=0 { return id }
+    if op.target==T_PREVIOUS_TARGET {
+        for i in 0..g.flow.bound {
+            let b=g.flow.bindings[i]
+            if b.scope==f.scope && b.key==op.key && b.subject==obj { return BOOK[b.card.to_u64()].packed>>32 }
+        }
+    }
+    0
+}
+
+priv fn add_copy(mut g:Battle,s:u64,word:u64,src:u32,shown:bool) ->u32 {
+    let i=g.players[s].cards
+    if i>=9 {
+        receive(mut g,s,word,true)
+        return 0
+    }
+    let j=hand_slot(g,src)
+    let t=owner_of(src)
+    let h=CardState {}
+    let spells:u8=0
+    let boosts:u8=0
+    if j<9 {
+        h=g.players[t].held[j]
+        h.revision=0
+        h.activated=0
+        h.progress=0
+        spells=g.players[t].spells[j]
+        boosts=g.players[t].boosts[j]
+    }
+    g.entities+=1
+    h.entity=g.entities.to_u32()
+    if j<9 || area(src)==0 { h.origin=2 }
+    if j<9 && t!=s {
+        forget_runtime(mut h)
+        h.copy_kind=1
+        g.players[s].has_copies=1
+    }
+    let id=word>>32
+    g.players[s].hand[i]=word
+    g.players[s].held[i]=h
+    g.players[s].shown[i]=bit8(shown)
+    g.players[s].created[i]=1
+    g.players[s].spells[i]=spells
+    g.players[s].boosts[i]=boosts
+    g.players[s].cards+=1
+    if hand_listener(id) { g.players[s].hand_watch+=1 }
+    let obj=hand_ref(g.players[s],s,i)
+    if shown { log_card(mut g.players[s].history,id,3,g.turn) }
+    mark(mut g,if shown { 4 } else { 41 },s,id)
+    announce(mut g,EV_CARD_ADDED_TO_HAND,s,obj,id)
+    obj
+}
+
+priv fn duplicate(mut g:Battle,f:Frame,op:Instruction,obj:u32,a:i64,b:i64) {
+    let s=f.seat.to_u64()
+    let k=op.kind
+    let n=natural(a)
+    if k==OP_COPY_LEFTMOST_HAND_TO_HAND {
+        let size=std.num.min(g.players[s].cards,n)
+        if g.players[s].uncertain_lo<size && g.players[s].uncertain_hi!=0 {
+            for i in g.players[s].uncertain_lo..g.players[s].uncertain_hi {
+                g.players[s].shown[i]=0
+            }
+            g.players[s].uncertain_lo=0
+            g.players[s].uncertain_hi=0
+        }
+        for j in 0..size {
+            let source=hand_ref(g.players[s],s,j)
+            let word=g.players[s].hand[j]
+            let shown=g.players[s].shown[j]
+            let slot=g.players[s].cards
+            let copy=add_copy(mut g,s,word,source,(shown!=0))
+            if copy!=0 { attach_peer(mut g.players[s],slot,j) }
+        }
+        return
+    }
+    if k==OP_COPY_RANDOM_ENEMY_DECK_TO_HAND {
+        let size=std.num.min(g.players[1-s].left,n)
+        if size==0 { return }
+        if (g.seeded==0) { g.chance=1
+            return }
+        let indices:[u64;128]=[0;128]
+        assert sample_indices(mut g.random,g.players[1-s].left,mut indices[0..size])
+        let group=capture_foreign_deck(mut g,s)
+        for j in 0..size {
+            let ix=indices[j]
+            let card=deck_at(g,1-s,ix)
+            let copy=add_copy(mut g,s,card,0,false)
+            if copy!=0 {
+                let slot=hand_slot(g,copy)
+                inherit_deck_entry(mut g.players[s],slot,card,g.players[1-s].deck_prices[ix],g.players[1-s].boosts_deck[ix])
+                g.players[s].held[slot].copy_kind=2
+                g.players[s].held[slot].copy_group=group
+                g.players[s].has_copies=1
+                bind_one(mut g,f,op,copy)
+            }
+        }
+        return
+    }
+    let src=if k==OP_SUMMON_EVENT_SOURCE_COPY { f.event } else { obj }
+    let owner=owner_of(src)
+    let j=hand_slot(g,src)
+    let id=if k==OP_SUMMON_EVENT_SOURCE_COPY { f.event_id.to_u64() } else { bound_card(g,f,op,src) }
+    if id==0 { return }
+    if k==OP_COPY_TO_HAND {
+        let word=if j<9 { g.players[owner].hand[j] } else { definition(id).packed }
+        let shown=if j<9 { owner==s && (g.players[owner].shown[j]!=0) } else { f.id!=90074320 && area(src)==REF_BOARD }
+        let linked=j<9 && s!=owner && g.players[s].cards<9
+        let group=if linked { capture_foreign_hand(mut g,s,op) } else { 0 }
+        let copy=add_copy(mut g,s,word,src,shown)
+        if copy!=0 && linked { g.players[s].held[hand_slot(g,copy)].copy_group=group }
+        if copy!=0 && !shown && area(src)==REF_BOARD {
+            g.players[s].held[hand_slot(g,copy)].known_copy=token(id).to_u16()
+        }
+        if copy!=0 && op.mode!=0 { price_hand(mut g,s,hand_slot(g,copy),op,a) }
+        return
+    }
+    if g.players[s].count==5 { return }
+    if k==OP_SUMMON_HAND_COPY {
+        if j==9 || owner!=s { return }
+        let held=g.players[s].held[j]
+        let word=g.players[s].hand[j]
+        let copy=summon_via(mut g,s,word,0,true,20)
+        held.fusion=0
+        inherit_hand(mut g,copy,held)
+        bind_one(mut g,f,op,copy)
+        return
+    }
+    let i=locate(g,src)
+    let source=Unit {}
+    let p=Permanent {}
+    if i<5 {
+        source=g.players[owner].board[i]
+        p=g.players[owner].perm[i]
+    } else if k==OP_SUMMON_EVENT_SOURCE_COPY && f.saved!=0 {
+        source=g.flow.removed[f.saved.to_u64()-1]
+        p=g.flow.stripped[f.saved.to_u64()-1]
+    } else {
+        for index in 0..g.flow.bound {
+            let bound=g.flow.bindings[index]
+            if bound.scope==f.scope && bound.key==op.key && bound.subject==src && bound.snapshot!=0 {
+                source=g.flow.removed[bound.snapshot.to_u64()-1]
+                p=g.flow.stripped[bound.snapshot.to_u64()-1]
+                break
+            }
+        }
+    }
+    if source.id==0 || (p.amulet!=0) { return }
+    let via:u64=if k==OP_SUMMON_COPY { 6 } else { 22 }
+    let copy=summon_via(mut g,s,definition(id).packed,0,true,via)
+    let to=locate(g,copy)
+    source.serial=g.players[s].board[to].serial
+    source.entity=g.players[s].board[to].entity
+    source.remaining=source.capacity
+    source.entered=byte(g.turn)
+    source.generated=1
+    source.concealed=0
+    if owner!=s { source.source_token=0 }
+    p.transformed=0
+    source.spent=0
+    source.ready=bit8((source.kw&3)!=0)
+    source.rush=bit8((source.kw&3)==2)
+    p.fusion=0
+    p.activated=0
+    p.progress=0
+    p.leave_cause=0
+    g.players[s].board[to]=source
+    g.players[s].perm[to]=p
+    if a!=0 || b!=0 { modify_stats(mut g,s,to,a,b,op.duration) }
+    if k!=OP_SUMMON_COPY { bind_one(mut g,f,op,copy) }
+}
+
+priv fn history_choices(mut g:Battle,f:Frame,op:Instruction,amount:u64) {
+    let s=f.seat.to_u64()
+    let k=op.kind
+    let shrines=k==OP_SUMMON_DESTROYED_AMULETS
+    let summon=shrines || k==OP_SUMMON_DESTROYED_FOLLOWERS
+    let insert=k==OP_COPY_DESTROYED_FOLLOWERS_TO_DECK
+    let limit=if summon { std.num.min(amount,5-g.players[s].count) } else { amount }
+    if limit==0 { return }
+    let count=if shrines { std.num.min(g.players[s].history.lost,64) } else { std.num.min(g.players[s].history.dead,256) }
+    let selected:[u16;256]=[0;256]
+    let names:[u64;64]=[0;64]
+    let size:u64=0
+    let high:u64=0
+    let filter=FILTERS[op.filter.to_u64()]
+    for j in 0..count {
+        let record=if shrines { g.players[s].history.shrines[j] } else { g.players[s].history.casualties[j] }
+        let idx=record.token.to_u64()
+        let info=BOOK[idx]
+        let cost=if shrines { form_base(info,FORMS[record.kind.to_u64()]) } else { info.packed&127 }
+        if op.filter!=0 && !match_info(filter,idx,if shrines { CARD_AMULET } else { CARD_FOLLOWER },
+            cost,(info.packed>>7)&127,intrinsic(info)) { continue }
+        if (op.flags&F_HIGHEST_BASE_COST_ONLY)!=0 && cost!=high {
+            if cost<high { continue }
+            size=0
+            high=cost
+            for x in mut names { x=0 }
+        }
+        if (op.flags&F_DISTINCT_CARD_NAMES)!=0 {
+            let name=info.name.to_u64()
+            let bit:u64=1<<(name&63)
+            if (names[name>>6]&bit)!=0 { continue }
+            names[name>>6]=names[name>>6]|bit
+        }
+        selected[size]=j.to_u16()
+        size+=1
+    }
+    if size==0 { return }
+    let n=if insert { limit } else { std.num.min(limit,size) }
+    if (g.seeded==0) && size>1 { g.chance=1
+        return }
+    let order:[u64;256]=[0;256]
+    if (g.seeded!=0) {
+        if insert { for i in 0..n { order[i]=g.random.below(size) } }
+        else { assert sample_indices(mut g.random,size,mut order[0..n]) }
+    }
+    let group=if !insert && !summon && n>1 { next_copy_group(g.players[s]) } else { 0 }
+    for i in 0..n {
+        let j=selected[order[i]].to_u64()
+        let record=if shrines { g.players[s].history.shrines[j] } else { g.players[s].history.casualties[j] }
+        let card=BOOK[record.token.to_u64()].packed
+        if insert {
+            public_deck_note(mut g.players[s].history,DeckChange {kind:OP_ADD_CARD_TO_DECK,mode:1,
+                first:count.to_u16(),filter:op.filter,count:byte(g.players[s].left)})
+            insert_card(mut g,s,card,0)
+            mark(mut g,37,s,card>>32)
+            announce(mut g,EV_CARD_ADDED_TO_DECK,s,f.source,card>>32)
+        } else if shrines {
+            let obj=summon_via(mut g,s,card,record.kind.to_u64(),true,10)
+            if obj!=0 && (record.flags&32)!=0 {
+                g.players[s].board[locate(g,obj)].source_token=1
+            }
+            bind_one(mut g,f,op,obj)
+        } else if summon {
+            grant(mut g,s,card,true)
+        } else {
+            let copy=add_copy(mut g,s,card,0,false)
+            if copy!=0 {
+                let index=hand_slot(g,copy)
+                g.players[s].held[index].copy_group=group
+                g.players[s].held[index].copy_history=g.players[s].history.dead.to_u16()
+                g.players[s].held[index].copy_filter=op.filter
+            }
+        }
+    }
+}

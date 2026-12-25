@@ -1,0 +1,135 @@
+namespace swb
+
+priv fn shadow_position(initial:u64) ->Battle {
+    let g=scenario(75,10)
+    g.players[0].class_id=5
+    g.players[1].class_id=5
+    g.turn=15
+    g.players[0].turns=8
+    g.players[1].turns=7
+    g.players[0].left=3
+    g.players[1].left=15
+    for i in 0..3 { g.deck[i]=definition(10001110).packed }
+    g.players[0].hp=17
+    g.players[0].bonus_shadows=initial
+    g.tape.enabled=1
+    g
+}
+
+test "graveyard_accounting::generated_spells_report_the_same_provenance_to_listeners_and_the_graveyard" {
+    for i in 0..4 {
+        let g=shadow_position(0)
+        g.players[0].listeners=1
+        let id:u64=if i==0 { 90044320 } else { 10753310 }
+        grave_arrival(mut g,0,id,1,i!=2,0)
+        let ev=g.flow.emitted[0]
+        let item=g.players[0].history.cemetery[0]
+        assert ev.kind==EV_GRAVEYARD_ENTERED && ev.source>>4==item.entity.to_u32()
+        assert ((ev.flags&SIGNAL_DERIVED)!=0)==((item.flags&32)!=0)
+        assert ((ev.flags&SIGNAL_TOKEN)!=0)==((item.flags&16)!=0)
+        assert item.token.to_u64()==book_index(id)
+    }
+}
+
+test "graveyard_accounting::a_shadow_gain_can_fund_the_next_fanfare_without_creating_graveyard_cards" {
+    for i in 1..4 {
+        let g=shadow_position(i)
+        give(mut g,0,10152210)
+        give(mut g,0,10051130)
+        assert g.step(1) && shadows(g.players[0])==i+2
+        assert g.step(1)
+        let spent=i>=2
+        assert shadows(g.players[0])==i+2-bit_if(spent,4)
+        assert ((g.players[0].board[1].kw&1)!=0)==spent && g.players[0].history.gy==0
+        assert tape_count(g,24)==1 && ((g.tape.words[tape_index(g,24,false)]>>17)&65535)==2
+        assert tape_count(g,42)==bit_if(spent,1)
+        if spent { assert tape_index(g,42,false)>tape_index(g,24,false) && ((g.tape.words[tape_index(g,42,false)]>>17)&65535)==4 }
+    }
+}
+
+test "graveyard_accounting::a_draw_burn_can_pay_for_necromancy_but_the_spell_still_resolving_cannot" {
+    for full in 0..2 {
+        let g=shadow_position(3)
+        give(mut g,0,10651310)
+        if full!=0 { for _ in 0..8 { give(mut g,0,10001110) } }
+        assert g.step(1)
+        assert shadows(g.players[0])==4-3*full && g.players[0].hp==17+full*2
+        assert g.players[0].history.gy==full+1 && g.players[0].history.cemetery[full].source==1
+        let view:[u8;1792]=[0;1792]
+        observe(g,1,true,mut view)
+        assert view[42].to_u64()==1+full
+        assert view[1248].to_u64()+256*view[1249].to_u64()==book_index(10651310)+1
+        if full!=0 { assert view[1251]==1 && view[1252]==0 && view[1253]==8 }
+        assert tape_count(g,42)==full && tape_count(g,24)==0
+    }
+}
+
+priv fn raise_scenario(listener:u64,target:u64,spell:u64) ->Battle {
+    let g=shadow_position(0)
+    g.players[0].hp=20
+    g.players[1].class_id=2
+    g.players[1].left=10
+    place(mut g,0,listener)
+    place(mut g,0,target)
+    g.players[0].board[0].attack=2
+    g.players[0].board[0].hp=3
+    g.players[0].board[0].max_hp=3
+    mark_dead(mut g,0,1,4)
+    finish_damage(mut g)
+    drive(mut g)
+    assert g.players[0].history.dead==1
+    if spell==10001110 { g.players[0].mana=2 }
+    give(mut g,0,spell)
+    assert g.step(1)
+    if spell==10051310 { assert g.step(46) }
+    assert g.request.count==0
+    g
+}
+
+test "reanimate_tribe::reanimated_follower_triggers_all_four_undead_entry_listeners" {
+    let ids:[u64;4]=[10153130,10254120,10753110,10754120]
+    let keywords:[u64;4]=[8,4,1,2]
+    for i in 0..4 {
+        let g=raise_scenario(ids[i],10001110,10051310)
+        let u=g.players[0].board[1]
+        assert (g.players[0].perm[1].reanimated!=0) && (u.kw&keywords[i])!=0
+        if i==3 { assert u.attack==3 && (u.kw&4)!=0 && g.players[1].hp==19 }
+    }
+}
+
+test "reanimate_tribe::storm_is_available_on_all_three_reanimations_and_can_win" {
+    let g=raise_scenario(10753110,10001110,10954110)
+    assert g.players[0].count==5
+    g.players[1].hp=6
+    for i in 2..5 { assert g.step(10+6*i) }
+    assert g.winner==0
+}
+
+test "reanimate_tribe::printed_undead_triggers_once_and_normal_play_keeps_its_printed_tribe" {
+    let a=raise_scenario(10754120,90051110,10051310)
+    assert a.players[1].hp==19
+    let g=raise_scenario(10753110,10001110,10001110)
+    assert (g.players[0].perm[1].reanimated==0) && (g.players[0].board[1].kw&1)==0
+}
+
+test "earth_rite_cost::repeated_earth_rite_discounts_outlast_the_turn_for_both_hand_listeners" {
+    for rites in 0..3 {
+        let g=scenario(11,7)
+        g.players[0].turns=7
+        g.players[0].maximum=7
+        g.turn=13
+        let ids:[u64;5]=[10732310,10732310,10731310,10733310,10914120]
+        for id in ids { give(mut g,0,id) }
+        place(mut g,0,90031210)
+        g.players[0].perm[0].earth=4
+        for i in 0..2 { assert g.step(1) && g.step(45+bit_if(i<rites,1)) }
+        let price=definition(10914120).packed&127
+        check_slot(g.players[0],2,10914120,price-2)
+        for half in 0..3 {
+            check_slot(g.players[0],0,10731310,4-rites)
+            check_slot(g.players[0],1,10733310,4-rites)
+            if half<2 { assert g.step(0) }
+        }
+        check_slot(g.players[0],2,10914120,price)
+    }
+}

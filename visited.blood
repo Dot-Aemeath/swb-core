@@ -1,0 +1,145 @@
+namespace swb
+
+// Compatibility with batch/visited.rs. Only public bytes and the action
+// mask identify a decision. Oracle observations never enter this table.
+priv const XX_P1:u64=0x9e3779b185ebca87
+priv const XX_P2:u64=0xc2b2ae3d27d4eb4f
+priv const XX_P3:u64=0x165667b19e3779f9
+priv const XX_P4:u64=0x85ebca77c2b2ae63
+priv const XX_P5:u64=0x27d4eb2f165667c5
+
+@inline
+@overflow(wrap)
+priv fn rotate_word(x:u64,k:u64) ->u64 { std.u64.rotate_left(x,k) }
+
+@inline
+@overflow(wrap)
+priv fn xx_step(acc:u64,v:u64) ->u64 { std.u64.rotate_left(acc+v*XX_P2,31)*XX_P1 }
+
+@inline
+@overflow(wrap)
+priv fn xx_fold(h:u64,v:u64) ->u64 { (h^xx_step(0,v))*XX_P1+XX_P4 }
+
+@overflow(wrap)
+priv fn public_bytes_hash(data:[u8]) ->u64 {
+    let i:u64=0
+    let h=XX_P5
+    if data.len()>=32 {
+        let a:u64=0x60ea27eeadc0b5d6
+        let b=XX_P2
+        let c:u64=0
+        let d:u64=0x61c8864e7a143579
+        while data.len()-i>=32 {
+            a=xx_step(a,std.bytes.load_u64_le(data,i))
+            b=xx_step(b,std.bytes.load_u64_le(data,i+8))
+            c=xx_step(c,std.bytes.load_u64_le(data,i+16))
+            d=xx_step(d,std.bytes.load_u64_le(data,i+24))
+            i+=32
+        }
+        h=rotate_word(a,1)+rotate_word(b,7)+rotate_word(c,12)+rotate_word(d,18)
+        h=xx_fold(xx_fold(xx_fold(xx_fold(h,a),b),c),d)
+    }
+    h+=data.len()
+    while data.len()-i>=8 {
+        h=rotate_word(h^xx_step(0,std.bytes.load_u64_le(data,i)),27)*XX_P1+XX_P4
+        i+=8
+    }
+    if data.len()-i>=4 {
+        h=rotate_word(h^(std.bytes.load_u32_le(data,i).to_u64()*XX_P1),23)*XX_P2+XX_P3
+        i+=4
+    }
+    while i<data.len() {
+        h=rotate_word(h^(data[i].to_u64()*XX_P5),11)*XX_P1
+        i+=1
+    }
+    h=(h^(h>>33))*XX_P2
+    h=(h^(h>>29))*XX_P3
+    h^(h>>32)
+}
+
+@repr(C) @derive(Copy)
+priv struct Tried {
+    key:u64=0
+    low:u64=0
+    high:u64=0
+}
+
+@repr(C)
+priv struct Visits {
+    clock:u64=0
+    last:u64=0
+    used:u64=0
+    rows:[Tried;128]=[Tried {};128]
+}
+
+@overflow(wrap)
+priv fn remember_action(mut v:Visits,a:i64) {
+    if a<0 || a>=112 || v.last==0 { return }
+    let n=v.used
+    let j=n
+    for i in 0..n {
+        if v.rows[i].key==v.last { j=i
+            break }
+    }
+    if j==n {
+        assert j<128
+        v.rows[j]=Tried {key:v.last}
+        v.used=n+1
+    }
+    let u=a.to_u64()
+    if u<64 { v.rows[j].low=v.rows[j].low|(1<<u) }
+    else { v.rows[j].high=v.rows[j].high|(1<<(u-64)) }
+}
+
+@overflow(wrap)
+priv fn suppress_repeats(mut v:Visits,clock:u64,obs:[u8],mut mask:[u8]) {
+    if clock!=v.clock { v.clock=clock
+        v.used=0 }
+    let h=xx_step(public_bytes_hash(obs),public_bytes_hash(mask))
+    v.last=h
+    let n=v.used
+    for j in 0..n {
+        let t=v.rows[j]
+        if t.key!=h { continue }
+        let tried=Mask {lo:t.low,hi:t.high}
+        let left=for a in 0..112 {
+            if mask[a]!=0 && !tried.contains(a) { break true }
+        } else { false }
+        if left {
+            for a in 0..112 { if tried.contains(a) { mask[a]=0 } }
+        }
+        return
+    }
+}
+
+@overflow(wrap)
+priv fn suppress_repeats_mask(mut v:Visits,clock:u64,obs:[u8],offered:Mask,mut mask:[u8]) {
+    if clock!=v.clock { v.clock=clock
+        v.used=0 }
+    let h=xx_step(public_bytes_hash(obs),public_bytes_hash(mask))
+    v.last=h
+    let n=v.used
+    for j in 0..n {
+        let t=v.rows[j]
+        if t.key!=h { continue }
+        let rem_lo=offered.lo&(0xffffffffffffffff^t.low)
+        let rem_hi=offered.hi&(0xffffffffffffffff^t.high)
+        if (rem_lo|rem_hi)!=0 && ((offered.lo&t.low)|(offered.hi&t.high))!=0 {
+            write_bits(Mask {lo:rem_lo,hi:rem_hi},mut mask)
+        }
+        return
+    }
+}
+
+test "lib::batch::visited::obs_hash_tests::xxh64_empty_vector_and_zero_run_sensitivity" {
+    let a:[u8;1024]=[0;1024]
+    let b:[u8;1024]=[0;1024]
+    assert public_bytes_hash(a[0..0])==0xef46db3751d8e999
+    b[17]=1
+    assert public_bytes_hash(a)!=public_bytes_hash(b)
+    a[895]=2
+    b[895]=2
+    assert public_bytes_hash(a)!=public_bytes_hash(b)
+    let copy=a
+    assert public_bytes_hash(a)==public_bytes_hash(copy)
+}

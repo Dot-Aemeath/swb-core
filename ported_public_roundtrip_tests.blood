@@ -1,0 +1,450 @@
+namespace swb
+
+priv fn ppr_live(raw:str) ->Lane {
+    let .Ok(spec)=try std.json.decode<LiveSpec>(raw) else {
+        assert false
+        return batch_case()
+    }
+    let .Some(lane)=build_live(spec) else {
+        assert false
+        return batch_case()
+    }
+    lane
+}
+
+priv fn ppr_constructed(cls:u64,mut rng:SearchRng) ->[u64;40] {
+    let out:[u64;40]=[0;40]
+    let filled:u64=0
+    let groups:[u64;2]=[cls,0]
+    let wants:[u64;2]=[34,6]
+    for gi in 0..2 {
+        let pool:Vec<u64>=[]
+        for tok in 1..BOOK.len() {
+            let info=BOOK[tok]
+            if info.collectible!=0 && info.leader.to_u64()==groups[gi] {
+                pool.push(info.packed>>32)
+            }
+        }
+        let n=pool.len()
+        for i in 0..n {
+            let j=i+rng.below((n-i).to_u32())
+            let tmp=pool[i]
+            pool[i]=pool[j]
+            pool[j]=tmp
+        }
+        for i in 0..wants[gi] {
+            if i<pool.len() && filled<40 {
+                out[filled]=pool[i]
+                filled+=1
+            }
+        }
+    }
+    while filled<40 {
+        out[filled]=10001110
+        filled+=1
+    }
+    out
+}
+
+priv fn ppr_game(c1:u64,c2:u64,seed:u64) ->Lane {
+    let rng=SearchRng.new(seed)
+    let d1=ppr_constructed(c1,mut rng)
+    let d2=ppr_constructed(c2,mut rng)
+    let cards:[u64;80]=[0;80]
+    for i in 0..40 {
+        cards[i]=definition(d1[i]).packed
+        cards[40+i]=definition(d2[i]).packed
+    }
+    fresh(SeedTable.new(),cards,seed,c1,c2)
+}
+
+priv fn ppr_legal_list(g:Battle) ->Vec<u64> {
+    let m=g.mask()
+    let out:Vec<u64>=[]
+    for a in 0..112 {
+        if m.contains(a) { out.push(a) }
+    }
+    out
+}
+
+priv fn ppr_invariants(g:Battle) {
+    assert represented_position(g)
+    for s in 0..2 {
+        let p:view Player=g.players[s]
+        assert p.cards<=9 && p.count<=5
+        assert p.hp<=p.max_hp && p.mana<=p.maximum+1
+        for i in 0..p.count {
+            if (p.perm[i].amulet==0) {
+                let u=p.board[i]
+                assert u.hp<=u.max_hp
+                assert (u.super==0) || (u.evolved!=0)
+                assert u.remaining<=u.capacity
+            }
+        }
+    }
+    if g.phase==2 && g.request.count==0 && g.winner==2 {
+        assert g.flow.top==0 && g.flow.read==g.flow.written && g.deferred.size==0
+    }
+}
+
+priv fn ppr_same_obs(a:Battle,sa:u64,b:Battle,sb:u64) {
+    let v3a:[u8;1024]=[0;1024]
+    let v3b:[u8;1024]=[0;1024]
+    let v4a:[u8;1792]=[0;1792]
+    let v4b:[u8;1792]=[0;1792]
+    assert checked_observation(a,sa.to_i64(),3,mut v3a)
+    assert checked_observation(b,sb.to_i64(),3,mut v3b)
+    assert checked_observation(a,sa.to_i64(),4,mut v4a)
+    assert checked_observation(b,sb.to_i64(),4,mut v4b)
+    assert std.slice.eq(v3a,v3b)
+    assert std.slice.eq(v4a,v4b)
+}
+
+priv fn ppr_default_belief() ->ParsedBelief {
+    let wire:[u64;1]=[BELIEF_DEFAULT]
+    let ef:[f64;1]=[0.0]
+    let .Some(b)=parse_belief(wire,ef[0..0],false) else {
+        assert false
+        return ParsedBelief {mode:BELIEF_DEFAULT,classes:[]}
+    }
+    b
+}
+
+priv fn ppr_sample(g:Battle,viewer:u64,seed:u64) ->Battle {
+    let b=ppr_default_belief()
+    let rng=SearchRng.new(seed)
+    let out=Battle {players:[Player {},Player {}],first:0,deck:[0;80]}
+    assert determinize_battle(g,viewer,b,mut rng,false,mut out)
+    out
+}
+
+// =========================================================================
+// 1. seats::swapping_labels_preserves_the_game
+// =========================================================================
+
+priv fn ppr_swap_opening(lane:Lane) ->Lane {
+    let r=lane.clone()
+    assert r.state.phase==0
+    let p0=r.state.players[0].clone()
+    let p1=r.state.players[1].clone()
+    r.state.players[0]=p1
+    r.state.players[1]=p0
+    for i in 0..40 {
+        let a=r.state.deck[i]
+        r.state.deck[i]=r.state.deck[40+i]
+        r.state.deck[40+i]=a
+        let da=r.decks[i]
+        r.decks[i]=r.decks[40+i]
+        r.decks[40+i]=da
+    }
+    r.state.first=1-r.state.first
+    r
+}
+
+test "public_roundtrip::seats::swapping_labels_preserves_the_game" {
+    for idx in 0..6 {
+        let seed:u64=7582+idx
+        let c1:u64=1+(seed%7)
+        let c2:u64=1+((seed/7)%7)
+        let a=ppr_game(c1,c2,seed)
+        let b=ppr_swap_opening(a)
+        let rng=SearchRng.new(seed^0x55aa)
+        for _ in 0..240 {
+            if a.state.winner!=2 {
+                assert b.state.winner==1-a.state.winner
+                break
+            }
+            assert b.state.winner==2
+            ppr_same_obs(a.state,0,b.state,1)
+            ppr_same_obs(a.state,1,b.state,0)
+            assert decide(a.state)==1-decide(b.state)
+            let legal=ppr_legal_list(a.state)
+            let lb=ppr_legal_list(b.state)
+            assert std.slice.eq(legal,lb)
+            let act=legal[rng.below(legal.len().to_u32())]
+            assert advance(mut a,act) && advance(mut b,act)
+        }
+    }
+}
+
+// =========================================================================
+// 2-4. zones (3 tests)
+// =========================================================================
+
+priv fn ppr_zone_live(cls:u64,hand:[u64],deck:[u64]) ->Lane {
+    let s="{\"turn\":19,\"first\":0,\"me\":{\"class_id\":"
+    std.text.push_u64(mut s,cls)
+    s.push(",\"pp\":10,\"max_pp\":10,\"super_evo\":1,\"turns_started\":10,\"hand\":[")
+    for i in 0..hand.len() {
+        if i>0 { s.push(",") }
+        std.text.push_u64(mut s,hand[i])
+    }
+    s.push("],\"deck\":[")
+    for i in 0..deck.len() {
+        if i>0 { s.push(",") }
+        std.text.push_u64(mut s,deck[i])
+    }
+    s.push("]},\"opp\":{\"class_id\":3,\"deck_count\":12,\"turns_started\":9}}")
+    let l=ppr_live(s)
+    l.state.tape.enabled=1
+    l
+}
+
+test "public_roundtrip::zones::redraw_counts_both_halves_without_revealing_private_identities" {
+    let classes:[u64;3]=[6,5,3]
+    let ids:[u64;3]=[10564120,10554120,10932120]
+    let times:[u64;3]=[2,6,3]
+    for i in 0..3 {
+        let e=ppr_zone_live(classes[i],[ids[i],10001110,10001130,10002110],[10101110,10101110,10101110])
+        e.state.tape.size=0
+        assert e.state.step(1)
+        assert e.state.players[0].cards==3 && e.state.players[0].left==3
+        assert tape_count(e.state,3)==times[i]
+        assert tape_count(e.state,35)==times[i]
+    }
+}
+
+test "public_roundtrip::zones::deck_summons_include_amulets_and_do_not_charge_twice_for_the_play" {
+    let e=ppr_zone_live(6,[10164110,10001110],[10062210,10161210,10162210])
+    e.state.tape.size=0
+    assert e.state.step(1)
+    assert e.state.request.count>0 && e.state.players[0].left==3
+    e.state.tape.size=0
+    assert e.state.step(45)
+    assert e.state.players[0].count==4 && e.state.players[0].left==0
+}
+
+test "public_roundtrip::zones::replay_distinguishes_deck_replacement_fixed_inserts_and_private_random_inserts" {
+    let e1=ppr_zone_live(7,[10104120],[10001110])
+    assert e1.state.step(1)
+    assert e1.state.players[0].left==10
+    let e2=ppr_zone_live(3,[10534110],[10001110])
+    assert e2.state.step(1) && e2.state.step(106)
+    assert e2.state.players[0].left==11
+    let e3=ppr_zone_live(4,[10901310],[])
+    let cids:[u64;2]=[10001110,10101110]
+    for cid in cids {
+        e3.state.players[0].history.casualties[e3.state.players[0].history.dead&255]=LedgerEntry {token:book_index(cid).to_u16(),source:1}
+        e3.state.players[0].history.dead+=1
+    }
+    e3.state.tape.size=0
+    assert e3.state.step(1)
+    assert e3.state.players[0].cards==1 && e3.state.players[0].left==0
+    assert tape_count(e3.state,37)==1
+    let ix=tape_index(e3.state,37,false)
+    assert (e3.state.tape.words[ix+1]&0xffffffff)==(e3.state.players[0].hand[0]>>32)
+}
+
+// =========================================================================
+// 5-8. mixed_public_roundtrip, continuation, branches, events
+// =========================================================================
+
+test "public_roundtrip::mixed_public_roundtrip" {
+    for idx in 0..3 {
+        let seed:u64=501600+idx
+        let c1:u64=1+(seed%7)
+        let c2:u64=1+((seed/7)%7)
+        let e=ppr_game(c1,c2,seed)
+        let rng=SearchRng.new(seed^0x1234)
+        for step in 0..80 {
+            if e.state.winner!=2 { break }
+            ppr_invariants(e.state)
+            let legal=ppr_legal_list(e.state)
+            assert !legal.is_empty()
+            if e.state.phase==2 && e.state.request.count==0 && step%7==0 {
+                let who=decide(e.state)
+                let spec=project_live(e,who,seed^step)
+                let .Some(rebuilt)=build_live(spec) else {
+                    assert false
+                    return
+                }
+                assert std.slice.eq(legal,ppr_legal_list(rebuilt.state))
+                ppr_same_obs(e.state,who,rebuilt.state,0)
+                if who==0 { assert public_key(e.state,0)==public_key(rebuilt.state,0) }
+                let w=ppr_sample(e.state,who,seed+step)
+                assert public_key(e.state,who)==public_key(w,who)
+                ppr_same_obs(e.state,who,w,who)
+            }
+            let act=legal[rng.below(legal.len().to_u32())]
+            assert advance(mut e,act)
+        }
+    }
+}
+
+test "public_roundtrip::continuation::public_sample_to_terminal" {
+    for idx in 0..3 {
+        let seed:u64=881272+idx
+        let c1:u64=1+(seed%7)
+        let c2:u64=1+((seed/7)%7)
+        let e=ppr_game(c1,c2,seed)
+        let rng=SearchRng.new(seed^0x4321)
+        let root=e.clone()
+        let have_root=false
+        for step in 0..40 {
+            if e.state.winner!=2 { break }
+            let legal=ppr_legal_list(e.state)
+            if e.state.phase==2 && e.state.request.count==0 {
+                root=e.clone()
+                have_root=true
+                if step>=16 { break }
+            }
+            assert advance(mut e,legal[rng.below(legal.len().to_u32())])
+        }
+        assert have_root
+        let who=decide(root.state)
+        let spec=project_live(root,who,seed)
+        let .Some(rebuilt)=build_live(spec) else {
+            assert false
+            return
+        }
+        let wa=ppr_sample(root.state,who,seed+1)
+        let wb=ppr_sample(rebuilt.state,0,seed+1)
+        let play_rng=SearchRng.new(seed^0x9999)
+        for _ in 0..200 {
+            ppr_invariants(wa)
+            ppr_invariants(wb)
+            ppr_same_obs(wa,who,wb,0)
+            if wa.winner!=2 {
+                assert wb.winner==(wa.winner^who)
+                break
+            }
+            assert wb.winner==2
+            assert (decide(wa)^who)==decide(wb)
+            let la=ppr_legal_list(wa)
+            let lb=ppr_legal_list(wb)
+            assert std.slice.eq(la,lb)
+            let act=la[play_rng.below(la.len().to_u32())]
+            assert wa.step(act) && wb.step(act)
+        }
+    }
+}
+
+test "public_roundtrip::branches::sibling_decisions" {
+    for idx in 0..3 {
+        let seed:u64=41000+idx
+        let e=ppr_game(1+(seed%7),1+((seed/7)%7),seed)
+        let rng=SearchRng.new(seed^0x77)
+        for _ in 0..60 {
+            if e.state.winner!=2 { break }
+            let legal=ppr_legal_list(e.state)
+            if e.state.phase==2 && e.state.request.count==0 && legal.len()>=2 {
+                let a=e.state.clone()
+                let b=e.state.clone()
+                assert a.step(legal[0]) && b.step(legal[0])
+                assert state_key(a)==state_key(b)
+                assert public_key(a,0)==public_key(b,0)
+                assert std.slice.eq(ppr_legal_list(a),ppr_legal_list(b))
+                ppr_same_obs(a,0,b,0)
+            }
+            assert advance(mut e,legal[rng.below(legal.len().to_u32())])
+        }
+    }
+}
+
+test "public_roundtrip::events::replay_events_agree_with_rules" {
+    for idx in 0..4 {
+        let seed:u64=226301+idx
+        let e=ppr_game(1+(seed%7),1+((seed/7)%7),seed)
+        e.state.tape.enabled=1
+        let rng=SearchRng.new(seed^0x314)
+        for _ in 0..160 {
+            if e.state.winner!=2 { break }
+            ppr_invariants(e.state)
+            let legal=ppr_legal_list(e.state)
+            assert !legal.is_empty()
+            e.state.tape.size=0
+            let unrec=e.clone()
+            unrec.state.tape.enabled=0
+            let act=legal[rng.below(legal.len().to_u32())]
+            assert advance(mut e,act)
+            assert advance(mut unrec,act)
+            assert state_key(e.state)==state_key(unrec.state)
+            ppr_same_obs(e.state,0,unrec.state,0)
+        }
+    }
+}
+
+// =========================================================================
+// 9-11. interaction (3 tests)
+// =========================================================================
+
+test "public_roundtrip::interaction::controlled_random_copy_uses_the_same_ambiguous_hand" {
+    for who in 0..2 {
+        let cards:[u64;80]=[definition(10001110).packed;80]
+        let g=port_opened(cards,193494,who,6,1)
+        g.turn=17
+        for s in 0..2 {
+            g.players[s].turns=8+bit_if(s==who,1)
+            g.players[s].mana=g.players[s].turns
+            g.players[s].maximum=g.players[s].turns
+            g.players[s].hp=14
+            g.players[s].cards=0
+            g.players[s].hand_watch=0
+        }
+        give(mut g,who,10912120)
+        give(mut g,1-who,90071130)
+        g.players[1-who].shown[0]=1
+        give(mut g,1-who,10001110)
+        give(mut g,1-who,90071120)
+        g.players[1-who].shown[2]=1
+        g.players[1-who].uncertain_lo=0
+        g.players[1-who].uncertain_hi=3
+        let lane=Lane {state:g.clone(),decks:cards,seed:193494}
+        let spec=project_live(lane,who,193494)
+        let .Some(rebuilt)=build_live(spec) else {
+            assert false
+            return
+        }
+        ppr_same_obs(g,who,rebuilt.state,0)
+        assert std.slice.eq(ppr_legal_list(g),ppr_legal_list(rebuilt.state))
+    }
+}
+
+test "public_roundtrip::interaction::last_words_pairs" {
+    let pairs:[(u64,u64);3]=[(10264120,10911210),(10601110,10911210),(10001120,10911210)]
+    for p in pairs {
+        let g=scenario(77,10)
+        build_bag(mut g,0)
+        build_bag(mut g,1)
+        let obj=place(mut g,0,p.0)
+        place(mut g,1,p.1)
+        let lane=Lane {state:g.clone(),decks:g.deck,seed:77}
+        let spec=project_live(lane,0,77)
+        let .Some(rebuilt)=build_live(spec) else {
+            assert false
+            return
+        }
+        ppr_same_obs(g,0,rebuilt.state,0)
+        mark_dead(mut g,0,locate(g,obj),4)
+        finish_damage(mut g)
+        drive(mut g)
+        mark_dead(mut rebuilt.state,0,0,4)
+        finish_damage(mut rebuilt.state)
+        drive(mut rebuilt.state)
+        ppr_same_obs(g,0,rebuilt.state,0)
+        assert std.slice.eq(ppr_legal_list(g),ppr_legal_list(rebuilt.state))
+    }
+}
+
+test "public_roundtrip::interaction::late_positions" {
+    for idx in 0..3 {
+        let seed:u64=60600+idx
+        let e=ppr_game(1+(seed%7),1+((seed/7)%7),seed)
+        let rng=SearchRng.new(seed^0xabc)
+        for _ in 0..100 {
+            if e.state.winner!=2 { break }
+            let legal=ppr_legal_list(e.state)
+            assert advance(mut e,legal[rng.below(legal.len().to_u32())])
+        }
+        if e.state.winner==2 && e.state.phase==2 && e.state.request.count==0 {
+            let who=decide(e.state)
+            let spec=project_live(e,who,seed)
+            let .Some(rebuilt)=build_live(spec) else {
+                assert false
+                return
+            }
+            ppr_same_obs(e.state,who,rebuilt.state,0)
+            assert std.slice.eq(ppr_legal_list(e.state),ppr_legal_list(rebuilt.state))
+        }
+    }
+}

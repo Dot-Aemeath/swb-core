@@ -1,0 +1,182 @@
+namespace swb
+
+// A typed command is resolved against the current decision before any state,
+// RNG or event stream is touched. Invalid records never fall back to a slot.
+priv const CMD_END:u8=1
+priv const CMD_PLAY:u8=2
+priv const CMD_CHOOSE:u8=3
+priv const CMD_ATTACK:u8=4
+priv const CMD_EVOLVE:u8=5
+priv const CMD_SUPER:u8=6
+priv const CMD_ACTIVATE:u8=7
+priv const CMD_EXTRA:u8=8
+priv const CMD_FUSE:u8=9
+priv const CMD_MULLIGAN:u8=10
+priv const CMD_CANCEL:u8=11
+
+@repr(C) @derive(Copy)
+priv struct CheckedCommand {
+    tag:u8
+    seat:i64
+    entity:i64=0
+    target:i64=0
+    mode:i64=0
+    option:i64=0
+}
+
+priv fn command_index(g:Battle,c:CheckedCommand) ->u64 {
+    let s=decide(g)
+    if c.seat!=s.to_i64() || c.entity<0 || c.target<0 || c.option<0 || c.mode<0 { return 112 }
+    if g.phase<2 {
+        if c.tag!=CMD_MULLIGAN || c.option>=16 { return 112 }
+        return 45+c.option.to_u64()
+    }
+    if g.request.count!=0 {
+        if c.tag!=CMD_CHOOSE || c.option>=16 { return 112 }
+        if g.request.kind==SELECT_GRAVE { return 63+c.option.to_u64() }
+        return 45+c.option.to_u64()
+    }
+    if c.tag==CMD_END { return 0 }
+    if c.tag==CMD_EXTRA { return 111 }
+    let p: view Player = g.players[s]
+    if c.tag==CMD_PLAY || c.tag==CMD_FUSE {
+        let j=c.entity.to_u64()
+        if c.tag==CMD_FUSE {
+            j=9
+            for k in 0..p.cards {
+                if p.held[k].entity.to_i64()==c.entity && c.entity!=0 { j=k }
+            }
+        }
+        if j>=p.cards { return 112 }
+        if c.tag==CMD_PLAY && c.mode==0 { return 1+j }
+        if c.tag==CMD_PLAY && c.mode>=255 { return 112 }
+        let mode=if c.tag==CMD_FUSE { FORM_FUSION } else { c.mode.to_u8() }
+        let offers=play_choices(g,s,j)
+        for k in 0..offers.count.to_u64() {
+            if offers.special[k]==mode { return 79+3*j+k }
+        }
+        return 112
+    }
+    if c.entity==0 { return 112 }
+    for i in 0..p.count {
+        if p.board[i].entity.to_i64()!=c.entity { continue }
+        if (p.perm[i].amulet!=0) { return if c.tag==CMD_ACTIVATE { 40+i } else { 112 } }
+        if c.tag==CMD_EVOLVE { return 40+i }
+        if c.tag==CMD_SUPER { return 106+i }
+        if c.tag!=CMD_ATTACK { return 112 }
+        if c.target==0 { return 10+6*i }
+        for j in 0..g.players[1-s].count {
+            if g.players[1-s].board[j].entity.to_i64()==c.target { return 11+6*i+j }
+        }
+        return 112
+    }
+    112
+}
+
+priv fn checked_step(mut l:Lane,c:CheckedCommand) ->bool {
+    if (l.truncated!=0) || l.state.winner!=2 { return false }
+    if c.tag==CMD_CANCEL { return c.seat==l.state.active().to_i64() && cancel_lane_pp(mut l) }
+    let index=command_index(l.state,c)
+    if index>=112 { return false }
+    advance(mut l,index)
+}
+
+priv fn refresh_limits(mut l:Lane) {
+    l.truncated=bit8(l.state.winner==2 && ((l.max_agent_steps>0 && l.steps>=l.max_agent_steps) ||
+        (l.max_game_turns>0 && l.state.turn>l.max_game_turns)))
+}
+
+priv fn lane_mask(l:Lane) ->Mask {
+    if (l.truncated!=0) { Mask {} } else { l.state.mask() }
+}
+
+priv fn cancel_lane_pp(mut l:Lane) ->bool {
+    if (l.truncated!=0) || !cancel_extra_pp(mut l.state) { return false }
+    l.steps+=1
+    l.prepared=0
+    refresh_limits(mut l)
+    true
+}
+
+@export("swb_checked_command")
+pub fn typed_command(mut ls:[Lane],raw:[i64]) ->u32 {
+    if ls.len()!=1 || raw.len()!=6 || raw[0]<1 || raw[0]>11 { return 0 }
+    let c=CheckedCommand {tag:raw[0].to_u8(),seat:raw[1],entity:raw[2],target:raw[3],mode:raw[4],option:raw[5]}
+    if checked_step(mut ls[0],c) { 1 } else { 0 }
+}
+
+@export("swb_limits")
+pub fn limits(mut ls:[Lane],steps:u64,turns:u64,mut flags:[u8]) ->u32 {
+    if ls.len()!=flags.len() { return 0 }
+    for i in 0..ls.len() {
+        if steps!=0xffffffffffffffff {
+            ls[i].max_agent_steps=steps
+            ls[i].max_game_turns=turns
+            refresh_limits(mut ls[i])
+        }
+        flags[i]=byte(bit_if((ls[i].truncated!=0),1)|bit_if((ls[i].last_truncated!=0),2))
+    }
+    1
+}
+
+priv fn install_scenario_choice(mut g:Battle,q:Request) ->bool {
+    if g.phase!=2 || g.winner!=2 || g.request.count!=0 || q.seat>1 { return false }
+    if q.count==0 || q.kind==0 || q.kind>SELECT_FUSION || q.pc.to_u64()>=PROGRAM.len() { return false }
+    if q.selected>=q.need || q.need>16 || (q.kind!=SELECT_GRAVE && q.count>16) { return false }
+    if q.kind==SELECT_GRAVE && (q.count>256 || q.page.to_u64()*16>=q.count) { return false }
+    g.request=q
+    true
+}
+
+@overflow(wrap)
+priv fn request_current(g:Battle) ->bool {
+    if g.request.count==0 || (g.request.bound==0) { return true }
+    if g.flow.top==0 { return false }
+    let f=g.flow.stack[g.flow.top-1]
+    f.tag==JOB_PROGRAM && f.scope==g.request.scope && f.pc==g.request.pc && f.seat==g.request.seat &&
+        f.id.to_u64()==g.request.id
+}
+
+@overflow(wrap)
+priv fn valid_record(g:Battle) ->bool {
+    if !represented_position(g) || !request_current(g) { return false }
+    let blen=BOOK.len()
+    for s in 0..2 {
+        let h:view History=g.players[s].history
+        let n=std.num.min(h.logs,40)
+        for ev in h.events[..n] {
+            let t=(ev&65535).to_u64()
+            if t>=blen || t==0 { return false }
+        }
+    }
+    true
+}
+
+// Direct scenario edits invalidate any previously offered command set.
+// A missing entity in an imported hand must receive a stable handle before
+// exposing its commands. The normal deal and draw paths assign it eagerly.
+priv fn prepare_decision(mut l:Lane) ->Mask {
+    if (l.truncated!=0) || (l.quarantined!=0) || !valid_record(l.state) { return Mask {} }
+    for s in 0..2 {
+        for j in 0..l.state.players[s].cards {
+            if l.state.players[s].held[j].entity==0 {
+                l.state.entities+=1
+                l.state.players[s].held[j].entity=l.state.entities.to_u32()
+                l.ensure_fixes+=1
+            }
+        }
+    }
+    l.prepared=0
+    l.state.mask()
+}
+
+@export("swb_decision")
+pub fn decision_info(mut ls:[Lane],mut data:[u64]) ->u32 {
+    if ls.len()!=1 || data.len()!=4 { return 0 }
+    let m=prepare_decision(mut ls[0])
+    data[0]=m.lo
+    data[1]=m.hi
+    data[2]=ls[0].ensure_fixes
+    data[3]=ls[0].state.active()
+    1
+}

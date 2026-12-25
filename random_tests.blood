@@ -1,0 +1,101 @@
+namespace swb
+
+@overflow(wrap)
+priv fn check_digest(g:Mt) {
+    let value:u64=0xcbf29ce484222325
+    let state=rng_state(g)
+    for x in state { value=(value^x)*0x100000001b3 }
+    assert g.digest()==value
+}
+
+test "mt::search_digest_tracks_draws_block_changes_and_restores" {
+    let base=SeedTable.new()
+    let g=base.seed(42)
+    check_digest(g)
+    for _ in 0..1250 {
+        g.next()
+        check_digest(g)
+    }
+    let saved=rng_state(g)
+    g=seed_from_words(base, [3,8,11])
+    check_digest(g)
+    assert restore_rng(mut g, saved)
+    check_digest(g)
+    g=base.seed(7)
+    check_digest(g)
+}
+
+test "lib::mt::tests::forks_share_only_until_a_block_write" {
+    // Blood forks own their arrays. Verify the same independence and sequence
+    // across the exact block boundary without depending on Rust Arc internals.
+    let base=SeedTable.new()
+    let parent=base.seed(0x1ffffffff)
+    parent.next()
+    let child=parent.clone()
+    let saved=rng_state(parent)
+    let digest=parent.digest()
+    for _ in 1..624 { child.next() }
+    for i in 0..624 { assert child.words[i]==parent.words[i] }
+    child.next()
+    assert child.words[0]!=parent.words[0]
+    let reference=parent.clone()
+    for _ in 0..624 { reference.next() }
+    let left=rng_state(child)
+    let right=rng_state(reference)
+    for i in 0..625 { assert left[i]==right[i] }
+    let other=seed_from_words(base, [0,0,0])
+    let expected=base.seed(0)
+    for i in 0..624 { assert other.words[i]==expected.words[i] }
+    let restored=parent.clone()
+    assert restore_rng(mut restored, left)
+    assert restored.digest()==child.digest()
+    let after=rng_state(parent)
+    for i in 0..625 { assert after[i]==saved[i] }
+    assert parent.digest()==digest
+}
+
+priv fn test_mt_case(data:[u64]) {
+    let g=SeedTable.new().seed(data[0])
+    let j:u64=1
+    for _ in 0..8 { assert g.bits(32)==data[j]
+        j+=1 }
+    for _ in 0..9 { assert g.bits(data[j])==data[j+1]
+        j+=2 }
+    for _ in 0..14 { assert g.below(data[j])==data[j+1]
+        j+=2 }
+    for _ in 0..4 {
+        assert data[j]+g.below(data[j+1]+1-data[j])==data[j+2]
+        j+=3
+    }
+    let pool:[u64;40]=[0;40]
+    let sizes:[u64;2]=[40,5]
+    for n in sizes {
+        for i in 0..n { pool[i]=i }
+        g.shuffle(mut pool[0..n])
+        for i in 0..n { assert pool[i]==data[j+i] }
+        j+=n
+    }
+    for _ in 0..4 { assert g.below(data[j])==data[j+1]
+        j+=2 }
+    for _ in 0..8 {
+        let n=data[j]
+        let k=data[j+1]
+        j+=2
+        assert sample_indices(mut g, n,mut pool[0..k])
+        for i in 0..k { assert pool[i]==data[j+i] }
+        j+=k
+    }
+    for _ in 0..4 {
+        assert fraction(mut g).to_bits()==data[j]
+        j+=1
+    }
+    let state=rng_state(g)
+    assert data.len()==j+625
+    for i in 0..625 { assert state[i]==data[j+i] }
+}
+
+test "mt::cpython_vectors" {
+    for i in 0..MT_CASES {
+        test_mt_case(MT_VECTORS[i*MT_WIDTH..(i+1)*MT_WIDTH])
+    }
+}

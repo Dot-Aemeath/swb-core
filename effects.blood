@@ -1,0 +1,136 @@
+namespace swb
+
+priv fn draw_many(mut g: Battle, seat: u64, amount: u64) {
+    for _ in 0..amount {
+        if g.players[seat].left == 0 {
+            signal(mut g,EV_EMPTY_DECK_DRAW_RESOLVED,seat,0,0,bit_if((g.players[seat].won_empty!=0),1))
+            g.winner = if (g.players[seat].won_empty!=0) { seat } else { 1-seat }
+            return
+        }
+        draw_at(mut g,seat,g.players[seat].left-1)
+    }
+}
+
+priv fn grant(mut g: Battle, seat: u64, card: u64, board: bool) {
+    if board {
+        let n = g.players[seat].count
+        if n < 5 {
+            let id=card>>32
+            let amulet=definition(id).category==CARD_AMULET
+            mark(mut g,if amulet { 30 } else { 9 },seat,id)
+            let source=enter_card(mut g,seat,card,0,true,false,0)
+            if amulet { initialize_stack(mut g,seat,source,1) }
+            announce(mut g,if amulet { EV_AMULET_ENTERED } else { EV_FOLLOWER_SUMMONED },seat,source,id)
+        }
+    } else {
+        receive(mut g, seat, card, true)
+    }
+}
+
+priv fn receive(mut g: Battle, seat: u64, card: u64, shown: bool) {
+        g.entities+=1
+        let n = g.players[seat].cards
+        if n < 9 {
+            mark(mut g,if shown { 4 } else { 3 },seat,card>>32)
+            g.players[seat].held[n]=CardState {entity:g.entities.to_u32()}
+            g.players[seat].hand[n] = card
+            g.players[seat].shown[n] = bit8(shown)
+            g.players[seat].created[n] = bit8(shown)
+            g.players[seat].boosts[n] = 0
+            g.players[seat].spells[n] = 0
+            g.players[seat].cards += 1
+            if hand_listener(card>>32) { g.players[seat].hand_watch+=1 }
+            announce(mut g,if shown { EV_CARD_ADDED_TO_HAND } else { EV_CARD_DRAWN },seat,hand_ref(g.players[seat],seat,n),card>>32)
+            if shown { log_card(mut g.players[seat].history, card >> 32, 3, g.turn) }
+        } else {
+            note(mut g,5,seat,card>>32,0,0,bit_if(shown,1))
+            grave_arrival(mut g,seat,card>>32,if shown { 9 } else { 8 },shown,g.entities.to_u32())
+        }
+}
+
+priv fn leader_hit(mut g:Battle,dealer:u64,seat:u64,amount:u64,combat:bool) ->u64 {
+    let cause:u64=if combat { 0 } else if dealer==seat { 2 } else { 1 }
+    leader_damage(mut g,dealer,seat,amount,cause)
+}
+
+priv fn effective_damage_bonus(g:Battle,seat:u64) ->u64 {
+    let total=g.players[seat].damage_bonus
+    let want=byte(seat+1)
+    for t in 0..2 {
+        let p:view Player=g.players[t]
+        for j in 0..p.count {
+            let tg=p.perm[j].aura_target
+            if (tg&3)==want && (tg&4)==0 && p.perm[j].aura_damage>0 {
+                total+=p.perm[j].aura_damage.to_u64()
+            }
+        }
+    }
+    total
+}
+
+priv fn effective_damage_reduction(g:Battle,seat:u64) ->u64 {
+    let total=g.players[seat].damage_reduction
+    let want=byte(seat+1)
+    for t in 0..2 {
+        let p:view Player=g.players[t]
+        for j in 0..p.count {
+            let tg=p.perm[j].aura_target
+            if (tg&3)==want && (tg&4)==0 && p.perm[j].aura_damage<0 {
+                total+=(-p.perm[j].aura_damage.to_i64()).to_u64()
+            }
+        }
+    }
+    total
+}
+
+priv fn effective_damage_prevented(g:Battle,seat:u64) ->bool {
+    if (g.players[seat].prevented!=0) { return true }
+    let want=byte(seat+1)
+    for t in 0..2 {
+        let p:view Player=g.players[t]
+        for j in 0..p.count {
+            let tg=p.perm[j].aura_target
+            if (tg&3)==want && (tg&4)!=0 { return true }
+        }
+    }
+    false
+}
+
+priv fn leader_damage(mut g:Battle,dealer:u64,seat:u64,amount:u64,cause:u64) ->u64 {
+    let target=g.players[seat].hp
+    if amount==0 && g.players[seat].barrier==0 { return 0 }
+    let raw=amount+effective_damage_bonus(g,seat)
+    let value=raw-std.num.min(raw,effective_damage_reduction(g,seat))
+    let blocked=false
+    if value>0 && effective_damage_prevented(g,seat) { value=0 }
+    else if g.players[seat].barrier>0 {
+        blocked=true
+        g.players[seat].barrier-=1
+        note(mut g,19,dealer,0,0,0,cause)
+        value=0
+    }
+    let applied=std.num.min(target,value)
+    if (g.trace.enabled!=0) {
+        let source=g.trace.owner
+        let card=g.trace.card.to_u64()
+        if blocked { trace_hit(mut g,EV_BARRIER_CONSUMED,dealer,source,card,0,0,amount,0,cause) }
+        if amount>value { trace_hit(mut g,EV_DAMAGE_PREVENTED,dealer,source,card,0,0,amount,amount-value,cause) }
+        if !blocked { trace_hit(mut g,EV_DAMAGE_APPLIED,dealer,source,card,0,0,amount,applied,cause) }
+    }
+    note(mut g,18,dealer,0,0,applied,cause)
+    g.players[seat].hp-=applied
+    if applied!=0 {
+        g.players[seat].hurt=1
+        if (g.trace.enabled!=0) || g.players[seat].emblems!=0 {
+            let ev=captured(g,EV_LEADER_DAMAGED,seat,object(REF_LEADER,seat,0),0)
+            ev.amount=applied.to_u16()
+            deliver(mut g,ev)
+        }
+    }
+    value
+}
+
+priv fn burn(mut g:Battle,dealer:u64,seat:u64,amount:u64) {
+    leader_hit(mut g,dealer,seat,amount,false)
+    if g.players[seat].hp==0 { g.winner=1-seat }
+}

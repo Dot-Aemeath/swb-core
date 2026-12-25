@@ -1,0 +1,259 @@
+namespace swb
+
+priv const FORM_FUSION:u8=255
+
+@derive(Copy)
+priv struct Offers {
+    normal:bool=false
+    special:[u8;3]=[0;3]
+    count:u8=0
+}
+
+@inline
+@overflow(wrap)
+priv fn offer(mut o:Offers,mode:u8) {
+    assert o.count<3
+    o.special[o.count.to_u64()]=mode
+    o.count+=1
+}
+
+@inline
+priv fn spellboost_rate(id:u64) ->u64 {
+    let c=definition(id)
+    if (c.traits&PASS_SPELLBOOST_COST_REDUCTION)!=0 { 2 }
+    else if (c.original&512)!=0 { 1 }
+    else { 0 }
+}
+
+@inline
+priv fn attack_limit(id:u64) ->u8 { std.num.max(definition(id).capacity,1) }
+@inline
+priv fn immune_to_destroy(id:u64) ->bool {
+    (definition(id).traits&PASS_CANNOT_BE_DESTROYED_BY_EFFECTS)!=0
+}
+
+@inline
+priv fn form_base(info:CardInfo,form:PlayForm) ->u64 {
+    if form.kind==MODE_ACCELERATE || form.kind==MODE_CRYSTALLIZE { form.cost.to_u64() }
+    else { info.packed&127 }
+}
+
+@inline
+priv fn form_price(form:PlayForm,hand:u64) ->u64 {
+    if form.kind==0 { hand } else { form.cost.to_u64() }
+}
+
+priv fn mode_allowed(o:Offers,mode:u64) ->bool {
+    if mode==0 { return o.normal }
+    for i in 0..o.count.to_u64() {
+        if o.special[i].to_u64()==mode { return true }
+    }
+    false
+}
+
+@inline
+priv fn form_category(info:CardInfo,form:PlayForm) -> u8 {
+    if form.kind==MODE_ACCELERATE { CARD_SPELL }
+    else if form.kind==MODE_CRYSTALLIZE { CARD_AMULET }
+    else { info.category }
+}
+
+@overflow(wrap)
+priv fn enhance_index(info:CardInfo,pp:u64) ->u64 {
+    let j=info.modes.to_u64()
+    let best:u64=0
+    while j!=0 {
+        let m=FORMS[j]
+        if m.kind==MODE_ENHANCE && m.cost.to_u64()<=pp && (best==0 || FORMS[best].cost<m.cost) { best=j }
+        if m.more==0 { break }
+        j+=1
+    }
+    best
+}
+
+priv fn has_material(p:Player,index:u64,code:u8) ->bool {
+    let filter_id=FUSIONS[code.to_u64()].filter
+    for i in 0..p.cards {
+        if i==index || p.hand[i]==0 { continue }
+        let word=definition(p.hand[i]>>32).packed
+        if match_entry(filter_id,word) { return true }
+    }
+    false
+}
+
+priv fn material_choices(p:Player,s:u64,index:u64,code:u8) ->Choices {
+    let filter_id=FUSIONS[code.to_u64()].filter
+    let result=Choices {}
+    for i in 0..p.cards {
+        if i==index || p.hand[i]==0 { continue }
+        let word=definition(p.hand[i]>>32).packed
+        if match_entry(filter_id,word) { include_option(mut result,hand_ref(p,s,i)) }
+    }
+    result
+}
+
+@overflow(wrap)
+priv fn usable_text(g:Battle,f:Frame,take:bool,activate:bool) ->bool {
+    let pc=f.pc.to_u64()
+    if pc==0 { return !activate }
+    let valid=false
+    let missing=false
+    loop {
+        let op=PROGRAM[pc]
+        let required=(op.flags&F_REQUIRES_TARGET)!=0
+        if activate && !required && op.target==T_SELF && op.kind==OP_DESTROY { return true }
+        let taken=take && selected_target(op.target) && op.kind!=OP_TARGET_EXISTS
+        let candidate=(!required && !taken) || eligible(g,f,op)
+        if required && !candidate {
+            if !activate { return false }
+            missing=true
+        }
+        if !taken || candidate { valid=true }
+        if op.more==0 { break }
+        pc+=1
+    }
+    !missing && valid
+}
+
+priv fn payable(g:Battle,s:u64,i:u64,info:CardInfo,mode:u64) ->bool {
+    let form=FORMS[mode]
+    let kind=form_category(info,form)
+    if g.players[s].count>=5 && kind!=CARD_SPELL { return false }
+    if kind==CARD_FOLLOWER { return true }
+    let f=Frame {seat:byte(s),source:hand_ref(g.players[s],s,i),id:(info.packed>>32).to_u32(),data:kind}
+    f.pc=if mode==0 { TEXTS[info.effects.to_u64()].p_play } else { form.body }
+    if f.pc==0 && mode==0 && info.burst==0 && kind==CARD_SPELL { return false }
+    usable_text(g,f,kind==CARD_SPELL,false)
+}
+
+@overflow(wrap)
+priv fn record_limit(p:Player,kind:u8,name:u16) ->bool {
+    if p.activities<20 { return false }
+    let n:u64=0
+    let label=(kind.to_u16()<<12)|name
+    for i in 0..p.activities {
+        if p.history.actions[i]==label { n+=1 }
+    }
+    n>=20
+}
+
+@overflow(wrap)
+priv fn record_use(mut p:Player,kind:u8,name:u16,tok:u16=0) {
+    if p.activities<128 {
+        p.history.action_tokens[p.activities]=tok
+        p.history.actions[p.activities]=(kind.to_u16()<<12)|name
+        p.activities+=1
+    }
+}
+
+@overflow(wrap)
+priv fn play_choices(g:Battle,s:u64,i:u64) ->Offers {
+    let result=Offers {}
+    let p: view Player = g.players[s]
+    let card=p.hand[i]
+    if card==0 { return result }
+    let info=definition(card>>32)
+    let paid=p.mana
+    let cost=card&127
+    if info.fusion==0 && info.modes==0 {
+        if cost>paid || (info.traits&PASS_CANNOT_BE_PLAYED)!=0 || record_limit(p,1,info.name) { return result }
+        result.normal=payable(g,s,i,info,0)
+        return result
+    }
+    if info.fusion!=0 && p.held[i].fused_at.to_u64()!=g.turn &&
+        has_material(p,i,info.fusion) { offer(mut result,FORM_FUSION) }
+    if (info.traits&PASS_CANNOT_BE_PLAYED)!=0 || record_limit(p,1,info.name) { return result }
+    let best=if info.modes==0 || (info.category==CARD_FOLLOWER && suppress_enhance(p)) { 0 } else { enhance_index(info,paid) }
+    if best==0 && cost<=paid { result.normal=payable(g,s,i,info,0) }
+    let j=info.modes.to_u64()
+    while j!=0 {
+        let form=FORMS[j]
+        let alt=form.kind!=MODE_ENHANCE && form.cost.to_u64()<=paid && paid<cost
+        if (best==j || alt) && payable(g,s,i,info,j) { offer(mut result,byte(j)) }
+        if form.more==0 { break }
+        j+=1
+    }
+    result
+}
+
+@overflow(wrap)
+priv fn can_activate(g:Battle,s:u64,i:u64) ->bool {
+    let id=g.players[s].board[i].id
+    let info=definition(id)
+    if info.activation==0 || info.activation.to_u64()>g.players[s].mana+1 ||
+        g.players[s].perm[i].used_at.to_u64()==g.turn || record_limit(g.players[s],3,info.name) { return false }
+    let f=frame_for(g,s,at_board(g,s,i),id,TR_ACTIVATE)
+    usable_text(g,f,true,true)
+}
+
+priv fn activate_amulet(mut g:Battle,s:u64,i:u64) {
+    let id=g.players[s].board[i].id
+    let info=definition(id)
+    let cost=info.activation.to_u64()-1
+    if (g.players[s].pending!=0) && cost==g.players[s].mana {
+        mark(mut g,12,s,0)
+        g.players[s].pending=0
+        g.players[s].paid=1
+        g.players[s].uses+=1
+    }
+    g.players[s].mana-=cost
+    g.players[s].perm[i].used_at=byte(g.turn)
+    record_use(mut g.players[s],3,info.name,book_index(info.packed>>32).to_u16())
+    g.players[s].history.activation_count+=1
+    mark(mut g,31,s,id)
+    let source=at_board(g,s,i)
+    announce(mut g,EV_AMULET_ACTIVATED,s,source,id)
+    let f=frame_for(g,s,source,id,TR_ACTIVATE)
+    if f.pc!=0 {
+        g.flow.activating+=1
+        f.flags=f.flags|256
+        submit(mut g,f)
+    }
+}
+
+@overflow(wrap)
+priv fn action_options(g:Battle,s:u64) ->Mask {
+    let p: view Player = g.players[s]
+    let q: view Player = g.players[1-s]
+    let d=Decision {
+        second:s!=g.first,turns:p.turns,ep:p.ep,sep:p.sep,
+        evolved:(p.evolved!=0),super_evolved:(p.super_used!=0),extra_available:(p.bonus!=0),
+        extra_active:(p.pending!=0),extra_uses:p.uses,normal:0,special:0,activate:0,units:0,
+        already_evolved:0,ready:0,rush:0,block_face:0,block_units:0,ignore_ward:0,enemy:0,ward:0,ambush:0,intimidate:0
+    }
+    for i in 0..p.cards {
+        let o=play_choices(g,s,i)
+        if o.normal { d.normal=d.normal|(1<<i) }
+        d.special=d.special|(((1<<o.count.to_u64())-1)<<(i*3))
+    }
+    for i in 0..p.count {
+        let u=p.board[i]
+        let a=p.perm[i]
+        let bit:u64=1<<i
+        if (a.amulet!=0) {
+            if can_activate(g,s,i) { d.activate=d.activate|bit }
+            continue
+        }
+        d.units=d.units|bit
+        if (u.evolved!=0) { d.already_evolved=d.already_evolved|bit }
+        if (u.ready==0) || u.remaining==0 { continue }
+        let info=definition(u.id)
+        if ((a.silenced==0) && (info.traits&PASS_CANNOT_ATTACK)!=0) || a.ban!=0 ||
+            ((a.need_overflow!=0) && p.maximum<7) || record_limit(p,2,info.name) { continue }
+        if (a.ignore_ward!=0) || ((a.silenced==0) && (info.traits&PASS_IGNORES_WARD)!=0) { d.ignore_ward=d.ignore_ward|bit }
+        if a.ban_leader!=0 { d.block_face=d.block_face|bit }
+        if a.ban_units!=0 { d.block_units=d.block_units|bit }
+        d.ready=d.ready|bit
+        if (u.rush!=0) { d.rush=d.rush|bit }
+    }
+    for i in 0..q.count {
+        if (q.perm[i].amulet!=0) { continue }
+        let kw=q.board[i].kw
+        let bit:u64=1<<i
+        d.enemy=d.enemy|bit
+        if (kw&4)!=0 { d.ward=d.ward|bit }
+        if (kw&16)!=0 { d.ambush=d.ambush|bit }
+        if (kw&128)!=0 { d.intimidate=d.intimidate|bit }
+    }
+    d.mask()
+}

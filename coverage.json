@@ -1,0 +1,44 @@
+{
+  "total": 982,
+  "executable": 982,
+  "collectible": 887,
+  "missing_types": {},
+  "fixtures": [
+    {
+      "name": "international_qr_dragon_20260728",
+      "supported_slots": 40,
+      "missing": []
+    },
+    {
+      "name": "international_qr_forest_20260728",
+      "supported_slots": 40,
+      "missing": []
+    },
+    {
+      "name": "international_qr_nightmare_20260728",
+      "supported_slots": 40,
+      "missing": []
+    },
+    {
+      "name": "international_qr_portal_lishenna_20260728",
+      "supported_slots": 40,
+      "missing": []
+    },
+    {
+      "name": "international_qr_portal_myuu_20260728",
+      "supported_slots": 40,
+      "missing": []
+    },
+    {
+      "name": "international_qr_runecraft_20260728",
+      "supported_slots": 40,
+      "missing": []
+    },
+    {
+      "name": "international_qr_sword_20260728",
+      "supported_slots": 40,
+      "missing": []
+    }
+  ],
+  "missing": []
+}

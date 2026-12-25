@@ -1,0 +1,252 @@
+namespace swb
+
+@overflow(wrap)
+priv fn public_order(p:Player) ->[u8;9] {
+    let slots:[u8;9]=[0,1,2,3,4,5,6,7,8]
+    let lo=p.uncertain_lo
+    let hi=p.uncertain_hi
+    if hi>p.cards || hi<=lo+1 { return slots }
+    // Stable partition within the uncertain interval only. Earlier fusions
+    // precede later ones, independently of the slot the player consumed.
+    for i in lo+1..hi {
+        let key=if (p.shown[i]!=0) { 1+p.held[i].fusion.to_u64() } else { 0 }
+        let j=i
+        while j>lo {
+            let prev=slots[j-1].to_u64()
+            if (p.shown[prev]==0) || 1+p.held[prev].fusion.to_u64()<=key { break }
+            slots[j]=slots[j-1]
+            j-=1
+        }
+        slots[j]=byte(i)
+    }
+    slots
+}
+
+priv fn mark_fusion_subject(mut p:Player,i:u64) ->bool {
+    let id=p.hand[i]>>32
+    let tok=token(id)
+    let new_slot=(p.shown[i]==0)
+    let prior=if new_slot { 9 } else { i }
+    let ambiguous=false
+    for j in 0..p.cards {
+        if (p.shown[j]!=0) {
+            if prior==9 && (p.hand[j]>>32)==id && p.held[j].fusion==0 { prior=j }
+        } else if p.held[i].fusion==0 && (BOOK[tok].collectible!=0 || (p.history.fusion_links!=0) || p.held[j].copy_kind!=0 ||
+            p.held[j].known_copy!=0 || p.held[j].copy_history!=0) && could_match(p,j,tok) { ambiguous=true }
+    }
+    if prior!=9 && ambiguous {
+        p.shown[prior]=0
+        forget_runtime(mut p.held[prior])
+        forget_ambiguous(mut p,tok)
+    } else if new_slot {
+        if (p.has_copies!=0) { record_copy_exit(mut p,i,tok,255) }
+        if !only_copy_group(p,i) { forget_ambiguous(mut p,tok) }
+        let h=p.held[i]
+        if h.copy_kind==0 && h.copy_history==0 && h.known_copy==0 {
+            public_deck_reveal(mut p,tok,h.deck_step)
+            retire_tutors(mut p.history,tok,255,0)
+        }
+    } else if ambiguous {
+        forget_ambiguous(mut p,tok)
+    }
+    if new_slot || ambiguous { forget_runtime(mut p.held[i]) }
+    p.shown[i]=1
+    new_slot || ambiguous
+}
+
+@cold
+@overflow(wrap)
+priv fn visible_before_fusion(mut g:Battle,s:u64,r:Request,rule:FusionInfo) ->bool {
+    let subject=r.source
+    let uncertain=g.players[s].uncertain_hi!=0
+    g.players[s].uncertain_lo=0
+    g.players[s].uncertain_hi=0
+    if mark_fusion_subject(mut g.players[s],subject) { uncertain=true }
+    let link_on=false
+    let hide_mask:u16=0
+    {
+        let p: view Player = g.players[s]
+        let possible:u64=0
+        let seen:u64=0
+        let drawable=for i in 1..BOOK.len() {
+            let c=BOOK[i]
+            if c.collectible!=0 && match_entry(rule.filter,c.packed) { break true }
+        } else { false }
+        let candidate:[bool;9]=[false;9]
+        for i in 0..p.cards {
+            if i==subject { continue }
+            if (p.shown[i]==0) {
+                let h=p.held[i]
+                let eligible=if h.known_copy!=0 { match_entry(rule.filter,BOOK[h.known_copy.to_u64()].packed) }
+                    else if h.copy_history!=0 {
+                        for k in 0..std.num.min(h.copy_history.to_u64(),256) {
+                            let tok=p.history.casualties[k].token.to_u64()
+                            if match_entry(h.copy_filter,BOOK[tok].packed) && match_entry(rule.filter,BOOK[tok].packed) {
+                                break true
+                            }
+                        } else { false }
+                    } else { drawable || h.copy_kind!=0 }
+                if eligible { possible+=1 }
+            } else if match_entry(rule.filter,definition(p.hand[i]>>32).packed) {
+                seen+=1
+                candidate[i]=true
+            }
+        }
+        if (p.history.fusion_links!=0) || seen>1 || (seen==1 && possible!=0) {
+            link_on=true
+            for i in 0..p.cards {
+                if !candidate[i] { continue }
+                let id=p.hand[i]>>32
+                let count:u64=0
+                let survivors:u64=0
+                let others=false
+                let same=true
+                for k in 0..p.cards {
+                    if k==subject || (p.shown[k]==0) { continue }
+                    if p.hand[k]>>32!=id {
+                        if count!=0 { others=true }
+                        continue
+                    }
+                    if others || p.held[k].fusion!=0 || !same_public_origin(p,k,i) ||
+                        !same_hand_runtime(p.held[k],p.held[i]) { same=false }
+                    count+=1
+                    if k<=i && !already_chosen(g,hand_ref(p,s,k)) { survivors+=1 }
+                }
+                if !same || already_chosen(g,hand_ref(p,s,i)) || survivors+r.selected.to_u64()>count {
+                    hide_mask=hide_mask|(1<<i).to_u16()
+                }
+            }
+        }
+    }
+    if link_on {
+        g.players[s].history.fusion_links=1
+        for i in 0..g.players[s].cards {
+            if (hide_mask&(1<<i).to_u16())!=0 {
+                g.players[s].shown[i]=0
+                forget_runtime(mut g.players[s].held[i])
+            }
+        }
+    }
+    for i in 0..r.selected.to_u64() {
+        let j=hand_slot(g,g.flow.picks[i])
+        if j<9 && (g.players[s].shown[j]==0) { return true }
+    }
+    uncertain
+}
+
+priv fn retire_span(mut p:Player) {
+    for j in p.uncertain_lo..std.num.min(p.uncertain_hi,p.cards) {
+        p.shown[j]=0
+        forget_runtime(mut p.held[j])
+    }
+    p.uncertain_lo=0
+    p.uncertain_hi=0
+    p.history.fusion_links=0
+}
+
+priv fn private_transform(mut p:Player,i:u64,op:Instruction) {
+    let any=false
+    for j in 0..p.cards {
+        if (p.shown[j]!=0) && match_entry(op.filter,definition(p.hand[j]>>32).packed) { any=true }
+    }
+    if op.target==T_RANDOM_OWN_HAND && !any { return }
+    retire_span(mut p)
+    let count:u64=0
+    for j in 0..p.cards {
+        if (p.shown[j]==0) || match_entry(op.filter,definition(p.hand[j]>>32).packed) { count+=1 }
+    }
+    if count>1 {
+        for j in 0..p.cards {
+            if (p.shown[j]!=0) && match_entry(op.filter,definition(p.hand[j]>>32).packed) {
+                p.shown[j]=0
+                forget_runtime(mut p.held[j])
+            }
+        }
+    }
+    if (p.shown[i]==0) { forget_ambiguous(mut p,0)
+        retire_tutors(mut p.history,0,255,0) }
+}
+
+@cold
+@overflow(wrap)
+priv fn copy_observer(mut g:Battle,ev:Notice) {
+    let k=ev.kind
+    if k!=EV_AMULET_ACTIVATED && k!=EV_FOLLOWER_SUPER_EVOLVED && k!=EV_FOLLOWER_EVOLVED &&
+        k!=EV_FOLLOWER_SUMMONED && k!=EV_ENTITY_LEFT_PLAY && k!=EV_EARTH_RITE_ACTIVATED &&
+        k!=EV_TURN_ENDED && k!=EV_CARD_PLAYED { return }
+    let active=if k==EV_TURN_ENDED { ev.seat.to_u64() } else { g.active() }
+    for s in 0..2 {
+        if (g.players[s].has_copies==0) { continue }
+        let found=false
+        let done_groups:u16=0
+        for j in 0..g.players[s].cards {
+            let h=g.players[s].held[j]
+            if h.copy_kind==0 { continue }
+            found=true
+            if h.entity>ev.stamp.to_u32() || h.revision>ev.revision[s] { continue }
+            let group=h.copy_group.to_u64()
+            let has_pub=h.known_less!=0 || h.known_more!=0 || h.timed_more!=0 || h.timed_less!=0 ||
+                h.public_atk!=0 || h.public_hp!=0 || h.public_evo!=0
+            if group==0 || g.players[s].copy_pool.count[group]==0 {
+                if has_pub {
+                    fold_copy_price(mut h)
+                    g.players[s].held[j]=h
+                }
+                continue
+            }
+            let source=hand_ref(g.players[s],s,j)
+            let cf=Frame { seat:byte(s) }
+            if k==EV_TURN_ENDED && s==ev.seat.to_u64() && h.entity<=ev.other {
+                cf.health=ev.amount
+                cf.flags=1024
+            }
+            let any_hit=false
+            if !has_pub {
+                let at=g.players[s].copy_pool.begin[group].to_u64()
+                for _ in 0..g.players[s].copy_pool.count[group].to_u64() {
+                    let c=unpack_face(g.players[s].copy_pool,mut at)
+                    if copy_face_has_listener(g,ev,s,active,source,cf,c.token) {
+                        any_hit=true
+                        break
+                    }
+                }
+            }
+            if !has_pub && !any_hit { continue }
+            let perm_delta=h.known_more.to_i64()-h.known_less.to_i64()
+            let timed_delta=h.timed_more.to_i64()-h.timed_less.to_i64()
+            let reset=if h.reset_at!=0 { h.reset_at.to_u64() } else { g.turn }
+            let pub_atk=h.public_atk
+            let pub_hp=h.public_hp
+            let pub_evo=h.public_evo
+            fold_copy_price(mut h)
+            h.public_atk=0
+            h.public_hp=0
+            h.public_evo=0
+            g.players[s].held[j]=h
+            let bit=copy_bit(group)
+            if (done_groups&bit)!=0 { continue }
+            done_groups=done_groups|bit
+            let out=copy_groups(g.players[s],group)
+            out.price_unknown=out.price_unknown|(g.players[s].copy_pool.price_unknown&bit)
+            out.incomplete=out.incomplete|(g.players[s].copy_pool.incomplete&bit)
+            out.begin[group]=out.used
+            let at=g.players[s].copy_pool.begin[group].to_u64()
+            for _ in 0..g.players[s].copy_pool.count[group].to_u64() {
+                let c=unpack_face(g.players[s].copy_pool,mut at)
+                fold_copy_face_pub(mut c,perm_delta,timed_delta,reset,pub_atk,pub_hp,pub_evo)
+                apply_copy_face_listeners(g,ev,s,active,source,cf,mut c)
+                pack_face(mut out,group,c)
+            }
+            for ex in 0..g.players[s].copy_pool.exits.to_u64() {
+                if g.players[s].copy_pool.group[ex].to_u64()!=group { continue }
+                let m=out.exits.to_u64()
+                out.group[m]=byte(group)
+                out.left[m]=g.players[s].copy_pool.left[ex]
+                out.right[m]=g.players[s].copy_pool.right[ex]
+                out.exits+=1
+            }
+            g.players[s].copy_pool=out
+        }
+        g.players[s].has_copies=bit8(found)
+    }
+}

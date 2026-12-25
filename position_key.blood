@@ -1,0 +1,347 @@
+namespace swb
+
+// Search keys identify positions, not allocations. Use slots and normalized
+// references so independently sampled worlds agree on shared information.
+// A perspective of 2 is reserved for fully determined simulation states.
+@overflow(wrap)
+priv fn combine_key(h:u64,v:u64) ->u64 {
+    (((h<<5)|(h>>59))^v)*0x517cc1b727220a95
+}
+
+priv fn fields(a:u64,b:u64,c:u64,d:u64) ->u64 {
+    a | (b<<16) | (c<<32) | (d<<48)
+}
+
+priv fn biased(n:i16) ->u64 { (n.to_i64()+32768).to_u64() }
+
+priv fn object_key(g:Battle,obj:u32,viewer:u64) ->u64 {
+    if obj==0 { return 0 }
+    let s=owner_of(obj)
+    let a=area(obj)
+    let index:u64=0
+    if a==REF_BOARD { index=locate(g,obj) }
+    else if a==REF_HAND {
+        let j=hand_slot(g,obj)
+        index=j
+        if viewer<2 && viewer!=s && j<9 {
+            let slots=public_order(g.players[s])
+            for k in 0..g.players[s].cards {
+                if slots[k].to_u64()==j { index=k }
+            }
+        }
+    } else if a==REF_EMBLEM || a==REF_FAITH {
+        index=12
+        for k in 0..g.players[s].nleader {
+            if g.players[s].leader[k].entity==obj>>4 { index=k }
+        }
+    } else if a==REF_GRAVE { index=(obj>>4).to_u64() }
+    ((index+1)<<4)|(a.to_u64()<<1)|s
+}
+
+priv fn grant_key(g:Battle,hash:u64,head:u16) ->u64 {
+    let h=hash
+    let j=head.to_u64()
+    while j!=0 {
+        let f=g.grants.rows[j-1]
+        h=combine_key(h,f.pc.to_u64()|(f.timing.to_u64()<<16))
+        j=f.prev.to_u64()
+    }
+    h
+}
+
+priv fn fuse_key(g:Battle,hash:u64,head:u16,viewer:u64) ->u64 {
+    let h=hash
+    let j=head.to_u64()
+    while j!=0 {
+        let m=g.materials.rows[j-1]
+        let visible=viewer==2 || viewer==m.seat.to_u64() || (m.known!=0)
+        h=combine_key(h,if visible { m.token.to_u64() } else { 0 })
+        h=combine_key(h,m.parent.to_u64())
+        if m.choices_len!=0 {
+            h=combine_key(h,m.batch.to_u64())
+            h=combine_key(h,m.choices_len.to_u64())
+            for i in 0..m.choices_len.to_u64() {
+                h=combine_key(h,g.materials.choices[m.choices_at.to_u64()+i].to_u64())
+            }
+        }
+        if visible && m.inherited!=0 { h=fuse_key(g,h,m.inherited,viewer) }
+        j=m.prev.to_u64()
+    }
+    h
+}
+
+priv fn permanent_key(g:Battle,hash:u64,s:u64,j:u64,viewer:u64) ->u64 {
+    let u=g.players[s].board[j]
+    let a=g.players[s].perm[j]
+    let h=combine_key(hash,u.id)
+    let hidden=viewer!=2 && viewer!=s && (u.concealed!=0)
+    h=combine_key(h,fields(u.attack,u.hp,u.max_hp,a.minus.to_u64()))
+    let flags=bit_if((u.ready!=0),1)|bit_if((u.rush!=0),2)|bit_if((u.spent!=0),4)|bit_if((u.evolved!=0),8)|
+        bit_if((u.super!=0),16)|bit_if(u.entered!=0,32)|bit_if(u.super_at.to_u64()==g.turn,64)|
+        bit_if((u.temporary_attacks!=0),128)|bit_if(!hidden && (u.generated!=0),256)|
+        bit_if((viewer==s || viewer==2) && (u.source_token!=0),512)
+    h=combine_key(h,fields(u.kw,u.given.to_u64(),flags,u.capacity.to_u64()|(u.remaining.to_u64()<<8)))
+    let status=bit_if((a.amulet!=0),1)|bit_if((a.reanimated!=0),2)|bit_if((a.transformed!=0) && !hidden,4)|
+        bit_if((a.silenced!=0),8)|bit_if((a.no_last!=0),16)|bit_if((a.immune!=0),32)|bit_if((a.ignore_ward!=0),64)|
+        bit_if((a.no_target!=0),1024)|bit_if((a.need_overflow!=0),128)|bit_if(a.used_at.to_u64()==g.turn,256)|
+        bit_if(a.activated.to_u64()==g.turn,512)
+    if (u.temporary_attacks!=0) { h=combine_key(h,u.prior_capacity.to_u64()|(u.temp_capacity.to_u64()<<8)) }
+    if a.ban_units!=0 || a.ban_leader!=0 { h=combine_key(h,a.ban_units.to_u64()|(a.ban_leader.to_u64()<<8)) }
+    h=combine_key(h,fields(status,a.progress.to_u64(),a.retired_keywords.to_u64(),a.granted_attack.to_u64()))
+    h=combine_key(h,a.tribes.to_u64()|(a.random_a.to_u64()<<32)|(a.random_b.to_u64()<<40)|
+        (u.spare.to_u64()<<48)|(u.temporary_power.to_u64()<<56))
+    h=combine_key(h,a.crystal.to_u64()|(a.countdown.to_u64()<<8)|(a.earth.to_u64()<<16)|
+        (a.clues.to_u64()<<24)|(a.ban.to_u64()<<32)|(a.until.to_u64()<<40)|
+        (a.turn_timing.to_u64()<<48)|(a.leave_timing.to_u64()<<56))
+    h=combine_key(h,fields(a.last.to_u64(),a.turn_end.to_u64(),a.expires_now.to_u64(),a.expires_later.to_u64()))
+    h=combine_key(h,fields(biased(a.life_now),biased(a.life_later),biased(a.buff_now),biased(a.buff_later)))
+    h=combine_key(h,fields(biased(a.life_start),a.start_owner.to_u64(),a.leave.to_u64(),
+        a.banish_timing.to_u64()|(a.destroy_timing.to_u64()<<8)))
+    if a.restore_keywords!=0 { h=combine_key(h,a.restore_keywords.to_u64()) }
+    if a.aura_target!=0 {
+        let t_seat=(a.aura_target&3).to_u64()-1
+        let rel=if viewer<2 { t_seat^viewer } else { t_seat }
+        h=combine_key(h,rel|((a.aura_target&252).to_u64()<<2)|(biased(a.aura_damage.to_i16())<<10))
+    }
+    if a.extra_last!=0 { h=grant_key(g,h,a.extra_last) }
+    if a.extra_end!=0 { h=grant_key(g,h,a.extra_end) }
+    fuse_key(g,h,a.fusion,viewer)
+}
+
+priv fn held_key(g:Battle,hash:u64,s:u64,j:u64,viewer:u64) ->u64 {
+    let p: view Player = g.players[s]
+    let shown=p.shown[j]
+    let hidden=viewer!=2 && viewer!=s
+    let c=if hidden { hand_evidence(p,j) } else { p.held[j] }
+    let h=combine_key(hash,bit_if((shown!=0),1)|(c.anonymous_width.to_u64()<<1))
+    h=combine_key(h,fields(c.known_copy.to_u64(),c.copy_kind.to_u64()|(c.copy_group.to_u64()<<8),c.tutor_source.to_u64(),c.deck_step.to_u64()))
+    h=combine_key(h,fields(c.copy_history.to_u64(),c.copy_filter.to_u64(),biased(c.folded),biased(c.public_cost)))
+    h=combine_key(h,fields(c.known_less.to_u64(),c.known_more.to_u64(),c.timed_less.to_u64(),c.timed_more.to_u64()))
+    if c.folded_timed!=0 { h=combine_key(h,biased(c.folded_timed)) }
+    if c.copy_link!=0 { h=combine_key(h,c.copy_link.to_u64()) }
+    if viewer!=s && c.copy_group!=0 { h=candidate_key(p.copy_pool,c.copy_group.to_u64(),h) }
+    if c.random_public!=0 { h=combine_key(h,c.random_public.to_u64()) }
+    if hidden && (shown==0) { return h }
+    if hidden {
+        h=combine_key(h,p.hand[j]>>32)
+        h=combine_key(h,fields(c.public_boost.to_u64(),c.public_evo.to_u64(),c.public_ability.to_u64(),c.public_flags.to_u64()))
+    } else {
+        h=combine_key(h,p.hand[j])
+        h=combine_key(h,fields(p.spells[j].to_u64(),p.boosts[j].to_u64(),c.gauge.to_u64(),
+            c.origin.to_u64()|bit_if((p.created[j]!=0),256)|bit_if((c.source_token!=0),512)))
+        h=combine_key(h,fields(c.progress.to_u64(),bit_if(c.activated.to_u64()==g.turn,1),c.display.to_u64(),c.last.to_u64()))
+        if c.extra_last!=0 { h=grant_key(g,h,c.extra_last) }
+        if c.retired_keywords!=0 || c.restore_keywords!=0 || has_held_duration(c) {
+            h=combine_key(h,fields(c.retired_keywords.to_u64(),c.restore_keywords.to_u64(),
+                c.expires_now.to_u64(),c.expires_later.to_u64()))
+            h=combine_key(h,fields(biased(c.buff_now),biased(c.life_now),biased(c.buff_later),biased(c.life_later)))
+        }
+    }
+    h=combine_key(h,fields(biased(c.cost),biased(c.baseline),biased(c.atk),biased(c.hp)))
+    h=combine_key(h,fields(c.ability.to_u64(),c.flags.to_u64(),c.reset_at.to_u64(),bit_if(c.fused_at.to_u64()==g.turn,1)))
+    fuse_key(g,h,c.fusion,viewer)
+}
+
+// A viewer knows their remaining multiset. Only the simulator can use the
+// exact order. Include cost lifetimes and boosts in each multiset element.
+@overflow(wrap)
+priv fn draw_key(g:Battle,hash:u64,s:u64,viewer:u64) ->u64 {
+    let p: view Player = g.players[s]
+    let h=combine_key(hash,p.left)
+    if viewer<2 && viewer!=s { return h }
+    let sum:u64=0
+    let squares:u64=0
+    for j in 0..p.left {
+        let m=p.deck_prices[j]
+        let w=deck_at(g,s,j)
+        let mods=fields(biased(m.baseline),m.reset_at.to_u64(),m.modified.to_u64(),
+            m.below_zero.to_u64()|(p.boosts_deck[j].to_u64()<<8))
+        let e=combine_key(w,mods)
+        if viewer==2 { h=combine_key(h,e) }
+        else {
+            sum+=e
+            squares+=e*e
+        }
+    }
+    combine_key(combine_key(h,sum),squares)
+}
+
+priv fn ledger_key(hash:u64,item:LedgerEntry,opp:bool,grave:bool) ->u64 {
+    let cause=item.flags&15
+    if opp && grave && (cause==8 || cause==9) { return combine_key(hash,cause.to_u64()) }
+    let info=item.flags.to_u64()
+    let kind=item.kind.to_u64()
+    if opp {
+        if grave {
+            let concealed=(kind&1)!=0
+            kind=if concealed { 0 } else { kind&2 }
+            if item.token==0 { info=cause.to_u64() }
+            else {
+                if concealed && (info&16)==0 { info=info&223 }
+                if BOOK[item.token.to_u64()].collectible!=0 { info=info&239 }
+            }
+        } else if kind==CARD_FOLLOWER.to_u64() {
+            let concealed=(info&64)!=0
+            info=info&63
+            if concealed && (info&16)==0 { info=info&31 }
+        } else {
+            let concealed=(info&128)!=0
+            info=info&127
+            if item.token!=0 && BOOK[item.token.to_u64()].packed>>32<90000000 { info=info&95 }
+            if concealed && (info&32)==0 { info=info&63 }
+        }
+    }
+    combine_key(hash,fields(item.token.to_u64(),item.turn.to_u64(),info,item.source.to_u64()|(kind<<8)))
+}
+
+priv fn history_key(hash:u64,p:Player,opp:bool,public_view:bool) ->u64 {
+    let t: view History = p.history
+    let h=combine_key(hash,fields(t.entered,t.dead,t.lost,t.gy))
+    h=combine_key(h,fields(t.plays,t.banished,t.artifacts,t.activation_count))
+    h=combine_key(h,t.prices)
+    h=combine_key(h,t.costs)
+    h=combine_key(h,fields(t.last_price.to_u64(),t.subjects.to_u64(),t.drache.to_u64(),t.deck_step.to_u64()))
+    for i in 0..std.num.min(t.entered,256) { h=combine_key(h,t.followers[i].to_u64()) }
+    for i in 0..std.num.min(t.entered,8) { h=combine_key(h,t.entries[i].to_u64()) }
+    for i in 0..std.num.min(t.dead,256) {
+        h=ledger_key(h,t.casualties[i],opp,false)
+        if t.reanimated_deaths[i]!=0 { h=combine_key(h,1) }
+    }
+    for i in 0..std.num.min(t.lost,64) { h=ledger_key(h,t.shrines[i],opp,false) }
+    for i in 0..std.num.min(t.gy,256) { h=ledger_key(h,t.cemetery[i],opp,true) }
+    for i in 0..std.num.min(t.exile_count,8) { h=combine_key(h,t.public_exile[i].to_u64()) }
+    for i in 0..t.nreturns.to_u64() { h=combine_key(h,t.return_names[i].to_u64()) }
+    if (t.fusion_links!=0) { h=combine_key(h,1) }
+    for i in 0..t.ndiscounts.to_u64() { h=combine_key(h,t.discounts[i].to_u64()) }
+    for j in 0..t.nchanges.to_u64() {
+        let d=t.changes[j]
+        h=combine_key(h,fields(d.filter.to_u64(),d.first.to_u64(),d.count.to_u64(),d.kind.to_u64()))
+        h=combine_key(h,fields(d.mode.to_u64(),d.price.to_u64(),biased(d.amount.to_i16()),biased(d.extra.to_i16())))
+    }
+    if public_view {
+        let known:u64=0
+        for j in 0..t.reveals.to_u64() {
+            let k=t.revealed[j].to_u64()
+            known+=k*k*k+1
+        }
+        h=combine_key(h,known)
+        for i in 0..t.tutor_count {
+            let r=t.tutors[i]
+            if r.filter==0 {
+                let f=r.spec
+                h=combine_key(h,fields(f.card.to_u64(),f.name.to_u64(),f.keyword.to_u64(),f.costs.to_u64()))
+                h=combine_key(h,fields(f.lower.to_u64()|(f.upper.to_u64()<<8),f.life_min.to_u64()|(f.life_max.to_u64()<<8),
+                    f.category.to_u64()|(f.leader.to_u64()<<8),f.tribe.to_u64()|(f.base_cost.to_u64()<<8)))
+                for tkn in r.names { h=combine_key(h,tkn.to_u64()) }
+            }
+            h=combine_key(h,fields(r.source.to_u64(),r.filter.to_u64(),r.price.to_u64()|(r.group.to_u64()<<8),r.step.to_u64()))
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn player_key(g:Battle,hash:u64,s:u64,viewer:u64) ->u64 {
+    let p: view Player = g.players[s]
+    let opp=viewer!=2 && viewer!=s
+    let flags=bit_if((p.evolved!=0),1)|bit_if((p.super_used!=0),2)|bit_if((p.bonus!=0),4)|bit_if((p.pending!=0),8)|
+        bit_if((p.paid!=0),16)|bit_if((p.hurt!=0),32)|bit_if((p.prevented!=0),64)|bit_if((p.won_empty!=0),128)|
+        bit_if((p.face!=0),256)|bit_if((p.last_face!=0),512)
+    let h=combine_key(hash,fields(p.class_id,p.hp,p.max_hp,p.turns))
+    h=combine_key(h,fields(p.mana,p.maximum,p.ep,p.sep))
+    h=combine_key(h,fields(p.uses,p.evolved_count,p.destroyed,p.attacks))
+    h=combine_key(h,fields(p.face_count,p.previous_face,p.rally,p.played))
+    h=combine_key(h,fields(p.bonus_shadows,p.used_shadows,p.barrier,p.protected_until.to_u64()))
+    h=combine_key(h,fields(flags,p.damage_bonus,p.damage_reduction,p.activities))
+    // Name limits are independent of the order of otherwise identical attacks.
+    let names:u64=0
+    for i in 0..p.activities {
+        let v=p.history.actions[i].to_u64()
+        names+=combine_key(v,v*0x9e3779b97f4a7c15)
+    }
+    h=combine_key(h,names)
+    h=draw_key(g,h,s,viewer)
+    h=history_key(h,p,opp,viewer!=2)
+    h=combine_key(h,fields(p.nleader,p.cards,p.count,p.emblems))
+    for i in 0..p.nleader {
+        let l=p.leader[i]
+        h=combine_key(h,l.cid.to_u64())
+        h=combine_key(h,fields(l.definition.to_u64(),l.countdown.to_u64(),l.progress.to_u64(),l.second.to_u64()))
+        h=combine_key(h,fields(l.faith.to_u64(),l.stacks.to_u64(),l.bonus.to_u64(),l.grant.to_u64()))
+        h=combine_key(h,fields(l.ability.to_u64(),l.before.to_u64(),l.order.to_u64(),
+            bit_if(l.activated.to_u64()==g.turn,1)|bit_if(l.used_second.to_u64()==g.turn,2)))
+        h=combine_key(h,l.random_a.to_u64()|(l.random_b.to_u64()<<8))
+    }
+    h=combine_key(h,p.uncertain_lo|(p.uncertain_hi<<8))
+    if opp {
+        let order=public_order(p)
+        for i in 0..p.cards { h=held_key(g,h,s,order[i].to_u64(),viewer) }
+    } else {
+        for i in 0..p.cards { h=held_key(g,h,s,i,viewer) }
+    }
+    for i in 0..p.count { h=permanent_key(g,h,s,i,viewer) }
+    h
+}
+
+priv fn queue_key(g:Battle,hash:u64,viewer:u64) ->u64 {
+    let r=g.request
+    let h=combine_key(hash,r.seat.to_u64())
+    let a=g.strike
+    if a.attacker!=0 {
+        h=combine_key(h,fields(a.seat,find_unit(g.players[a.seat],a.attacker),
+            if a.defender==0 { 6 } else { find_unit(g.players[1-a.seat],a.defender) },
+            bit_if((a.promoted!=0),1)|bit_if((a.paid!=0),2)))
+    }
+    if viewer<2 && viewer!=r.seat.to_u64() { return h }
+    h=combine_key(h,fields(r.kind.to_u64(),r.count,r.need.to_u64(),r.page.to_u64()))
+    h=combine_key(h,fields(r.pc.to_u64(),r.selected.to_u64(),object_key(g,r.subject,viewer),r.source))
+    for i in 0..r.selected.to_u64() { h=combine_key(h,object_key(g,g.flow.picks[i],viewer)) }
+    for i in 0..std.num.min(r.count,16) {
+        h=combine_key(h,object_key(g,r.objects[i],viewer)|(r.options[i].to_u64()<<32))
+    }
+    for i in 0..g.flow.top+g.deferred.size {
+        let f=if i<g.flow.top { g.flow.stack[i] } else { g.deferred.records[i-g.flow.top] }
+        if viewer!=2 && area(f.source)==REF_HAND && owner_of(f.source)!=viewer {
+            let j=hand_slot(g,f.source)
+            if j>=9 || (g.players[1-viewer].shown[j]==0) { continue }
+        }
+        h=combine_key(h,fields(f.tag.to_u64(),f.phase.to_u64(),f.pc.to_u64(),f.seat.to_u64()))
+        if f.tag==JOB_PROGRAM {
+            h=combine_key(h,fields(bit_if((f.flags&8)==0,1),object_key(g,f.merge,viewer),f.repeat.to_u64(),f.scope.to_u64()))
+        }
+        h=combine_key(h,f.id.to_u64()|(f.spells.to_u64()<<32)|(f.counter.to_u64()<<40))
+        h=combine_key(h,fields(object_key(g,f.source,viewer),object_key(g,f.target,viewer),
+            object_key(g,f.event,viewer),object_key(g,f.emblem,viewer)))
+        if f.tag==JOB_RELEASE {
+            let e=g.flow.waiting[f.index.to_u64()]
+            h=combine_key(h,e.cid.to_u64()|(e.seat.to_u64()<<32)|(e.kind.to_u64()<<40))
+        }
+    }
+    for i in 0..g.flow.bound {
+        let b=g.flow.bindings[i]
+        h=combine_key(h,fields(b.key.to_u64(),b.scope.to_u64(),b.kind.to_u64(),object_key(g,b.subject,viewer)))
+    }
+    for i in 0..g.flow.discard_count {
+        let d=g.flow.discarded[i]
+        if viewer==2 || viewer==d.seat.to_u64() {
+            h=combine_key(h,d.id.to_u64()|(d.spells.to_u64()<<32)|(d.price.to_u64()<<40))
+        }
+    }
+    h
+}
+
+priv fn position_key(g:Battle,viewer:u64) ->u64 {
+    let h=combine_key(0xcbf29ce484222325,g.turn)
+    h=combine_key(h,fields(g.first,g.active(),g.winner,g.phase))
+    if g.request.count!=0 { h=queue_key(g,h,viewer) }
+    if viewer==2 { h=combine_key(h,g.random.digest()) }
+    for s in 0..2 { h=player_key(g,h,s,viewer) }
+    h
+}
+
+priv fn state_key(g:Battle) ->u64 { position_key(g,2) }
+
+priv fn public_key(g:Battle,viewer:u64) ->u64 {
+    assert viewer<2
+    position_key(g,viewer)
+}

@@ -1,0 +1,169 @@
+namespace swb
+
+// Only bounded, periodic and once-per-turn listeners make progress visible.
+// Each source in the current rules has at most one such independent counter.
+@inline
+@overflow(wrap)
+priv fn visible_progress(r:Reactions,n:u16) ->u8 {
+    if r.period!=0 { return byte(std.num.min(3,n.to_u64()%r.period.to_u64())) }
+    if r.limit!=0 { return byte(std.num.min(3,n.to_u64())) }
+    0
+}
+
+@inline
+@overflow(wrap)
+priv fn listener_phase(id:u64,zone:u8,progress:u16,last:u8,turn:u64) ->u8 {
+    if last.to_u64()==turn { return 1 }
+    if progress==0 { return 0 }
+    let ix=definition(id).reactions.to_u64()
+    while ix!=0 {
+        let rule=REACTIONS[ix]
+        if rule.zone==zone && (rule.period!=0 || rule.limit!=0) {
+            return visible_progress(rule,progress)
+        }
+        if rule.more==0 { break }
+        ix+=1
+    }
+    0
+}
+
+@inline
+@overflow(wrap)
+priv fn used_count(mask:u8) ->u8 {
+    let m=mask
+    let n:u8=0
+    while m!=0 { m=m&(m-1)
+        n+=1 }
+    n
+}
+
+@overflow(wrap)
+priv fn write_emblem_v4(a:LeaderObject,slot:u64,side:u64,turn:u64,mut out:[u8]) {
+    if side>1 || slot>=5 || out.len()<1792 { return }
+    let def=EMBLEMS[a.definition.to_u64()]
+    let start=def.reactions.to_u64()
+    let active=a.activated.to_u64()==turn || a.used_second.to_u64()==turn
+    let progress=listener_phase(a.cid.to_u64(),ZONE_LEADER_AREA,a.progress,a.activated,turn)
+    let used=(a.random_a | a.random_b)&7
+    let left:u64=255
+    let flags=bit_if(a.countdown==0 && def.countdown==0,2) | bit_if(def.death!=0,8)
+    let k=start
+    while k!=0 {
+        let r=REACTIONS[k]
+        let count=if k==start { a.progress } else { a.second }
+        if r.limit!=0 { left=std.num.min(left,natural(r.limit.to_i64()-count.to_i64())) }
+        if r.period!=0 || r.limit!=0 { progress=visible_progress(r,count) }
+        if r.once!=0 && (if k==start { a.activated } else { a.used_second }).to_u64()==turn { flags=flags|4 }
+        if r.event==EV_TURN_STARTED { flags=flags|16 }
+        if r.event==EV_TURN_ENDED { flags=flags|32 }
+        if r.more==0 { break }
+        k+=1
+    }
+    if active { progress=1 }
+    let tok=token(a.cid.to_u64())
+    let s=5*side+slot
+    let j=432+s*8
+    put16(mut out,j,tok+1)
+    out[j+2]=a.countdown
+    out[j+3]=byte(a.progress.to_u64()+a.second.to_u64())
+    out[j+4]=byte(left)
+    out[j+5]=if a.before!=0 { a.before-1 } else { used_count(a.random_a)+used_count(a.random_b) }
+    out[j+6]=byte(flags|1)
+    out[1642+s]=progress
+    out[1706+s]=used
+}
+
+@overflow(wrap)
+priv fn write_emblem_v3(a:LeaderObject,slot:u64,side:u64,turn:u64,mut out:[u8]) {
+    if side>1 || slot>=5 || out.len()<1024 { return }
+    let def=EMBLEMS[a.definition.to_u64()]
+    let start=def.reactions.to_u64()
+    let active=a.activated.to_u64()==turn || a.used_second.to_u64()==turn
+    let progress=listener_phase(a.cid.to_u64(),ZONE_LEADER_AREA,a.progress,a.activated,turn)
+    let used=(a.random_a | a.random_b)&7
+    let k=start
+    while k!=0 {
+        let r=REACTIONS[k]
+        let count=if k==start { a.progress } else { a.second }
+        if r.period!=0 || r.limit!=0 { progress=visible_progress(r,count) }
+        if r.more==0 { break }
+        k+=1
+    }
+    if active { progress=1 }
+    let tok=token(a.cid.to_u64())
+    let s=5*side+slot
+    let j=832+s*3
+    put16(mut out,j,tok)
+    out[j+2]=a.countdown
+    if used!=0 {
+        out[825+side]=out[825+side] | byte((used.to_u64()>>2)<<(slot+1))
+        progress=used&3
+    }
+    out[827+slot]=out[827+slot] | byte(progress.to_u64()<<(2*side))
+}
+
+@overflow(wrap)
+priv fn leader_slots_v4(p:Player,side:u64,turn:u64,mut out:[u8]) {
+    if p.nleader==0 || side>1 || out.len()<1792 { return }
+    let n:u64=0
+    let m:u64=0
+    let total:u64=0
+    for i in 0..p.nleader {
+        let a=p.leader[i]
+        if a.faith==0 {
+            if m<5 { write_emblem_v4(a,m,side,turn,mut out) }
+            m+=1
+            continue
+        }
+        if n<4 {
+            let slot=4*side+n
+            let j=512+slot*6
+            put16(mut out,j,token(a.cid.to_u64())+1)
+            out[j+2]=byte(a.progress.to_u64())
+            out[j+3]=a.bonus
+            out[j+4]=a.stacks
+            out[j+5]=byte(1 | bit_if(a.stacks!=0,2) | bit_if(a.bonus!=0,4))
+        }
+        n+=1
+        total+=a.progress.to_u64()
+    }
+    out[58+side]=byte(m)
+    out[60+side]=byte(n)
+    out[62+side]=byte(total)
+}
+
+@overflow(wrap)
+priv fn leader_slots_v3(p:Player,side:u64,turn:u64,mut out:[u8]) {
+    if side>1 || out.len()<1024 { return }
+    if (p.won_empty!=0) { out[825+side]=1 }
+    if p.nleader==0 { return }
+    let n:u64=0
+    let m:u64=0
+    let total:u64=0
+    let grants:u64=0
+    for i in 0..p.nleader {
+        let a=p.leader[i]
+        if a.faith==0 {
+            if m<5 { write_emblem_v3(a,m,side,turn,mut out) }
+            m+=1
+            continue
+        }
+        if n<4 {
+            let slot=4*side+n
+            let j=862+slot*3
+            put16(mut out,j,token(a.cid.to_u64()))
+            out[j+2]=byte(a.progress.to_u64())
+        }
+        n+=1
+        grants+=a.bonus.to_u64()+a.stacks.to_u64()
+        total+=a.progress.to_u64()
+    }
+    out[288+side]=byte(std.num.min(7,m))
+    out[290+side]=byte(std.num.min(7,n) | (std.num.min(31,grants)<<3))
+    out[292+side]=byte(total)
+}
+
+priv fn leader_slots(p:Player,side:u64,turn:u64,modern:bool,mut out:[u8]) {
+    if modern { leader_slots_v4(p,side,turn,mut out) }
+    else { leader_slots_v3(p,side,turn,mut out) }
+}

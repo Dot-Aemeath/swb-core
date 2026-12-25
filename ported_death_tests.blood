@@ -1,0 +1,274 @@
+namespace swb
+
+priv const PORT_WILBERT:u64=10264120
+priv const PORT_KNIGHT:u64=90064110
+priv const PORT_TRAP:u64=10911210
+priv const PORT_ASSASSIN:u64=10171140
+
+priv fn port_removal_game(active:u64) ->Battle {
+    let g=fixture_start(active,23,10001110)
+    g.players[0].class_id=6
+    g.players[1].class_id=1
+    g.players[active].turns=1
+    g
+}
+
+priv fn port_settle_damage(mut g:Battle) {
+    finish_damage(mut g)
+    drive(mut g)
+    assert g.flow.pending_death==0
+    if g.request.count==0 {
+        assert g.flow.top==0 && g.flow.written==g.flow.read && g.deferred.size==0
+        for s in 0..2 {
+            for i in 0..g.players[s].count { assert g.players[s].perm[i].leave_cause==0 }
+        }
+    }
+}
+
+priv fn port_summon(mut g:Battle,s:u64,id:u64) ->u32 {
+    let obj=summon_via(mut g,s,definition(id).packed,0,false,0)
+    assert obj!=0
+    port_settle_damage(mut g)
+    obj
+}
+
+priv fn port_destroy(mut g:Battle,obj:u32) {
+    assert port_try_destroy(mut g,obj)
+    port_settle_damage(mut g)
+}
+
+priv fn port_text(mut g:Battle,s:u64,id:u64,trigger:u8) {
+    let f=frame_for(g,s,0,id,trigger)
+    assert f.pc!=0
+    if id>=999000 && id<=999999 { f.id=10001110 }
+    submit(mut g,f)
+    port_settle_damage(mut g)
+}
+
+test "death_consistency::trigger_buff_cannot_revive_a_destroyed_event_source" {
+    for s in 0..2 {
+        for active in 0..2 {
+            let g=port_removal_game(active)
+            port_crest(mut g,s,PORT_WILBERT)
+            drive(mut g)
+            place(mut g,1-s,PORT_TRAP)
+            let f=frame_for(g,s,0,PORT_WILBERT,TR_LAST_WORDS)
+            let op=PROGRAM[f.pc.to_u64()]
+            assert op.kind==OP_SUMMON
+            execute_effect(mut g,f,op,object(REF_LEADER,s,0))
+            port_settle_damage(mut g)
+            assert g.players[s].count==0 && g.players[1-s].count==0
+            assert g.players[s].history.dead==1 && g.players[s].history.casualties[0].source==4
+        }
+    }
+}
+
+priv fn port_knight_batch(crest:bool) {
+    for s in 0..2 {
+        for active in 0..2 {
+            for trap in 0..2 {
+                let g=port_removal_game(active)
+                let source=port_summon(mut g,s,PORT_WILBERT)
+                if crest {
+                    port_crest(mut g,s,PORT_WILBERT)
+                    drive(mut g)
+                }
+                if trap==1 { place(mut g,1-s,PORT_TRAP) }
+                port_destroy(mut g,source)
+                let p=g.players[s]
+                assert p.count==2-trap
+                for i in 0..p.count {
+                    let u=p.board[i]
+                    assert u.id==PORT_KNIGHT
+                    assert u.attack==1+bit_if(crest,1) && u.hp==2+bit_if(crest,2)
+                }
+                assert g.players[1-s].count==0
+                assert shadows(g.players[1-s])==trap && shadows(p)==1+trap
+                assert p.history.dead==1+trap
+                for j in 0..p.history.dead { assert p.history.casualties[j].source==4 }
+            }
+        }
+    }
+}
+
+test "death_consistency::a_trap_cannot_trigger_on_a_later_summon_after_destroying_itself" {
+    port_knight_batch(false)
+}
+
+test "death_consistency::last_words_with_both_listeners_leave_the_second_knight_buffed" {
+    port_knight_batch(true)
+}
+
+test "death_consistency::last_words_respect_the_same_slot_limit_as_the_identical_effects_outside_a_death_batch" {
+    for s in 0..2 {
+        for nested in 0..2 {
+            let g=port_removal_game(1-s)
+            for _ in 0..4 { port_summon(mut g,s,10001110) }
+            let source=if nested==1 { port_summon(mut g,s,PORT_WILBERT) } else { 0 }
+            place(mut g,1-s,PORT_TRAP)
+            if nested==1 { port_destroy(mut g,source) }
+            else { port_text(mut g,s,PORT_WILBERT,TR_LAST_WORDS) }
+            let p=g.players[s]
+            assert p.count==5 && p.board[4].id==PORT_KNIGHT
+            let knights:u64=0
+            for j in 0..p.history.dead {
+                if p.history.casualties[j].token.to_u64()==book_index(PORT_KNIGHT) { knights+=1 }
+            }
+            assert knights==1
+        }
+    }
+}
+
+test "death_consistency::board_wide_buff_in_last_words_cannot_revive_a_trapped_summon" {
+    let g=port_removal_game(1)
+    let id=port_summon(mut g,0,10001110)
+    port_destroy(mut g,id)
+    place(mut g,1,PORT_TRAP)
+    let prison=place(mut g,0,10903210)
+    port_destroy(mut g,prison)
+    assert g.players[0].count==0 && g.players[1].count==0 && g.players[0].history.dead==2
+}
+
+test "death_consistency::a_pending_death_cannot_follow_an_entity_number_into_the_next_game" {
+    let g=port_removal_game(0)
+    let id=port_summon(mut g,0,10001110)
+    let before=g.players[0].board[0].entity
+    assert port_try_destroy(mut g,id)
+    g=port_removal_game(0)
+    assert port_summon(mut g,0,10001110)==id
+    assert g.players[0].board[0].entity==before
+    mark_dead(mut g,0,0,3)
+    port_settle_damage(mut g)
+    assert g.players[0].history.dead==1 && g.players[0].history.casualties[0].source==3
+}
+
+test "death_consistency::a_replaced_death_leaves_no_stale_cause" {
+    let g=port_removal_game(0)
+    let id=port_summon(mut g,0,10001110)
+    assert port_try_destroy(mut g,id)
+    remove_board(mut g,0,0,7)
+    port_settle_damage(mut g)
+    assert g.players[0].history.dead==0 && g.players[0].history.banished==1
+}
+
+test "death_consistency::automaton_assassin_only_grants_bane_when_a_puppet_enters_on_its_owners_turn" {
+    let puppets:[u64;5]=[90071110,90071120,90072130,90074120,90074130]
+    for owner in 0..2 {
+        for active in 0..2 {
+            for cid in puppets {
+                let g=port_removal_game(active)
+                let puppet=port_summon(mut g,owner,cid)
+                g.players[owner].perm[0].no_last=1
+                port_destroy(mut g,puppet)
+                port_summon(mut g,owner,PORT_ASSASSIN)
+                let prison=place(mut g,owner,10903210)
+                port_destroy(mut g,prison)
+                let p=g.players[owner]
+                assert p.count==2 && p.board[1].id==cid
+                assert ((p.board[1].kw&8)!=0)==(owner==active)
+                assert (p.perm[0].activated.to_u64()==g.turn)==(owner==active)
+            }
+        }
+    }
+}
+
+test "death_consistency::listener_limits_belong_to_the_board_object_not_a_reused_graveyard_id" {
+    for s in 0..2 {
+        let g=port_removal_game(s)
+        let assassin=port_summon(mut g,s,PORT_ASSASSIN)
+        for pass in 0..2 {
+            let at=g.players[s].count
+            port_text(mut g,s,10174120,TR_SUPER_EVOLVE)
+            assert g.players[s].count==at+2
+            assert (g.players[s].board[at].kw&8)!=0 && (g.players[s].board[at+1].kw&8)==0
+            if pass==0 {
+                port_destroy(mut g,assassin)
+                port_text(mut g,s,999102,TR_FANFARE)
+                let last=g.players[s].count-1
+                assert g.players[s].board[last].id==PORT_ASSASSIN && at_board(g,s,last)!=assassin
+            }
+        }
+    }
+}
+
+priv fn port_replaces_self(id:u64) ->bool {
+    let pc=entrypoint(id,TR_LAST_WORDS)
+    let key:u8=0
+    while pc!=0 {
+        let op=PROGRAM[pc]
+        if op.kind==OP_SUMMON && BOOK[op.card.to_u64()].packed>>32==id { key=op.key }
+        if op.kind==OP_REMOVE_LAST_WORDS && key!=0 && op.key==key { return true }
+        if op.more==0 { break }
+        pc+=1
+    }
+    false
+}
+
+test "death_consistency::replacements_lose_last_words_before_any_on_entry_kill" {
+    let expected:[u64;5]=[10321120,10862110,10871110,10951120,90051140]
+    let seen:u64=0
+    for j in 1..BOOK.len() {
+        let id=BOOK[j].packed>>32
+        if !port_replaces_self(id) { continue }
+        let member=false
+        for cid in expected { if cid==id { member=true } }
+        assert member
+        seen+=1
+        for owner in 0..2 {
+            let g=port_removal_game(1-owner)
+            let obj=port_summon(mut g,owner,id)
+            place(mut g,1-owner,PORT_TRAP)
+            port_destroy(mut g,obj)
+            assert g.players[0].count==0 && g.players[1].count==0
+            assert g.players[owner].history.dead==2
+        }
+    }
+    assert seen==5
+}
+
+test "death_consistency::nested_death_and_a_choice_resume_once_after_the_outer_last_words" {
+    for s in 0..2 {
+        let g=port_removal_game(s)
+        let colonel=port_summon(mut g,s,10952110)
+        let wilbert=port_summon(mut g,s,PORT_WILBERT)
+        port_summon(mut g,1-s,10001110)
+        g.players[1-s].perm[0].last=port_draw_or_heal()
+        g.players[0].hp=15
+        g.players[1].hp=15
+        let n=g.players[1-s].cards
+        assert port_try_destroy(mut g,colonel) && port_try_destroy(mut g,wilbert)
+        port_settle_damage(mut g)
+        assert g.players[s].hp==17 && g.players[s].count==2
+        assert g.players[1-s].count==0 && g.request.count==2 && decide(g)==1-s
+        for i in 0..2 {
+            let branch=g.clone()
+            assert branch.step(45+i)
+            let p=branch.players[1-s]
+            assert p.cards==n+1-i && p.hp==15+i
+            assert branch.players[s].history.dead+p.history.dead==3
+            assert branch.players[s].count==2 && branch.deferred.size==0
+            assert branch.request.count==0 && branch.flow.top==0 && branch.flow.read==branch.flow.written
+        }
+    }
+}
+
+test "death_consistency::amulet_activation_cannot_buff_a_lethally_hit_listener_back_to_life" {
+    for s in 0..2 {
+        let g=port_removal_game(s)
+        let lethal=port_summon(mut g,s,11031110)
+        let survivor=port_summon(mut g,s,11031110)
+        g.players[s].board[0].hp=1
+        g.players[s].board[1].hp=2
+        let atk=g.players[s].board[1].attack
+        place(mut g,s,10342210)
+        g.players[s].perm[2].countdown=4
+        assert can_activate(g,s,2)
+        activate_amulet(mut g,s,2)
+        port_settle_damage(mut g)
+        assert locate(g,lethal)>=5 && locate(g,survivor)<5
+        let p=g.players[s]
+        assert p.history.dead==1 && p.history.casualties[0].source==3
+        let u=p.board[locate(g,survivor)]
+        assert u.hp==2 && u.attack==atk+1
+    }
+}

@@ -1,0 +1,157 @@
+namespace swb
+
+test "winterfest::11171110_counts_distinct_entered_artifacts_including_departed" {
+    let g=winter_fixture(11171110,1)
+    place(mut g,0,90071150)
+    place(mut g,0,90071140)
+    place(mut g,0,90071150)
+    place(mut g,1,90071160)
+    winter_die(mut g,0,1)
+    assert g.step(1)
+    winter_body(g.players[0],2,11171110,1,3)
+    assert (g.players[0].board[2].kw&4)!=0
+}
+
+test "winterfest::11171120_mystic_in_hand_then_snow_knight_on_evolve" {
+    let g=winter_fixture(11171120,3)
+    assert g.step(1) && g.players[0].cards==1
+    check_slot(g.players[0],0,90071150,3)
+    assert g.step(40)
+    winter_body(g.players[0],1,90001130,1,3)
+    assert (g.players[0].board[1].kw&4)!=0
+}
+
+test "winterfest::11171310_three_artifacts_enter_in_printed_order_and_obey_capacity" {
+    let ids:[u64;3]=[90071160,90071140,90071150]
+    for occupied in 0..6 {
+        let g=winter_fixture(11171310,7)
+        for _ in 0..occupied { place(mut g,0,90021120) }
+        assert g.step(1)
+        let count=std.num.min(5-occupied,3)
+        assert g.players[0].count==occupied+count
+        for i in 0..count { assert g.players[0].board[occupied+i].id==ids[i] }
+    }
+}
+
+test "winterfest::11172110_puppets_gain_ward_but_their_creator_does_not" {
+    let g=winter_fixture(11172110,4)
+    place(mut g,0,90071110)
+    assert g.step(1) && g.players[0].count==3 && g.players[0].cards==1
+    check_slot(g.players[0],0,90071120,1)
+    winter_body(g.players[0],2,90071120,3,3)
+    assert g.step(41)
+    assert (g.players[0].board[0].kw&4)!=0 && (g.players[0].board[2].kw&4)!=0
+    assert (g.players[0].board[1].kw&260)==256
+}
+
+// Japanese and English 11172120 each specify one exact copy.
+test "winterfest::11172120_copies_one_artifact_with_its_shield_without_consuming_it" {
+    let g=winter_fixture(11172120,2)
+    give(mut g,0,90074110)
+    give(mut g,0,90073110)
+    give(mut g,0,90001120)
+    assert g.step(1) && g.players[0].cards==4
+    check_slot(g.players[0],3,90072120,3)
+    assert (g.players[0].held[3].ability&64)!=0 && (g.players[0].board[0].kw&64)==0
+    let target=hand_ref(g.players[0],0,3)
+    assert g.step(106) && g.request.kind==SELECT_HAND && g.request.count==2
+    winter_pick(mut g,target)
+    assert g.players[0].cards==4 && g.players[0].count==2
+    winter_body(g.players[0],1,90072120,1,5)
+    assert (g.players[0].board[1].kw&68)==68
+    assert (g.players[0].held[3].ability&64)!=0
+}
+
+test "winterfest::11172310_three_puppets_and_hand_overflow" {
+    let g=winter_fixture(11172310,2)
+    let full=g.clone()
+    for _ in 0..8 { give(mut full,0,90021110) }
+    assert g.step(1) && g.players[0].cards==3
+    for i in 0..3 { check_slot(g.players[0],i,90071110,0) }
+    assert full.step(1) && full.players[0].cards==9 && tape_count(full,5)==2
+    check_slot(full.players[0],8,90071110,0)
+}
+
+test "winterfest::11173110_higher_enhance_keeps_lower_evolve_and_zero_expires" {
+    let pp:[u64;4]=[2,4,9,10]
+    for n in pp {
+        let g=winter_fixture(11173110,n)
+        g.players[0].left=3
+        g.deck[0]=definition(11161110).packed
+        g.deck[1]=definition(11111120).packed
+        g.deck[2]=definition(11142310).packed
+        use_card(mut g,11173110,n>=4)
+        assert g.players[0].board[0].evolved==bit8((n>=4)) && g.players[0].ep==2
+        assert (g.players[0].board[0].kw&4)!=0
+        if n==10 {
+            assert g.players[0].cards==1 && g.players[0].left==2 && g.players[0].mana==0
+            check_slot(g.players[0],0,11111120,0)
+            assert g.mask().contains(1) && g.step(0)
+            check_slot(g.players[0],0,11111120,9)
+        } else {
+            assert g.players[0].cards==0 && g.players[0].left==3
+            assert g.players[0].mana==if n==2 { 0 } else { n-4 }
+        }
+    }
+}
+
+test "winterfest::11173110_highest_current_follower_cost_ignores_spells" {
+    let g=winter_fixture(11173110,10)
+    g.players[0].left=3
+    g.deck[0]=definition(11111120).packed-5
+    g.deck[1]=definition(11161110).packed
+    g.deck[2]=definition(11142310).packed
+    assert g.step(79)
+    check_slot(g.players[0],0,11161110,0)
+    assert g.step(0)
+    check_slot(g.players[0],0,11161110,8)
+    let other=winter_fixture(11173110,10)
+    other.players[0].left=1
+    other.deck[0]=definition(11142310).packed
+    assert other.step(79) && other.players[0].left==1 && other.players[0].cards==0
+}
+
+// The official FAQ for 11173310 confirms that equal health does nothing.
+test "winterfest::11173310_strict_health_comparison_including_equality" {
+    for hp in 9..12 {
+        let g=winter_fixture(11173310,2)
+        g.players[0].hp=hp
+        g.players[1].hp=10
+        assert g.step(1)
+        assert g.players[0].hp==if hp==9 { 12 } else { hp }
+        assert g.players[1].hp==if hp==11 { 8 } else { 10 }
+        assert tape_count(g,16)==bit_if(hp<10,1)
+        assert tape_count(g,18)==bit_if(hp>10,1)
+    }
+}
+
+test "winterfest::11174110_new_crest_sees_both_summons_and_bane_survives_play" {
+    let g=winter_fixture(11174110,10)
+    assert g.step(1) && g.players[0].count==3 && g.players[0].emblems==1
+    winter_body(g.players[0],1,90074120,1,6)
+    winter_body(g.players[0],2,90074130,6,1)
+    assert (g.players[0].board[0].kw&13)==0
+    for i in 1..3 { assert (g.players[0].board[i].kw&5)==5 }
+    assert g.mask().contains(16) && g.mask().contains(22)
+    assert g.step(106) && g.players[0].cards==2
+    check_slot(g.players[0],0,90071120,1)
+    check_slot(g.players[0],1,90071110,0)
+    assert g.step(1) && g.step(1)
+    for i in 3..5 { assert (g.players[0].board[i].kw&13)==13 }
+}
+
+test "winterfest::11174120_discards_then_clears_enemy_followers_and_returns_on_death" {
+    let g=winter_fixture(11174120,10)
+    give(mut g,0,90001120)
+    give(mut g,0,11101310)
+    place(mut g,1,10002120)
+    place(mut g,1,90064220)
+    place(mut g,1,90021120)
+    assert g.step(1) && g.players[0].cards==0 && tape_count(g,34)==2
+    assert (g.players[0].board[0].kw&256)!=0 && g.step(0)
+    assert g.players[1].count==1 && (g.players[1].perm[0].amulet!=0)
+    let before=at_board(g,0,0)
+    winter_die(mut g,0,0)
+    assert at_board(g,0,0)!=before && g.players[0].count==1
+    winter_body(g.players[0],0,11174120,15,15)
+}

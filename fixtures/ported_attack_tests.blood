@@ -1,0 +1,117 @@
+namespace swb
+
+// Sylvia's real two-way choice pauses the synthetic attack trigger.
+// The transformed branches retain the public entity, never its incarnation.
+priv fn port_attack_crest(mut g:Battle,code:u8) {
+    manage_emblem(mut g,Frame {seat:0,id:10173120},Instruction {kind:OP_GAIN_EMBLEM,emblem:code},0)
+}
+
+priv fn port_attack_base(class_id:u64) ->Battle {
+    let g=scenario(0,0)
+    g.turn=15
+    g.players[0].hp=15
+    g.players[0].class_id=class_id
+    g.players[0].turns=8
+    g.players[0].left=2
+    g.players[1].turns=7
+    g.players[1].left=3
+    for i in 0..2 { g.deck[i]=definition(10001110).packed }
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    g
+}
+
+priv fn port_attack_body(mut g:Battle,s:u64,id:u64,attack:u64,life:u64) {
+    let index=g.players[s].count
+    place(mut g,s,id)
+    g.players[s].board[index].attack=attack
+    g.players[s].board[index].max_hp=life
+    g.players[s].board[index].hp=life
+}
+
+test "attack_continuations::destroyed_target_with_a_choice_still_costs_one_attack" {
+    let cards:[u64;3]=[10154120,10223110,10654110]
+    for id in cards {
+        let remaining:u8=if id==10154120 { 2 } else { 0 }
+        for variant in 0..2 {
+            let g=port_attack_base(5)
+            g.players[1].hp=15
+            g.players[1].left=8
+            build_bag(mut g,1)
+            port_attack_body(mut g,0,id,5,5)
+            port_attack_body(mut g,1,10001110,2,1)
+            g.players[1].board[0].max_hp=2
+            if variant==1 { port_attack_crest(mut g,TEST_AUDIT_ATTACK_MODE) }
+            assert g.step(11)
+            if variant==1 {
+                assert g.request.count>0 && decide(g)==0 && port_waiting(g,JOB_ATTACK,0)
+                assert g.step(46)
+                assert g.players[0].hp==19
+            }
+            assert g.players[1].count==0 && g.flow.top==0 && g.request.count==0
+            assert g.players[0].board[0].remaining==remaining
+            assert g.players[0].board[0].hp==5
+            assert g.players[0].attacks==1
+            assert g.mask().contains(10)==(remaining!=0)
+        }
+    }
+}
+
+test "attack_continuations::suspended_combat_does_not_use_either_transformed_replacement" {
+    for s in 0..2 {
+        let g=port_attack_base(3)
+        g.players[0].hp=20
+        g.players[1].class_id=3
+        for j in 0..2 { port_attack_body(mut g,j,10001110,2,3) }
+        let entity=g.players[s].board[0].entity
+        let serial=g.players[s].board[0].serial
+        let crest=if s==0 { TEST_AUDIT_ATTACK_EVENT_SOURCE } else { TEST_AUDIT_ATTACK_ATTACK_TARGET }
+        port_attack_crest(mut g,crest)
+        assert g.step(11)
+        assert g.request.count>0 && port_waiting(g,JOB_ATTACK,0)
+        assert g.step(46)
+        let changed=g.players[s].board[0]
+        assert changed.id==90061130 && changed.entity==entity && changed.serial!=serial
+        assert changed.hp==4 && g.players[1-s].board[0].hp==3
+        assert g.players[0].board[0].remaining==byte(1-s)
+    }
+}
+
+priv fn port_attack_fork(base:Battle,action:u64) ->Battle {
+    let g=base.clone()
+    assert g.step(action)
+    assert g.request.count>0 && port_waiting(g,JOB_ATTACK,0)
+    g
+}
+
+test "attack_continuations::two_combat_targets_cannot_share_a_cached_choice" {
+    let root=port_attack_base(7)
+    root.players[1].class_id=3
+    port_attack_body(mut root,0,10001110,2,3)
+    port_attack_body(mut root,0,10001110,2,1)
+    port_attack_body(mut root,1,10001110,1,1)
+    port_attack_body(mut root,1,10001110,4,3)
+    port_attack_crest(mut root,TEST_AUDIT_ATTACK_MODE)
+    let first=port_attack_fork(root,11)
+    let second=port_attack_fork(root,12)
+    let other=port_attack_fork(root,17)
+    let mask=first.mask()
+    assert second.mask().lo==mask.lo && second.mask().hi==mask.hi
+    assert other.mask().lo==mask.lo && other.mask().hi==mask.hi
+    assert first.strike.defender!=second.strike.defender
+    assert first.strike.attacker!=other.strike.attacker
+    let public=projection(first)
+    assert public.strike.defender!=projection(second).strike.defender
+    assert public.strike.attacker!=projection(other).strike.attacker
+    assert state_key(first)!=state_key(second) && state_key(first)!=state_key(other)
+    for s in 0..2 {
+        let key=public_key(first,s)
+        assert key!=public_key(second,s) && key!=public_key(other,s)
+    }
+    assert first.step(46) && first.flow.top==0
+    assert second.step(46) && second.flow.top==0
+    assert other.step(46) && other.flow.top==0
+    assert first.players[0].count==2 && first.players[1].count==1
+    assert second.players[0].count==1 && second.players[1].count==2
+    assert other.players[0].count==1 && other.players[1].count==1
+}

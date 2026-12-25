@@ -1,0 +1,35 @@
+namespace swb
+
+// Printed and granted keywords remain observable after a shield charge or
+// ambush is spent. Only the live bits in kw affect legal targets and combat.
+priv fn keyword(mut u: Unit, bit: u64) {
+    u.given=u.given | bit.to_u16()
+    if bit==64 && (u.kw&64)!=0 { u.spare+=1 }
+    if bit==1 {
+        u.ready=bit8((u.spent==0))
+        u.rush=0
+    }
+    if bit==2 {
+        let storm=(u.kw&1)!=0
+        if (u.spent!=0) { u.rush=bit8(u.entered!=0 && !storm) }
+        else {
+            u.rush=bit8(((u.ready==0) || (u.rush!=0)) && !storm)
+            u.ready=1
+        }
+    }
+    u.kw=u.kw|bit
+}
+
+priv fn absorb(mut u: Unit) {
+    if u.spare>0 { u.spare-=1 } else { u.kw-=64 }
+}
+
+
+
+// Re-evaluate entry sickness after every keyword expiry boundary. An
+// already-evolved exact copy can gain Rush here without another evolution.
+priv fn synchronize_mobility(mut u:Unit) {
+    u.rush=bit8((u.kw&1)==0 && ((u.kw&2)!=0 || (u.evolved!=0) || (u.super!=0)))
+    u.ready=bit8(u.remaining!=0 && ((u.rush!=0) || (u.kw&1)!=0))
+    u.spent=bit8(u.remaining==0)
+}

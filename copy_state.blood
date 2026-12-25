@@ -1,0 +1,487 @@
+namespace swb
+
+// One reference per visible origin. The packed stream holds only physical
+// source possibilities. The selected index, source entity ids, and modifier
+// allocation order are deliberately absent. Plain candidates occupy one word.
+@repr(C)
+priv struct CopyPool {
+    data:[u16;1152]=[0;1152]
+    used:u16=0
+    begin:[u16;10]=[0;10]
+    count:[u8;10]=[0;10]
+    incomplete:u16=0
+    price_unknown:u16=0
+    left:[u64;9]=[0;9]
+    right:[u64;9]=[0;9]
+    group:[u8;9]=[0;9]
+    exits:u8=0
+}
+
+@derive(Copy)
+priv struct CopyFace {
+    token:u16=0
+    spells:u8=0
+    evolutions:u8=0
+    state:CardState=CardState {}
+}
+
+priv fn copy_word(mut store:CopyPool,x:u16) {
+    store.data[store.used.to_u64()]=x
+    store.used+=1
+}
+
+priv fn copy_at(store:CopyPool,mut at:u64) ->u16 {
+    let x=store.data[at]
+    at+=1
+    x
+}
+
+priv fn copy_number(store:CopyPool,mut at:u64) ->i16 {
+    (copy_at(store,mut at).to_i64()-32768).to_i16()
+}
+
+priv fn copy_flags(c:CopyFace) ->u64 {
+    let h=c.state
+    bit_if(h.cost!=0,1) | bit_if(h.atk!=0 || h.hp!=0,2) |
+        bit_if(c.spells!=0 || c.evolutions!=0,4) | bit_if(h.gauge!=0 || h.flags!=0,8) |
+        bit_if(h.ability!=0,16) | bit_if(h.retired_keywords!=0 || h.restore_keywords!=0,32) |
+        bit_if(h.reset_at!=0,64) | bit_if(h.fusion!=0 || h.fused_at!=0,128) |
+        bit_if(h.last!=0 || h.extra_last!=0,256) | bit_if(h.expires_now!=0 || h.expires_later!=0,512) |
+        bit_if(h.buff_now!=0 || h.life_now!=0,1024) | bit_if(h.buff_later!=0 || h.life_later!=0,2048)
+}
+
+priv fn pack_face(mut store:CopyPool,k:u64,c:CopyFace) {
+    let flags=copy_flags(c)
+    let head=store.used.to_u64()
+    // A failed evidence allocation invalidates this group for sampling.
+    // Never replace missing public evidence with the true physical draw.
+    if head+1>store.data.len() || (flags!=0 && head+23>store.data.len()) {
+        store.incomplete=store.incomplete|copy_bit(k)
+        return
+    }
+    store.count[k]+=1
+    if flags==0 { copy_word(mut store,c.token)
+        return }
+    copy_word(mut store,c.token|32768)
+    copy_word(mut store,flags.to_u16())
+    let h=c.state
+    if (flags&1)!=0 { copy_word(mut store,biased(h.cost).to_u16()) }
+    if (flags&2)!=0 { copy_word(mut store,biased(h.atk).to_u16())
+        copy_word(mut store,biased(h.hp).to_u16()) }
+    if (flags&4)!=0 { copy_word(mut store,c.spells.to_u16()|(c.evolutions.to_u16()<<8)) }
+    if (flags&8)!=0 { copy_word(mut store,h.gauge.to_u16()|(h.flags.to_u16()<<8)) }
+    if (flags&16)!=0 { copy_word(mut store,h.ability) }
+    if (flags&32)!=0 { copy_word(mut store,h.retired_keywords)
+        copy_word(mut store,h.restore_keywords) }
+    if (flags&64)!=0 { copy_word(mut store,h.reset_at.to_u16())
+        copy_word(mut store,biased(h.baseline).to_u16()) }
+    if (flags&128)!=0 { copy_word(mut store,h.fusion)
+        copy_word(mut store,h.fused_at.to_u16()) }
+    if (flags&256)!=0 { copy_word(mut store,h.last)
+        copy_word(mut store,h.extra_last) }
+    if (flags&512)!=0 { copy_word(mut store,h.expires_now)
+        copy_word(mut store,h.expires_later) }
+    if (flags&1024)!=0 { copy_word(mut store,biased(h.buff_now).to_u16())
+        copy_word(mut store,biased(h.life_now).to_u16()) }
+    if (flags&2048)!=0 { copy_word(mut store,biased(h.buff_later).to_u16())
+        copy_word(mut store,biased(h.life_later).to_u16()) }
+}
+
+priv fn unpack_face(store:CopyPool,mut at:u64) ->CopyFace {
+    let x=copy_at(store,mut at)
+    let c=CopyFace {token:x&32767}
+    if (x&32768)==0 { return c }
+    let flags=copy_at(store,mut at)
+    if (flags&1)!=0 { c.state.cost=copy_number(store,mut at) }
+    if (flags&2)!=0 { c.state.atk=copy_number(store,mut at)
+        c.state.hp=copy_number(store,mut at) }
+    if (flags&4)!=0 {
+        let pair=copy_at(store,mut at)
+        c.spells=(pair&255).to_u8()
+        c.evolutions=(pair>>8).to_u8()
+    }
+    if (flags&8)!=0 {
+        let pair=copy_at(store,mut at)
+        c.state.gauge=(pair&255).to_u8()
+        c.state.flags=(pair>>8).to_u8()
+    }
+    if (flags&16)!=0 { c.state.ability=copy_at(store,mut at) }
+    if (flags&32)!=0 { c.state.retired_keywords=copy_at(store,mut at)
+        c.state.restore_keywords=copy_at(store,mut at) }
+    if (flags&64)!=0 { c.state.reset_at=copy_at(store,mut at).to_u8()
+        c.state.baseline=copy_number(store,mut at) }
+    if (flags&128)!=0 { c.state.fusion=copy_at(store,mut at)
+        c.state.fused_at=copy_at(store,mut at).to_u8() }
+    if (flags&256)!=0 { c.state.last=copy_at(store,mut at)
+        c.state.extra_last=copy_at(store,mut at) }
+    if (flags&512)!=0 { c.state.expires_now=copy_at(store,mut at)
+        c.state.expires_later=copy_at(store,mut at) }
+    if (flags&1024)!=0 { c.state.buff_now=copy_number(store,mut at)
+        c.state.life_now=copy_number(store,mut at) }
+    if (flags&2048)!=0 { c.state.buff_later=copy_number(store,mut at)
+        c.state.life_later=copy_number(store,mut at) }
+    c
+}
+
+priv fn copy_price(c:CopyFace) ->u64 {
+    let info=BOOK[c.token.to_u64()]
+    let reduction=if (info.traits&PASS_SPELLBOOST_COST_REDUCTION)!=0 { c.spells.to_i64() } else { 0 }
+    natural((info.packed&127).to_i64()+c.state.cost.to_i64()-reduction)
+}
+
+priv fn copy_group_active(p:Player,k:u64) ->bool {
+    for i in 0..p.cards {
+        if p.held[i].copy_group.to_u64()==k { return true }
+    }
+    false
+}
+
+priv fn copy_bit(k:u64) ->u16 {
+    let x:u64=1<<k
+    x.to_u16()
+}
+
+priv fn copy_groups(p:Player,except:u64) ->CopyPool {
+    let out=CopyPool {}
+    for k in 1..10 {
+        if k==except || !copy_group_active(p,k) { continue }
+        let bit=copy_bit(k)
+        out.price_unknown=out.price_unknown|(p.copy_pool.price_unknown&bit)
+        out.incomplete=out.incomplete|(p.copy_pool.incomplete&bit)
+        out.begin[k]=out.used
+        let at=p.copy_pool.begin[k].to_u64()
+        for _ in 0..p.copy_pool.count[k].to_u64() {
+            let c=unpack_face(p.copy_pool,mut at)
+            pack_face(mut out,k,c)
+        }
+        for j in 0..p.copy_pool.exits.to_u64() {
+            if p.copy_pool.group[j].to_u64()!=k { continue }
+            let n=out.exits.to_u64()
+            out.group[n]=byte(k)
+            out.left[n]=p.copy_pool.left[j]
+            out.right[n]=p.copy_pool.right[j]
+            out.exits+=1
+        }
+    }
+    out
+}
+
+// An ambiguous exit of a known plain grant can leave either the grant or
+// one of the modified copies. Do not assume which of those cards was spent.
+priv fn merge_plain_candidate(mut p:Player,index:u64,tok:u64) {
+    let k=p.held[index].copy_group.to_u64()
+    if k==0 || p.copy_pool.count[k]==0 { return }
+    let at=p.copy_pool.begin[k].to_u64()
+    let found=false
+    for _ in 0..p.copy_pool.count[k].to_u64() {
+        let c=unpack_face(p.copy_pool,mut at)
+        if c.token.to_u64()!=tok { continue }
+        if copy_flags(c)==0 { return }
+        found=true
+    }
+    if !found { return }
+    let out=copy_groups(p,k)
+    out.begin[k]=out.used
+    at=p.copy_pool.begin[k].to_u64()
+    for _ in 0..p.copy_pool.count[k].to_u64() {
+        let c=unpack_face(p.copy_pool,mut at)
+        pack_face(mut out,k,c)
+    }
+    pack_face(mut out,k,CopyFace {token:tok.to_u16()})
+    p.copy_pool=out
+}
+
+// A revealed name can correspond to several physical candidates. Record
+// the entire compatible set. A later known price can narrow the matching.
+priv fn record_copy_exit(mut p:Player,i:u64,tok:u64,paid:u8) {
+    let h=p.held[i]
+    let k=h.copy_group.to_u64()
+    if k==0 || h.copy_kind!=2 || (p.shown[i]!=0) || !only_copy_group(p,i) { return }
+    let n=p.copy_pool.exits.to_u64()
+    if n>=9 || p.copy_pool.count[k]==0 { return }
+    let at=p.copy_pool.begin[k].to_u64()
+    let low:u64=0
+    let high:u64=0
+    for j in 0..p.copy_pool.count[k].to_u64() {
+        let c=unpack_face(p.copy_pool,mut at)
+        if c.token.to_u64()!=tok { continue }
+        if paid!=255 && (p.copy_pool.price_unknown&copy_bit(k))==0 && copy_price(c)!=paid.to_u64() { continue }
+        if j<64 { low=low|(1<<j) }
+        else { high=high|(1<<(j-64)) }
+    }
+    if low==0 && high==0 { return }
+    p.copy_pool.left[n]=low
+    p.copy_pool.right[n]=high
+    p.copy_pool.group[n]=byte(k)
+    p.copy_pool.exits+=1
+}
+
+// Expire temporary stats, keywords and timed cost changes inside every active
+// candidate pool at turn end, matching Rust CopySource::expire_candidates.
+priv fn expire_copy_pool(mut p:Player,turn:u64) {
+    if p.copy_pool.used==0 { return }
+    let out=CopyPool {}
+    for k in 1..10 {
+        if !copy_group_active(p,k) { continue }
+        let bit=copy_bit(k)
+        out.price_unknown=out.price_unknown|(p.copy_pool.price_unknown&bit)
+        out.incomplete=out.incomplete|(p.copy_pool.incomplete&bit)
+        out.begin[k]=out.used
+        let at=p.copy_pool.begin[k].to_u64()
+        for _ in 0..p.copy_pool.count[k].to_u64() {
+            let c=unpack_face(p.copy_pool,mut at)
+            if has_held_duration(c.state) { expire_held(mut c.state) }
+            if c.state.reset_at!=0 && c.state.reset_at.to_u64()==turn {
+                c.state.reset_at=0
+                c.state.cost=c.state.baseline
+                c.state.flags=c.state.flags&247
+            }
+            pack_face(mut out,k,c)
+        }
+        for j in 0..p.copy_pool.exits.to_u64() {
+            if p.copy_pool.group[j].to_u64()!=k { continue }
+            let n=out.exits.to_u64()
+            out.group[n]=byte(k)
+            out.left[n]=p.copy_pool.left[j]
+            out.right[n]=p.copy_pool.right[j]
+            out.exits+=1
+        }
+    }
+    p.copy_pool=out
+}
+
+priv fn boost_copy_face(mut c:CopyFace,n:u64) {
+    let info=BOOK[c.token.to_u64()]
+    let id=info.packed>>32
+    if spellboost_rate(id)==0 { return }
+    c.spells=byte(c.spells.to_u64()+n)
+    let ridx=info.reactions.to_u64()
+    while ridx!=0 {
+        let r=REACTIONS[ridx]
+        if r.event==EV_SPELLBOOSTED && r.zone==ZONE_HAND && r.once==0 && r.limit==0 && r.period==0 && r.body!=0 {
+            let op=PROGRAM[r.body.to_u64()]
+            if r.condition==0 && op.kind==OP_BUFF_HAND_CARD && op.target==T_SELF && op.condition==0 &&
+                op.amount_expr==0 && op.extra_expr==0 && op.duration==0 && info.category==CARD_FOLLOWER {
+                c.state.atk+=(op.amount.to_i64()*n.to_i64()).to_i16()
+                c.state.hp+=(op.extra.to_i64()*n.to_i64()).to_i16()
+            } else if r.condition!=0 && op.kind==OP_TRANSFORM && op.target==T_EVENT_SOURCE && op.card!=0 &&
+                op.condition==0 && op.mode==0 {
+                let expr=EXPRESSIONS[r.condition.to_u64()]
+                if expr.kind==X_SOURCE_SPELLBOOST_COUNT_AT_LEAST && c.spells.to_i64()>=expr.value.to_i64() {
+                    c=CopyFace {token:op.card}
+                    return
+                }
+            }
+        }
+        if r.more==0 { break }
+        ridx+=1
+    }
+}
+
+priv fn boost_copy_pool(mut p:Player,k:u64,n:u64) {
+    if k==0 || n==0 || p.copy_pool.count[k]==0 { return }
+    let out=copy_groups(p,k)
+    let bit=copy_bit(k)
+    out.price_unknown=out.price_unknown|(p.copy_pool.price_unknown&bit)
+    out.incomplete=out.incomplete|(p.copy_pool.incomplete&bit)
+    out.begin[k]=out.used
+    let at=p.copy_pool.begin[k].to_u64()
+    for _ in 0..p.copy_pool.count[k].to_u64() {
+        let c=unpack_face(p.copy_pool,mut at)
+        boost_copy_face(mut c,n)
+        pack_face(mut out,k,c)
+    }
+    for j in 0..p.copy_pool.exits.to_u64() {
+        if p.copy_pool.group[j].to_u64()!=k { continue }
+        let m=out.exits.to_u64()
+        out.group[m]=byte(k)
+        out.left[m]=p.copy_pool.left[j]
+        out.right[m]=p.copy_pool.right[j]
+        out.exits+=1
+    }
+    p.copy_pool=out
+}
+
+priv fn fold_copy_pool_price(mut p:Player,k:u64,perm_delta:i64,timed_delta:i64,turn:u64) {
+    if k==0 || (perm_delta==0 && timed_delta==0) || p.copy_pool.count[k]==0 { return }
+    let out=copy_groups(p,k)
+    let bit=copy_bit(k)
+    out.price_unknown=out.price_unknown|(p.copy_pool.price_unknown&bit)
+    out.incomplete=out.incomplete|(p.copy_pool.incomplete&bit)
+    out.begin[k]=out.used
+    let at=p.copy_pool.begin[k].to_u64()
+    for _ in 0..p.copy_pool.count[k].to_u64() {
+        let c=unpack_face(p.copy_pool,mut at)
+        fold_copy_face_pub(mut c,perm_delta,timed_delta,turn,0,0,0)
+        pack_face(mut out,k,c)
+    }
+    for j in 0..p.copy_pool.exits.to_u64() {
+        if p.copy_pool.group[j].to_u64()!=k { continue }
+        let m=out.exits.to_u64()
+        out.group[m]=byte(k)
+        out.left[m]=p.copy_pool.left[j]
+        out.right[m]=p.copy_pool.right[j]
+        out.exits+=1
+    }
+    p.copy_pool=out
+}
+
+priv fn fold_copy_face_pub(mut c:CopyFace,perm_delta:i64,timed_delta:i64,reset:u64,pub_atk:i16,pub_hp:i16,pub_evo:u8) {
+    if perm_delta!=0 {
+        c.state.cost+=perm_delta.to_i16()
+        if c.state.reset_at!=0 { c.state.baseline+=perm_delta.to_i16() }
+        c.state.flags=c.state.flags|4
+    }
+    if timed_delta!=0 {
+        if c.state.reset_at==0 {
+            c.state.baseline=c.state.cost
+            c.state.reset_at=byte(reset)
+        }
+        c.state.cost+=timed_delta.to_i16()
+        c.state.flags=c.state.flags|8
+    }
+    if (pub_atk!=0 || pub_hp!=0) && BOOK[c.token.to_u64()].category==CARD_FOLLOWER {
+        alter_hand_stats(mut c.state,pub_atk.to_i64(),pub_hp.to_i64(),0)
+    }
+    if pub_evo!=0 {
+        c.state.gauge=byte(c.state.gauge.to_u64()+pub_evo.to_u64())
+    }
+}
+
+priv fn apply_copy_hand_op(mut c:CopyFace,op:Instruction,turn:u64) {
+    let info=BOOK[c.token.to_u64()]
+    let k=op.kind
+    if k==OP_CHANGE_COST && op.mode!=0 {
+        alter_price(mut c.state,(info.packed&127).to_i64(),op,op.amount.to_i64(),turn)
+    } else if (k==OP_BUFF_HAND_CARD || k==OP_SWAP_STATS) && info.category==CARD_FOLLOWER {
+        if k==OP_SWAP_STATS {
+            let atk=((info.packed>>14)&127).to_i64()+c.state.atk.to_i64()
+            let life=((info.packed>>7)&127).to_i64()+c.state.hp.to_i64()
+            let da=std.num.max(life,1)-atk
+            let dh=std.num.max(atk,0)-life
+            alter_hand_stats(mut c.state,da,dh,op.duration)
+        } else {
+            alter_hand_stats(mut c.state,op.amount.to_i64(),op.extra.to_i64(),op.duration)
+        }
+    } else if k==OP_ADD_KEYWORD && info.category==CARD_FOLLOWER && op.duration==0 {
+        alter_hand_keyword(mut c.state,info,op)
+    }
+}
+
+priv fn public_copy_condition(code:u16) ->bool {
+    if code==0 { return true }
+    let e=EXPRESSIONS[code.to_u64()]
+    if e.kind==X_AND { return public_copy_condition(e.left) && public_copy_condition(e.right) }
+    e.kind==X_CONTROLLER_HEALTH_AT_MOST || e.kind==X_CONTROLLER_COMBO_AT_LEAST
+}
+
+@cold
+priv fn mark_copy_price_unknown(mut p:Player,filter:u16) {
+    for k in 1..10 {
+        if p.copy_pool.count[k]==0 || !copy_group_active(p,k) { continue }
+        let at=p.copy_pool.begin[k].to_u64()
+        for _ in 0..p.copy_pool.count[k].to_u64() {
+            let c=unpack_face(p.copy_pool,mut at)
+            if filter==0 || match_entry(filter,BOOK[c.token.to_u64()].packed) {
+                p.copy_pool.price_unknown=p.copy_pool.price_unknown|copy_bit(k)
+                break
+            }
+        }
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn record_copy_filter(mut g:Battle,f:Frame,op:Instruction,owner:u64) {
+    if op.amount_expr!=0 || op.extra_expr!=0 || !public_condition(g,f,op) { return }
+    let flt=FILTERS[op.filter.to_u64()]
+    if flt.lower!=0 || flt.upper!=0 || flt.costs!=0 { return }
+    let done:u16=0
+    for j in 0..g.players[owner].cards {
+        let h=g.players[owner].held[j]
+        if h.copy_kind==0 || h.copy_group==0 { continue }
+        let k=h.copy_group.to_u64()
+        if g.players[owner].copy_pool.count[k]==0 { continue }
+        let perm_delta=h.known_more.to_i64()-h.known_less.to_i64()
+        let timed_delta=h.timed_more.to_i64()-h.timed_less.to_i64()
+        let reset=if h.reset_at!=0 { h.reset_at.to_u64() } else { g.turn }
+        let pub_atk=h.public_atk
+        let pub_hp=h.public_hp
+        let pub_evo=h.public_evo
+        fold_copy_price(mut h)
+        h.public_atk=0
+        h.public_hp=0
+        h.public_evo=0
+        g.players[owner].held[j]=h
+        let bit=copy_bit(k)
+        if (done&bit)!=0 { continue }
+        done=done|bit
+        let out=copy_groups(g.players[owner],k)
+        out.price_unknown=out.price_unknown|(g.players[owner].copy_pool.price_unknown&bit)
+        out.incomplete=out.incomplete|(g.players[owner].copy_pool.incomplete&bit)
+        out.begin[k]=out.used
+        let at=g.players[owner].copy_pool.begin[k].to_u64()
+        for _ in 0..g.players[owner].copy_pool.count[k].to_u64() {
+            let c=unpack_face(g.players[owner].copy_pool,mut at)
+            fold_copy_face_pub(mut c,perm_delta,timed_delta,reset,pub_atk,pub_hp,pub_evo)
+            if match_entry(op.filter,BOOK[c.token.to_u64()].packed) {
+                apply_copy_hand_op(mut c,op,g.turn)
+            }
+            pack_face(mut out,k,c)
+        }
+        for ex in 0..g.players[owner].copy_pool.exits.to_u64() {
+            if g.players[owner].copy_pool.group[ex].to_u64()!=k { continue }
+            let m=out.exits.to_u64()
+            out.group[m]=byte(k)
+            out.left[m]=g.players[owner].copy_pool.left[ex]
+            out.right[m]=g.players[owner].copy_pool.right[ex]
+            out.exits+=1
+        }
+        g.players[owner].copy_pool=out
+    }
+}
+
+priv fn copy_face_has_listener(g:Battle,ev:Notice,s:u64,active:u64,source:u32,cf:Frame,tok:u16) ->bool {
+    let ridx=BOOK[tok.to_u64()].reactions.to_u64()
+    while ridx!=0 {
+        let r=REACTIONS[ridx]
+        if r.zone==ZONE_HAND && r.once==0 && r.limit==0 && r.period==0 && r.body!=0 &&
+            scope_matches(r,ev,s,active,source) && passes_event(g,ev,r.filter) &&
+            public_copy_condition(r.condition) && condition(g,cf,r.condition,0) {
+            let pc=r.body.to_u64()
+            while pc!=0 {
+                let op=PROGRAM[pc]
+                if op.target==T_SELF && op.condition==0 && op.amount_expr==0 && op.extra_expr==0 {
+                    return true
+                }
+                if op.more==0 { break }
+                pc+=1
+            }
+        }
+        if r.more==0 { break }
+        ridx+=1
+    }
+    false
+}
+
+priv fn apply_copy_face_listeners(g:Battle,ev:Notice,s:u64,active:u64,source:u32,cf:Frame,mut c:CopyFace) {
+    let ridx=BOOK[c.token.to_u64()].reactions.to_u64()
+    while ridx!=0 {
+        let r=REACTIONS[ridx]
+        if r.zone==ZONE_HAND && r.once==0 && r.limit==0 && r.period==0 && r.body!=0 &&
+            scope_matches(r,ev,s,active,source) && passes_event(g,ev,r.filter) &&
+            public_copy_condition(r.condition) && condition(g,cf,r.condition,0) {
+            let pc=r.body.to_u64()
+            while pc!=0 {
+                let op=PROGRAM[pc]
+                if op.target==T_SELF && op.condition==0 && op.amount_expr==0 && op.extra_expr==0 {
+                    apply_copy_hand_op(mut c,op,g.turn)
+                }
+                if op.more==0 { break }
+                pc+=1
+            }
+        }
+        if r.more==0 { break }
+        ridx+=1
+    }
+}

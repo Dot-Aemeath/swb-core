@@ -1,0 +1,237 @@
+namespace swb
+
+priv fn obs_zero(data:[u8]) ->bool {
+    for value in data { if value!=0 { return false } }
+    true
+}
+
+priv fn obs_legacy(g:Battle,s:u64) ->[u8;1024] {
+    let data:[u8;1024]=[0;1024]
+    assert checked_observation(g,s.to_i64(),3,mut data)
+    data
+}
+
+priv fn obs_modern(g:Battle,s:u64) ->[u8;1792] {
+    let data:[u8;1792]=[0;1792]
+    assert checked_observation(g,s.to_i64(),4,mut data)
+    data
+}
+
+priv fn obs_opening(seed:u64,card:u64,mulligan:bool) ->Battle {
+    let decks:[u64;80]=[definition(10002120).packed;80]
+    for j in 0..40 { decks[j]=definition(card).packed }
+    let lane=fixed_first(SeedTable.new(),decks,seed,3,1,0)
+    if !mulligan { assert advance(mut lane,45) && advance(mut lane,45) }
+    lane.state
+}
+
+priv fn obs_clear_hand(mut p:Player) {
+    p.cards=0
+    p.hand_watch=0
+    p.hand=[0;9]
+    p.held=[CardState {};9]
+    p.boosts=[0;9]
+    p.spells=[0;9]
+    p.created=[0;9]
+    p.shown=[0;9]
+}
+
+test "obs_visibility::mulligan_choice_hidden_from_non_decider" {
+    let a=obs_opening(7,10031110,true)
+    let b=obs_opening(7,10032120,true)
+    assert decide(a)==0 && decide(b)==0 && a.phase==0 && b.phase==0
+    let own:[u8;896]=[0;896]
+    let left:[u8;896]=[0;896]
+    let right:[u8;896]=[0;896]
+    assert checked_observation(a,0,2,mut own)
+    assert checked_observation(a,1,2,mut left) && checked_observation(b,1,2,mut right)
+    assert own[27]!=0 && own[30]>0 && !obs_zero(own[224..288])
+    assert obs_zero(left[27..31]) && obs_zero(left[224..288])
+    assert obs_equal(left,right)
+    let dec=obs_legacy(a,0)
+    let opp=obs_legacy(a,1)
+    assert dec[978]!=0 && obs_zero(opp[976..980])
+    obs_compare(a,b,1,true)
+}
+
+priv fn obs_hidden_menu(g:Battle) {
+    let opp=obs_legacy(g,1)
+    assert obs_zero(opp[27..31]) && obs_zero(opp[224..288])
+    assert obs_zero(opp[976..980]) && obs_zero(opp[993..995])
+    let redacted=projection_for(g,1)
+    assert redacted.request.seat==0 && redacted.request.kind==0 && redacted.request.count==1
+    assert redacted.request.id==0 && redacted.flow.top==0
+    assert redacted.mask().lo==0 && redacted.mask().hi==0
+    assert obs_equal(opp,obs_legacy(redacted,1))
+}
+
+test "obs_visibility::fusion_and_hand_choice_hidden_from_opponent" {
+    let g=obs_opening(13,10031110,false)
+    g.players[0].mana=10
+    g.players[0].maximum=10
+    let fuser=give(mut g,0,10933110)
+    give(mut g,0,10032120)
+    begin_fusion(mut g,0,fuser)
+    assert g.request.count!=0 && g.request.seat==0
+    let dec=obs_legacy(g,0)
+    assert dec[27]!=0 && !obs_zero(dec[224..288])
+    assert obs_read16(dec,976)!=0 && dec[978]!=0
+    obs_hidden_menu(g)
+    assert g.request.options[g.request.count-1]==11
+    assert g.step(44+g.request.count) && g.request.count==0
+    let amulet=give(mut g,0,10312210)
+    assert g.step(1+amulet)
+    assert g.request.seat==0 && g.request.count!=0 && g.flow.top!=0
+    let hand=obs_legacy(g,0)
+    assert hand[979]>0
+    obs_hidden_menu(g)
+}
+
+test "obs_visibility::fusion_choice_and_public_known_hand_visibility_in_obs_v3" {
+    let g=obs_opening(19,10031110,false)
+    obs_clear_hand(mut g.players[0])
+    give(mut g,0,10933110)
+    give(mut g,0,10032120)
+    give(mut g,0,10031110)
+    let subject=g.players[0].held[0].entity
+    let reverse=g.clone()
+    reverse.players[0].hand[0]=g.players[0].hand[2]
+    reverse.players[0].hand[2]=g.players[0].hand[0]
+    reverse.players[0].held[0]=g.players[0].held[2]
+    reverse.players[0].held[2]=g.players[0].held[0]
+    begin_fusion(mut g,0,0)
+    let dec=obs_legacy(g,0)
+    let opp=obs_legacy(g,1)
+    assert dec[993]==0 && dec[994]==3 && (dec[985]&128)==0
+    assert obs_zero(opp[993..995]) && obs_zero(opp[995..1013])
+    assert g.step(45)
+    dec=obs_legacy(g,0)
+    opp=obs_legacy(g,1)
+    assert dec[993]==2 && dec[994]==3 && (dec[985]&128)!=0 && (dec[986]&128)==0
+    assert obs_zero(opp[993..995]) && (opp[985]&128)==0
+    assert g.step(46) && g.request.count==0
+    dec=obs_legacy(g,0)
+    opp=obs_legacy(g,1)
+    assert (dec[984]&63)==49 && (dec[985]&32)==0
+    assert obs_read16(opp,995)==0 && obs_read16(opp,997)==token(10933110)
+    assert obs_zero(opp[999..1013])
+    begin_fusion(mut reverse,0,2)
+    assert reverse.step(46) && reverse.step(46)
+    assert reverse.players[0].held[1].entity==subject && g.players[0].held[0].entity==subject
+    obs_compare(g,reverse,1,true)
+    let changed=g.clone()
+    changed.players[0].hand[1]=definition(10032120).packed
+    obs_compare(g,changed,1,true)
+}
+
+test "obs_visibility::board_and_global_ext_flags_encoded_in_obs_v3" {
+    let g=obs_opening(23,10031110,false)
+    place(mut g,0,10002120)
+    g.players[0].perm[0].immune=1
+    g.players[0].perm[0].no_last=1
+    g.players[0].perm[0].destroy_timing=1
+    g.players[0].perm[0].no_target=1
+    g.players[0].board[0].super_at=byte(g.turn)
+    g.materials.rows[0]=Material {token:token(10031110).to_u16(),entity:999,seat:0}
+    g.materials.size=1
+    g.players[0].perm[0].fusion=1
+    g.players[0].held[0].flags=1
+    g.players[1].super_used=1
+    g.players[1].damage_reduction=1
+    let v=obs_legacy(g,0)
+    assert (v[984]&64)!=0
+    assert (v[1013]&175)==175 && (v[1013]&16)==0
+    assert (v[1023]&17)==17 && (v[1023]&8)==0
+    let full=obs_modern(g,0)
+    assert (full[280]&32)!=0 && protected_target(g.players[0],0)
+}
+
+test "obs_visibility::oracle_top3_matches_actual_deck_draws" {
+    let g=obs_opening(29,10031110,false)
+    let tops:[u64;6]=[10933110,10032120,10312210,10032120,10933110,10031110]
+    for s in 0..2 {
+        g.players[s].left=4
+        deck_set(mut g,s,0,definition(10002120).packed)
+        for i in 0..3 { deck_set(mut g,s,3-i,definition(tops[3*s+i]).packed) }
+        build_bag(mut g,s)
+    }
+    let oracle:[u8;256]=[0;256]
+    assert checked_observation(g,0,5,mut oracle)
+    for i in 0..6 { assert obs_read16(oracle,152+2*i)==token(tops[i]) }
+    for s in 0..2 {
+        obs_clear_hand(mut g.players[s])
+        for i in 0..3 {
+            draw_many(mut g,s,1)
+            assert g.players[s].hand[i]>>32==tops[3*s+i]
+        }
+    }
+}
+
+test "obs_visibility::graveyard_pagination_encodes_active_page_options" {
+    let g=obs_opening(31,10031110,false)
+    for i in 0..20 {
+        g.entities+=1
+        bury(mut g.players[0].history,if i<16 { 10031110 } else { 10032120 },2,false,g.entities.to_u32())
+    }
+    assert install_scenario_choice(mut g,Request {seat:0,count:20,kind:SELECT_GRAVE})
+    grave_page(mut g)
+    let a=obs_legacy(g,0)
+    assert g.mask().contains(62)
+    assert g.step(62)
+    let b=obs_legacy(g,0)
+    assert obs_read16(a,226)==token(10031110)
+    assert obs_read16(b,226)==token(10032120)
+    assert obs_read16(b,242)==0
+}
+
+test "obs_visibility::live_roundtrip_preserves_stack_restrictions_last_words_and_faiths" {
+    let g=port_scene(0,9,3,4,5,5,5)
+    g.players[0].hp=18
+    g.players[0].barrier=1
+    g.players[0].evolved_count=2
+    for i in 0..5 { deck_set(mut g,0,i,definition(10031110).packed) }
+    build_bag(mut g,0)
+    g.players[1].mana=4
+    g.players[1].maximum=4
+    place(mut g,0,90031210)
+    g.players[0].perm[0].earth=4
+    g.players[0].perm[0].clues=2
+    place(mut g,0,10951120)
+    g.players[0].board[1].attack=2
+    g.players[0].board[1].hp=1
+    g.players[0].perm[1].no_last=1
+    g.players[0].perm[1].ban=255
+    let grant=TEXTS[definition(11004110).effects.to_u64()].p_super_evolve
+    assert PROGRAM[grant.to_u64()].kind==OP_GAIN_EMBLEM
+    g.players[0].perm[1].last=grant
+    let view=attack_view(g,0,7)
+    assert view.players[0].barrier==1 && view.players[0].evolved_count==2
+    let amulet=view.players[0].perm[0]
+    assert (amulet.amulet!=0) && amulet.earth==4 && amulet.clues==2
+    let u=view.players[0].perm[1]
+    assert (u.amulet==0) && (u.no_last!=0) && u.ban==255 && u.last!=0
+    assert PROGRAM[u.last.to_u64()].emblem.to_u64()==obs_emblem(11004110)
+    for i in 10..40 { assert !g.mask().contains(i) && !view.mask().contains(i) }
+}
+
+test "obs_visibility::invalid_observation_arguments_are_rejected_before_writing" {
+    let g=obs_opening(11,10031110,true)
+    let kinds:[u64;5]=[2,3,5,4,6]
+    let invalid:[i64;3]=[-1,2,9223372036854775807]
+    for kind in kinds {
+        let data:[u8;1793]=[165;1793]
+        let width=obs_width(kind)
+        for who in invalid { assert !checked_observation(g,who,kind,mut data[..width+1]) }
+        assert !checked_observation(g,0,kind,mut data[..width-1])
+        for v in data { assert v==165 }
+        assert checked_observation(g,0,kind,mut data[..width+1])
+        assert data[width]==165
+    }
+}
+
+priv fn obs_check_prefix(g:Battle,s:u64,mut out:[u8]) {
+    let base:[u8;896]=[0;896]
+    assert checked_observation(g,s.to_i64(),2,mut base)
+    assert checked_observation(g,s.to_i64(),3,mut out)
+    assert obs_equal(base,out[..896])
+}

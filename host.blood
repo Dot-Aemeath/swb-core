@@ -1,0 +1,95 @@
+namespace swb
+
+// Transactional batch of edits: (slot, 0) removes, (size, id) appends.
+// Return row ids for a finished deck and legal printing ids for next_slot.
+@export("swb_draft")
+pub fn draft_edits(meta: [u64], allowed: [u64], class_id: u64, edits: [u64], next_slot: u64, mut result: [u64]) -> u32 {
+    if edits.len() % 2 != 0 || meta.len() % 4 != 0 || meta.len() >= 16384 ||
+        result.len() < 42 + meta.len()/4 { return 0 }
+    let .Some(table) = read_catalog(meta) else { return 0 }
+    let pool = if allowed.len() == 0 { table } else {
+        let .Some(subset) = table.restrict(class_id, allowed) else { return 0 }
+        subset
+    }
+    let .Some(b) = Builder.new(move pool, class_id) else { return 0 }
+    for i in 0..(edits.len()/2) {
+        let slot = edits[i*2]
+        let id = edits[i*2+1]
+        if id == 0 {
+            if b.remove(slot) is .None { return 0 }
+        } else if !b.put(slot, id) { return 0 }
+    }
+    let candidates = b.candidates(next_slot)
+    result[0] = b.size()
+    result[1] = candidates.len()
+    if b.finish() is .Some(deck) {
+        for i in 0..40 { result[2+i] = deck.rows[i] }
+    }
+    for i in 0..candidates.len() { result[42+i] = candidates[i] }
+    1
+}
+
+priv fn bit_if(on: bool, bit: u64) -> u64 { if on { bit } else { 0 } }
+
+priv fn report_board(p: Player, mut out: [u64]) {
+    for i in 0..p.count {
+        let u = p.board[i]
+        out[i*5] = u.id
+        out[i*5+1] = u.attack
+        out[i*5+2] = u.hp
+        out[i*5+3] = u.kw
+        out[i*5+4] = bit_if((u.ready!=0),1) | bit_if((u.rush!=0),2) | bit_if((u.spent!=0),4) |
+            bit_if((u.evolved!=0),8) | bit_if((u.super!=0),16) | (u.spare.to_u64()<<5) |
+            ((std.num.max(1,u.remaining.to_u64())-1)<<13) | ((u.capacity.to_u64()-1)<<15)
+    }
+}
+
+// Publish only the decision player's hand and both boards. Never expose the
+// hidden deck order. Terminal positions carry no private hand.
+@export("swb_replay")
+pub fn replay(ids: [u64], seed: u64, first: u64, second: u64, actions: [u64], mut out: [u64]) -> u32 {
+    if out.len()!=80 && out.len()!=92 { return 0 }
+    let table = SeedTable.new()
+    let .Some(g) = Battle.new(table, ids, seed, first, second) else { return 0 }
+    for action in actions {
+        if !g.step(action) { return 0 }
+    }
+    for x in mut out { x = 0 }
+    let me = g.active()
+    let p: view Player = g.players[me]
+    let d: view Player = g.players[1-me]
+    out[0] = bit_if(me != g.first, 1)
+    out[1] = p.turns
+    out[2] = p.mana
+    out[3] = p.ep
+    out[4] = p.sep
+    out[5] = bit_if((p.evolved!=0),1)
+    out[6] = bit_if((p.bonus!=0),1)
+    out[7] = bit_if((p.pending!=0),1)
+    out[8] = p.uses
+    out[9] = p.hp
+    out[10] = d.hp
+    out[11] = d.left
+    if g.winner == 2 {
+        out[12] = p.cards
+        for i in 0..p.cards { out[13+i] = p.hand[i] >> 32 }
+    }
+    out[22] = p.count
+    out[23] = d.count
+    report_board(p, mut out[24..49])
+    report_board(d, mut out[49..74])
+    let mask = g.mask()
+    out[74] = p.left
+    out[75] = mask.lo
+    out[76] = mask.hi
+    out[77] = me
+    out[78] = g.turn
+    out[79] = g.winner
+    if out.len()==92 && g.winner==2 {
+        out[91]=p.maximum
+        out[80]=p.played
+        out[81]=bit_if((p.paid!=0),1) | bit_if((p.last_face!=0),2)
+        for i in 0..p.cards { out[82+i]=p.spells[i].to_u64() }
+    }
+    1
+}

@@ -1,0 +1,325 @@
+namespace swb
+
+priv const PORT_ONION:u64=10232110
+priv const PORT_FAIRY:u64=10214110
+priv const PORT_RABBIT:u64=11064110
+priv const PORT_HEAL:u64=11063310
+priv const PORT_ZOE:u64=10864120
+
+priv fn port_ticks(s:u64,cls:u64) ->Battle {
+    let g=fixture_start(1-s,19,10001110)
+    g.players[s].class_id=cls
+    g.players[s].cards=0
+    g.players[1-s].class_id=7
+    g.players[1-s].turns=1
+    g
+}
+
+priv fn port_add_clock(mut g:Battle,s:u64,id:u64,ticks:u64) {
+    let j=g.players[s].nleader
+    port_crest(mut g,s,id)
+    assert g.players[s].nleader==j+1 && g.players[s].leader[j].cid.to_u64()==id
+    let value=if ticks==0 { 0 } else { byte(ticks+1) }
+    g.players[s].leader[j].countdown=value
+    g.players[s].leader[j].before=value
+}
+
+priv fn port_fill(mut g:Battle,s:u64,n:u64) {
+    for _ in 0..n { assert summon_via(mut g,s,definition(10001110).packed,0,false,0)!=0 }
+    drive(mut g)
+}
+
+priv fn port_order(g:Battle,kinds:[u64]) {
+    let empty:[u64;0]=[]
+    port_public_events(g,kinds,empty)
+}
+
+test "emblem_timing::the_turn_start_summon_precedes_the_statue_but_the_entry_ability_follows_it" {
+    for s in 0..2 {
+        for ticks in 1..3 {
+            let g=port_ticks(s,6)
+            port_install_amulet(mut g,s,10062210,2)
+            port_fill(mut g,s,1)
+            port_add_clock(mut g,s,PORT_RABBIT,ticks)
+            g.tape.size=0
+            assert g.step(0)
+            port_order(g,[9,32,21,9,3])
+            let p=g.players[s]
+            port_board_order(p,[10001110,90061140,90061110])
+            assert p.emblems==ticks-1 && (p.board[1].evolved!=0)
+        }
+    }
+}
+
+test "emblem_timing::an_expiring_statue_cannot_free_a_slot_for_an_earlier_summon" {
+    for s in 0..2 {
+        for ticks in 1..3 {
+            let g=port_ticks(s,6)
+            port_install_amulet(mut g,s,10062210,2)
+            port_fill(mut g,s,4)
+            port_add_clock(mut g,s,PORT_RABBIT,ticks)
+            assert g.step(0)
+            let p=g.players[s]
+            assert p.count==5 && p.board[4].id==90061110 && p.emblems==ticks-1
+        }
+    }
+}
+
+test "emblem_timing::crest_last_words_can_use_a_slot_freed_by_countdown" {
+    for s in 0..2 {
+        let g=port_ticks(s,6)
+        port_install_amulet(mut g,s,10062210,2)
+        port_fill(mut g,s,4)
+        port_add_clock(mut g,s,PORT_ZOE,1)
+        assert g.step(0)
+        let p=g.players[s]
+        assert p.count==5 && p.board[4].id==PORT_ZOE && (p.board[4].evolved!=0) && p.emblems==0
+    }
+}
+
+priv fn port_deck_count(g:Battle,s:u64,id:u64) ->u64 {
+    let count:u64=0
+    for j in 0..g.players[s].left { if deck_at(g,s,j)>>32==id { count+=1 } }
+    count
+}
+
+priv fn port_sandalphon(mut g:Battle,s:u64,copies:u64,previous:u64) {
+    g.players[s].evolved_count=previous
+    for i in 0..copies { deck_set(mut g,s,i,definition(10404110).packed) }
+    build_bag(mut g,s)
+}
+
+test "emblem_timing::an_entry_evolution_is_too_late_to_open_this_turns_sandalphon_window" {
+    for s in 0..2 {
+        for previous in 5..7 {
+            let g=port_ticks(s,6)
+            port_sandalphon(mut g,s,1,previous)
+            port_add_clock(mut g,s,PORT_RABBIT,2)
+            assert g.step(0)
+            let p=g.players[s]
+            assert p.evolved_count==previous+1
+            assert (hand_card(p,10404110)!=9)==(previous==6)
+            assert port_deck_count(g,s,10404110)==bit_if(previous==5,1)
+            assert g.step(0) && g.step(0)
+            assert port_deck_count(g,s,10404110)==0
+            if previous==5 { assert hand_card(g.players[s],10404110)!=9 }
+        }
+    }
+}
+
+test "emblem_timing::sandalphon_requires_both_the_threshold_and_the_card_in_the_deck" {
+    for s in 0..2 {
+        for copies in 0..4 {
+            for evolved in 5..8 {
+                let g=port_ticks(s,7)
+                port_sandalphon(mut g,s,copies,evolved)
+                g.players[s].rally=16
+                let before=g.players[s].left
+                g.tape.size=0
+                assert g.step(0)
+                let p=g.players[s]
+                let invoked=bit_if(evolved>=6 && copies>0,1)
+                assert p.rally==16+invoked && p.left==before-1-invoked
+                assert p.cards==1+invoked && p.count==0 && p.emblems==invoked
+                let seen:u64=0
+                for j in 0..p.cards { if p.hand[j]>>32==10404110 { seen+=1 } }
+                assert seen==invoked
+                if invoked==1 { assert p.leader[0].cid==10404110
+                    port_order(g,[9,36,3]) }
+                else { port_order(g,[3])
+                    assert tape_count(g,9)==0 && tape_count(g,36)==0 }
+            }
+        }
+    }
+}
+
+priv fn port_constructed(ids:[u64;40],cls:u64) ->[u64;40] {
+    let table=Catalog.new()
+    for i in 1..BOOK.len() {
+        let c=BOOK[i]
+        assert table.add(c.packed>>32,i,c.name.to_u64(),c.leader.to_u64(),c.collectible!=0)
+    }
+    let cards:[u64;40]=[0;40]
+    let .Some(d)=table.validate(ids,cls) else {
+        assert false
+        return cards
+    }
+    for j in 0..40 { cards[j]=BOOK[d.rows[j]].packed }
+    cards
+}
+
+priv fn port_opening(cards:[u64;80],seed:u64,a:u64,b:u64,turn:u64) ->Battle {
+    let l=fresh(SeedTable.new(),cards,seed,a,b)
+    assert advance(mut l,45) && advance(mut l,45)
+    let g=l.state
+    while g.turn<turn { assert g.step(0) && g.request.count==0 }
+    g.tape.enabled=1
+    g
+}
+
+priv fn port_haven_opening(ids:[u64;13],seed:u64,turn:u64) ->Battle {
+    let entries:[u64;40]=[10663110;40]
+    for j in 0..39 { entries[j]=ids[j/3] }
+    let deck=port_constructed(entries,6)
+    let cards:[u64;80]=[0;80]
+    for j in 0..80 { cards[j]=deck[j%40] }
+    port_opening(cards,seed,6,6,turn)
+}
+
+test "emblem_timing::constructed_statue_and_lapinette_compete_for_the_fifth_slot" {
+    let deck:[u64;13]=[10062210,10001110,11064110,10502110,10503310,10504110,10562110,
+        10562120,10563110,10564120,10601120,10603110,10604110]
+    let plays:[u64;4]=[10062210,10001110,10001110,11064110]
+    let seeds:[u64;4]=[7,86,90,103]
+    for i in 0..4 {
+        let s=1-i%2
+        let g=port_haven_opening(deck,seeds[i],5+i/2)
+        for id in plays {
+            assert decide(g)==s
+            use_card(mut g,id,id==10001110)
+            if id==PORT_RABBIT {
+                assert g.step(43)
+                assert g.players[s].count==5 && g.players[s].perm[0].countdown==2
+                assert g.players[s].leader[0].countdown==2
+            }
+            assert g.step(0) && g.step(0)
+        }
+        port_board_order(g.players[s],[10001110,10001110,11064110,90061140,90061110])
+        assert g.players[s].emblems==0 && (g.flow.hold_entry==0)
+        port_boundary(g)
+    }
+}
+
+test "emblem_timing::two_haven_crests_from_constructed_openings_follow_the_same_order" {
+    let deck:[u64;13]=[11063310,11064110,10502110,10503310,10504110,10562110,
+        10562120,10563110,10564120,10601120,10603110,10604110,10662120]
+    let seeds:[u64;4]=[1,7,16,15]
+    for i in 0..4 {
+        let s=i%2
+        let g=port_haven_opening(deck,seeds[i],17+i/2)
+        assert decide(g)==s
+        use_card(mut g,PORT_HEAL,false)
+        assert g.step(45)
+        use_card(mut g,PORT_RABBIT,false)
+        assert g.step(40)
+        let before=g.players[s]
+        assert before.emblems==2 && before.leader[0].cid.to_u64()==PORT_HEAL && before.leader[0].countdown==3
+        assert before.leader[1].cid.to_u64()==PORT_RABBIT && before.leader[1].countdown==2
+        let removed=before.history.banished
+        assert g.step(0) && g.step(0)
+        let p=g.players[s]
+        assert p.emblems==1 && p.leader[0].countdown==2 && p.count==3
+        for j in 0..3 { assert (p.board[j].evolved!=0) }
+        assert hand_card(p,90001210)==9 && p.history.banished==removed+1
+        assert p.history.exile[removed&15].to_u64()==book_index(90001210)
+    }
+}
+
+priv fn port_rebuild(g:Battle,s:u64,seed:u64) ->Battle {
+    let copy=projection_for(g,s)
+    let rng=SearchRng.new(seed)
+    let pool:[u64;40]=[10001110;40]
+    let history=copy.players[1-s].history.clone()
+    assert sample_world(mut copy,history,pool,mut rng,s)
+    copy.random=SeedTable.new().seed(seed)
+    copy.seeded=1
+    copy.tape.enabled=1
+    copy
+}
+
+test "emblem_timing::laralem_enters_and_evolves_before_the_owner_can_act" {
+    for s in 0..2 {
+        let slots:[u64;4]=[0,3,4,5]
+        for n in slots {
+            let g=port_ticks(s,3)
+            port_fill(mut g,s,n)
+            port_add_clock(mut g,s,10734110,1)
+            for i in 0..2 {
+                let branch=if i==0 { g.clone() } else { port_rebuild(g,1-s,3) }
+                assert branch.players[s].emblems==1 && branch.step(0)
+                let p=branch.players[s]
+                let added=bit_if(n<5,1)
+                assert p.count==n+added && p.evolved_count==added && p.emblems==0
+                if added!=0 {
+                    let u=p.board[n]
+                    assert u.id==10734110 && (u.evolved!=0) && u.entered==0 && (u.ready!=0) && (u.rush==0)
+                    let c=CheckedCommand {tag:CMD_ATTACK,seat:s.to_i64(),entity:u.entity.to_i64()}
+                    assert command_index(branch,c)==10+6*n && branch.mask().contains(10+6*n)
+                }
+            }
+        }
+    }
+}
+
+test "emblem_timing::slaus_keeps_the_last_roll_at_its_own_position_in_the_queue" {
+    for s in 0..2 {
+        for prior in 0..2 {
+            for face in 0..2 {
+                let id=if face==1 { PORT_ONION } else { PORT_FAIRY }
+                let g=port_ticks(s,if face==1 { 3 } else { 1 })
+                if prior==1 { port_add_clock(mut g,s,id,0) }
+                port_add_clock(mut g,s,10574110,1)
+                g.players[s].leader[prior].random_a=byte(7-(1<<face))
+                if prior==0 { port_add_clock(mut g,s,id,0) }
+                assert g.step(0)
+                let p=g.players[s]
+                assert p.emblems==1 && p.leader[0].cid.to_u64()==id
+                if face==1 { assert p.count==1-prior && p.destroyed==prior }
+                else { check_slot(p,hand_card(p,90011110),90011110,1+prior) }
+            }
+        }
+    }
+}
+
+test "emblem_timing::the_last_free_board_slot_always_goes_to_the_earlier_summon" {
+    for s in 0..2 {
+        for first in 0..2 {
+            for ticks in 1..3 {
+                let g=port_ticks(s,1)
+                port_fill(mut g,s,4)
+                if first==1 { port_add_clock(mut g,s,PORT_ONION,0) }
+                port_add_clock(mut g,s,11012310,ticks)
+                if first==0 { port_add_clock(mut g,s,PORT_ONION,0) }
+                assert g.step(0)
+                let p=g.players[s]
+                assert p.count==5 && p.emblems==ticks
+                assert p.board[4].id==if first==1 { 90032110 } else { 11012110 }
+            }
+        }
+    }
+}
+
+test "emblem_timing::the_rabbits_entry_ability_sees_the_completed_crest_batch" {
+    for s in 0..2 {
+        for earlier in 0..2 {
+            let g=port_ticks(s,6)
+            if earlier==1 { port_add_clock(mut g,s,PORT_HEAL,2) }
+            port_add_clock(mut g,s,PORT_RABBIT,1)
+            if earlier==0 { port_add_clock(mut g,s,PORT_HEAL,2) }
+            g.players[s].hp=12
+            assert g.step(0)
+            let p=g.players[s]
+            assert p.hp==13 && p.emblems==1 && p.leader[0].countdown==2
+            assert p.count==1 && (p.board[0].evolved!=0) && p.cards==1 && hand_card(p,90001210)==9
+            assert p.history.banished==1 && p.history.exile[0].to_u64()==book_index(90001210)
+        }
+    }
+}
+
+test "emblem_timing::one_final_tick_runs_each_part_once_and_retires_both_crests" {
+    for s in 0..2 {
+        let g=port_ticks(s,6)
+        port_add_clock(mut g,s,PORT_HEAL,1)
+        port_add_clock(mut g,s,PORT_RABBIT,1)
+        g.players[s].hp=12
+        for n in 1..3 {
+            if n==2 { assert g.step(0) }
+            assert g.step(0)
+            let p=g.players[s]
+            assert p.hp==13 && p.cards==n && p.history.banished==1
+            assert p.history.exile[0].to_u64()==book_index(90001210)
+            assert p.count==1 && p.board[0].id==90061140 && p.emblems==0
+            port_boundary(g)
+        }
+    }
+}

@@ -1,0 +1,331 @@
+namespace swb
+
+// A specialized simulation for keyword followers and compiled scripts.
+// Card identity, normal cost, base stats and keywords are packed by tools/cards.py.
+@repr(C) @derive(Copy)
+priv struct Unit {
+    id: u64 = 0
+    attack: u64 = 0
+    hp: u64 = 0
+    max_hp: u64 = 0
+    kw: u64 = 0
+    raw_attack:i32=0
+    raw_max:i32=0
+    serial: u32 = 0
+    entity: u32 = 0
+    given: u16 = 0
+    temporary_power: u8 = 0
+    entered: u8 = 0
+    super_at: u8 = 0
+    spare: u8 = 0
+    generated:u8=0
+    concealed:u8=0
+    source_token:u8=0
+    listens: u8 = 0
+    ready:u8=0
+    rush:u8=0
+    temporary_attacks:u8=0
+    prior_capacity:u8=0
+    temp_capacity:u8=0
+    capacity: u8 = 1
+    remaining: u8 = 1
+    spent:u8=0
+    evolved:u8=0
+    super:u8=0
+}
+
+priv fn summon(card: u64) -> Unit {
+    let kw = (card >> 21) & 511
+    let n=attack_limit(card>>32)
+    Unit { capacity:n, remaining:n, id: card >> 32, attack: (card >> 14) & 127, hp: (card >> 7) & 127,
+        max_hp: (card >> 7) & 127, raw_attack:((card>>14)&127).to_i32(),raw_max:((card>>7)&127).to_i32(),kw, ready: bit8((kw & 3) != 0), rush: bit8((kw & 3) == 2) }
+}
+
+@repr(C)
+priv struct Player {
+    // Hot scalars & flags
+    hp: u64 = 20
+    max_hp:u64=20
+    mana: u64 = 0
+    maximum: u64 = 0
+    turns: u64 = 0
+    ep: u64 = 2
+    sep: u64 = 2
+    cards: u64 = 4
+    count: u64 = 0
+    left: u64 = 36
+    class_id: u64 = 0
+    played: u64 = 0
+    attacks: u64 = 0
+    destroyed: u64 = 0
+    rally:u64=0
+    evolved_count: u64 = 0
+    bonus_shadows: u64 = 0
+    used_shadows:u64=0
+    uses: u64 = 0
+    listeners: u64 = 0
+    hand_watch:u64=0
+    nleader:u64=0
+    emblems:u64=0
+    activities:u64=0
+    barrier:u64=0
+    damage_bonus:u64=0
+    damage_reduction:u64=0
+    face_count:u64=0
+    previous_face:u64=0
+    auxiliary:u64=0
+    uncertain_lo: u64 = 0
+    uncertain_hi: u64 = 0
+    revision:u16=0
+    evolved:u8=0
+    super_used:u8=0
+    bonus:u8=0
+    pending:u8=0
+    paid:u8=0
+    face:u8=0
+    last_face:u8=0
+    hurt:u8=0
+    prevented:u8=0
+    protected_until:u8=0
+    won_empty:u8=0
+    has_copies:u8=0
+    temporary_deck:u8=0
+    boosts: [u8; 9] = [0; 9]
+    spells: [u8; 9] = [0; 9]
+    shown:[u8;9]=[0;9]
+    created:[u8;9]=[0;9]
+    // Hot active zones
+    hand: [u64; 9] = [0; 9]
+    board: [Unit; 5] = [Unit {}; 5]
+    perm:[Permanent;5]=[Permanent {};5]
+    held:[CardState;9]=[CardState {};9]
+    bag: [u16;128] = [0;128]
+    leader:[LeaderObject;12]=[LeaderObject {};12]
+    // Cold/large tail zones
+    history: History = History {}
+    copy_pool:CopyPool=CopyPool {}
+    spill:[u64;88]=[0;88]
+    deck_prices:[DeckPrice;128]=[DeckPrice {};128]
+    boosts_deck:[u8;128]=[0;128]
+}
+
+@repr(C)
+pub struct Battle {
+    // Hot control header
+    priv first: u64
+    priv turn: u64 = 1
+    priv winner: u64 = 2
+    priv phase: u64 = 2
+    priv entities: u64 = 8
+    priv pick: u64 = 11
+    priv spell_power: u64 = 0
+    priv alternate_start:u8=0
+    priv incomplete:u8=0
+    priv chance:u8=0
+    priv seeded:u8=0
+    priv strike: AttackFrame = AttackFrame {}
+    priv played:Notice=Notice {}
+    priv request: Request = Request {}
+    priv deck: [u64; 80]
+    priv players: [Player; 2]
+    // Cold/large tail buffers
+    priv flow:Resolution=Resolution {}
+    priv random: Mt = Mt {}
+    priv deferred: Departures = Departures {}
+    priv materials:MaterialStore=MaterialStore {}
+    priv grants:GrantList=GrantList {}
+    priv tape: Tape = Tape {}
+    priv trace:RuleTrace=RuleTrace {}
+}
+
+priv fn make_player(g: Opening, seat: u64) -> Player {
+    let p = Player { bonus: bit8(seat != g.first), left: g.size[seat]-4 }
+    p.history.initial=(g.size[seat]+1).to_u16()
+    for i in 0..4 {
+        p.hand[i]=g.hand(seat,i)
+        let seq=g.sequence[seat*4+i]
+        p.held[i].entity=if seq!=0 { 8+seq.to_u32() } else { (seat*4+i+1).to_u32() }
+        if hand_listener(p.hand[i]>>32) { p.hand_watch+=1 }
+    }
+    p
+}
+
+pub fn Battle.active(g: Battle) -> u64 {
+    if g.phase == 1 { 1 - g.first } else { g.first ^ ((g.turn - 1) & 1) ^ bit_if((g.alternate_start!=0),1) }
+}
+pub fn Battle.winner(g: Battle) -> Option<u64> {
+    if g.winner == 2 { .None } else { .Some(g.winner) }
+}
+
+priv fn set_scenario_order(mut g:Battle,first:i64,active:i64,number:i64) ->bool {
+    if first<0 || first>1 || active<0 || active>1 || number<1 || number==9223372036854775807 { return false }
+    g.first=first.to_u64()
+    g.turn=number.to_u64()
+    g.alternate_start=bit8((g.first^((g.turn-1)&1))!=active.to_u64())
+    true
+}
+
+priv fn player_begin(mut p: Player, second: bool) {
+    p.turns += 1
+    p.maximum=std.num.min(10,p.maximum+1)
+    p.mana=p.maximum
+    p.evolved = 0
+    p.super_used = 0
+    p.paid = 0
+    p.attacks = 0
+    p.activities=0
+    p.history.activation_count=0
+    p.played = 0
+    p.face = 0
+    if second && p.turns == 6 && p.uses == 1 { p.bonus = 1 }
+    for i in 0..p.count {
+        p.board[i].ready = 1
+        p.board[i].rush = 0
+        p.board[i].spent = 0
+        p.board[i].remaining=p.board[i].capacity
+        p.board[i].entered = 0
+    }
+}
+
+priv fn begin_turn(mut g: Battle) {
+    let seat = g.active()
+    player_begin(mut g.players[seat],seat != g.first)
+    if seat!=g.first && g.players[seat].turns==6 && g.players[seat].uses==1 { mark(mut g,14,seat,0) }
+    mark(mut g,1,seat,0)
+    announce(mut g,EV_TURN_STARTED,seat,0,0)
+    draw_many(mut g, seat, 1)
+    if g.flow.read!=g.flow.written { drive(mut g) }
+}
+
+priv fn from_exchange(g: Opening) -> Battle {
+    let state = Battle { players: [make_player(g, 0), make_player(g, 1)], deck: g.cards, first: g.first }
+    initialize_faiths(mut state)
+    state.entities+=g.replaced
+    state.random=g.rng.clone()
+    state.seeded=1
+    begin_turn(mut state)
+    state
+}
+
+priv fn prepare_cards(ids: [u64]) -> Option<[u64; 80]> {
+    if ids.len() != 80 { return .None }
+    let cards: [u64; 80] = [0; 80]
+    for i in 0..80 {
+        cards[i] = card_data(ids[i])
+        if cards[i] == 0 { return .None }
+    }
+    .Some(cards)
+}
+
+priv fn deal_battle(base: SeedTable, cards: [u64], seed: u64, first_pick: u64, second_pick: u64) -> Option<Battle> {
+    let .Some(g) = base.deal(cards, seed) else { return .None }
+    let first = g.first
+    if !g.exchange(first, first_pick) || !g.exchange(1 - first, second_pick) { return .None }
+    .Some(from_exchange(g))
+}
+
+pub fn Battle.new(base: SeedTable, ids: [u64], seed: u64, first_pick: u64, second_pick: u64) -> Option<Battle> {
+    let .Some(cards) = prepare_cards(ids) else { return .None }
+    deal_battle(base, cards, seed, first_pick, second_pick)
+}
+
+pub fn Battle.mask(g: Battle) -> Mask {
+    if g.winner != 2 || !represented_position(g) { return Mask {} }
+    if g.phase < 2 { return mulligan_mask(4, g.players[g.active()].left) }
+    if g.request.count>0 && g.request.kind==0 { return Mask {} }
+    if g.request.count>0 { return choice_mask(g.request.count,g.request.kind==SELECT_GRAVE,g.request.page.to_u64()) }
+    let s = g.active()
+    action_options(g,s)
+}
+
+priv fn player_play(mut p: Player, i: u64, cost: u64) {
+    if (p.pending!=0) && cost == p.mana {
+        p.pending = 0
+        p.paid = 1
+        p.uses += 1
+    }
+    p.mana -= cost
+    p.played += 1
+    reveal_exit(mut p,i,if cost==(p.hand[i]&127) { byte(cost) } else { 255 })
+}
+
+priv fn exit_hand(mut p:Player,i:u64) {
+    reveal_exit(mut p,i,255)
+}
+
+priv fn compact_hand(mut p:Player,i:u64) {
+    if p.hand_watch!=0 && hand_listener(p.hand[i]>>32) { p.hand_watch-=1 }
+    if (p.has_copies!=0) {
+        for j in 0..p.cards {
+            let peer=p.held[j].copy_link.to_u64()
+            if peer==i+1 { p.held[j].copy_link=0 }
+            else if peer>i+1 { p.held[j].copy_link-=1 }
+        }
+    }
+    p.cards -= 1
+    for j in i..p.cards {
+        p.hand[j] = p.hand[j+1]
+        p.held[j] = p.held[j+1]
+        p.shown[j] = p.shown[j+1]
+        p.created[j] = p.created[j+1]
+        p.boosts[j] = p.boosts[j+1]
+        p.spells[j] = p.spells[j+1]
+    }
+}
+
+priv fn player_evolve(mut p: Player, i: u64, sup: bool) {
+    if sup { p.sep -= 1 } else { p.ep -= 1 }
+    p.evolved = 1
+    p.super_used = bit8(sup)
+    evolve_body(mut p,i,sup)
+}
+
+priv fn evolve_body(mut p: Player,i: u64,sup: bool) {
+    p.evolved_count += 1
+    for j in 0..p.cards {
+        p.boosts[j]+=1
+        if (p.shown[j]!=0) || p.held[j].copy_kind!=0 { p.held[j].public_evo=byte(p.held[j].public_evo.to_u64()+1) }
+    }
+    let u = p.board[i]
+    u.evolved = 1
+    u.super = bit8(sup)
+    let delta: u64 = if sup { 3 } else { 2 }
+    let raw=u.attack.to_i64()+delta.to_i64()-p.perm[i].minus.to_i64()
+    u.attack=natural(raw)
+    p.perm[i].minus=natural(-raw).to_u16()
+    u.hp += delta
+    u.max_hp += delta
+    u.raw_attack=raw.to_i32()
+    u.raw_max=u.max_hp.to_i32()
+    if (u.spent==0) {
+        u.rush = bit8((u.ready==0) || (u.rush!=0))
+        u.ready = 1
+    }
+    p.board[i] = u
+}
+
+pub fn Battle.step(mut g: Battle, action: u64) -> bool {
+    if !request_current(g) || !g.mask().contains(action) { return false }
+    apply_legal(mut g, action)
+    true
+}
+
+test "unsupported card fails before dealing" {
+    let base = SeedTable.new()
+    let ids: [u64; 80] = [10002120; 80]
+    ids[79] = 12345
+    assert Battle.new(base, ids, 1, 0, 0) is .None
+}
+
+test "a rejected action does not advance the turn" {
+    let base = SeedTable.new()
+    let ids: [u64; 80] = [10002120; 80]
+    let .Some(g) = Battle.new(base, ids, 1, 0, 0) else { assert false
+        return }
+    let first = g.active()
+    assert !g.step(1) && !g.step(111) && g.active() == first
+    assert g.step(0) && g.step(111)
+    assert !g.step(111)
+    while g.winner == 2 { assert g.step(0) }
+    assert g.winner == 1 - first && !g.step(0)
+}

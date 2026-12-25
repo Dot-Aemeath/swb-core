@@ -1,0 +1,49 @@
+namespace swb
+
+priv fn obs_width(kind:u64) ->u64 {
+    match kind {
+        2 => 896,
+        3 => 1024,
+        4 => 1792,
+        5 | 6 | 7 => 256,
+        _ => 0
+    }
+}
+
+priv fn obs_layout(rows:u64,format:u64,oracle:u64,unknown:bool,obs_len:u64,oracle_len:u64,mask_len:u64) ->bool {
+    if format<2 || format>4 || (unknown && format!=4) { return false }
+    if oracle!=0 && (format==2 || oracle!=format) { return false }
+    let width=obs_width(format)
+    if rows>0xffffffffffffffff/width { return false }
+    obs_len==rows*width && mask_len==112*rows && oracle_len==if oracle==0 { 0 } else { rows*256 }
+}
+
+priv fn represented_position(g:Battle) ->bool {
+    if g.first>1 || g.turn==0 || g.players[0].cards>9 || g.players[1].cards>9 ||
+        g.players[0].count>5 || g.players[1].count>5 || g.players[0].left>128 || g.players[1].left>128 ||
+        g.players[0].nleader>12 || g.players[1].nleader>12 { return false }
+    let r=g.request
+    if r.count==0 { return true }
+    r.seat<=1 && r.kind<=SELECT_FUSION && r.pc.to_u64()<PROGRAM.len() &&
+        r.selected<=16 && r.need<=16 && (r.count<=16 || (r.kind==SELECT_GRAVE && r.count<=256))
+}
+
+// Validation precedes every write, including zero-filling. Callers may
+// provide a larger scratch span. The next record must remain untouched.
+priv fn checked_observation(g:Battle,seat:i64,kind:u64,mut out:[u8],truncated:bool=false) ->bool {
+    if seat<0 || seat>1 { return false }
+    let width=obs_width(kind)
+    if width==0 || out.len()<width || !represented_position(g) || !request_current(g) { return false }
+    let s=seat.to_u64()
+    if kind==2 { observe_v2(g,s,mut out[..width]) }
+    else if kind==3 || kind==4 {
+        observe(g,s,kind==4,mut out[..width])
+        if kind==4 && truncated { for i in 656..880 { out[i]=0 } }
+    } else { privileged(g,s,kind>=6,kind==7,mut out[..width]) }
+    true
+}
+
+priv fn obs_token_from_index(index:u64) ->Option<u16> {
+    if index>=4095 { return .None }
+    .Some((index+2).to_u16())
+}

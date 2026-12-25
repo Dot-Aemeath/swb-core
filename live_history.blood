@@ -1,0 +1,323 @@
+namespace swb
+
+priv fn live_reason(name:str) ->u8 {
+    if name=="spell_resolved" { 1 }
+    else if name=="combat" { 2 }
+    else if name=="zero_health" { 3 }
+    else if name=="effect_destroy" { 4 }
+    else if name=="countdown_expired" { 5 }
+    else if name=="earth_sigil_depleted" { 6 }
+    else if name=="discard" { 7 }
+    else if name=="clue_depleted" { 10 }
+    else { 0 }
+}
+
+priv fn live_cause(code:u8) ->str {
+    match code {
+        1 => "spell_resolved",
+        2 => "combat",
+        3 => "zero_health",
+        4 => "effect_destroy",
+        5 => "countdown_expired",
+        6 => "earth_sigil_depleted",
+        7 => "discard",
+        10 => "clue_depleted",
+        _ => ""
+    }
+}
+
+priv fn live_entry_type(cause:str) ->u64 {
+    if cause=="play" { 33 }
+    else if cause=="effect_summon" { 2 }
+    else if cause=="deck_summon" { 3 }
+    else if cause=="summon_from_hand" || cause=="hand_summon" || cause=="hand_copy_summon" { 4 }
+    else if cause=="graveyard_summon" || cause=="summon_from_graveyard" { 5 }
+    else if cause=="copy_summon" || cause=="exact_copy_summon" { 6 }
+    else if cause=="reanimate" { 7 }
+    else if cause=="invocation" { 8 }
+    else if cause=="transform" { 9 }
+    else if cause=="live" { 0 }
+    else { 255 }
+}
+
+priv fn live_entry_cause(code:u64) ->str {
+    match code&15 {
+        1 => "play",
+        2 => "effect_summon",
+        3 => "deck_summon",
+        4 => "summon_from_hand",
+        5 => "summon_from_graveyard",
+        6 => "copy_summon",
+        7 => "reanimate",
+        8 => "invocation",
+        9 => "transform",
+        _ => "live"
+    }
+}
+
+priv fn restore_graves(mut g:Battle,s:u64,r:LiveSide,own:bool) ->bool {
+    let n=r.graveyard.len()+bit_if(!own,r.graveyard_burns.len())
+    if n>256 { return false }
+    let reasons:[u8;256]=[0;256]
+    let extra:[u8;256]=[0;256]
+    let prior:u64=0
+    for burn in r.graveyard_burns {
+        if burn.slot>=n || burn.slot<prior { return false }
+        prior=burn.slot+1
+        reasons[burn.slot]=if burn.hand_full { 9 } else { 8 }
+    }
+    for item in r.graveyard_info {
+        if item.slot>=n || reasons[item.slot]!=0 { return false }
+        let reason=live_reason(item.cause)
+        if reason==0 { return false }
+        reasons[item.slot]=reason
+        let origin=item.origin ?? ""
+        let generated=origin=="token" || origin=="generated" || origin=="reanimated"
+        extra[item.slot]=byte(bit_if(item.private_copy,1)|bit_if(origin=="transformed",2)|
+            bit_if(item.from_token,4)|bit_if(generated,8))
+    }
+    let next:u64=0
+    for j in 0..n {
+        let reason=reasons[j]
+        let burned=reason==8 || reason==9
+        let id=if burned && !own { live_filler(g.players[s].class_id).to_i64() } else { r.graveyard[next] }
+        if live_id(id)==0 { return false }
+        if own || !burned { next+=1 }
+        g.entities+=1
+        let f=extra[j]
+        let generated=(f&8)!=0 || reason==9
+        bury(mut g.players[s].history,id.to_u64(),reason.to_u64(),generated,g.entities.to_u32())
+        flag_arrival(mut g.players[s].history,(f&1)!=0,(f&2)!=0,(f&4)!=0)
+    }
+    true
+}
+
+priv fn restore_destroyed(mut p:Player,record:LiveDestroyed,turn:u64,sequence:u64) ->bool {
+    let t=live_id(record.card)
+    let why=live_reason(record.cause)
+    if t==0 || why<2 || (why>6 && why!=10) || record.turn<0 || record.turn.to_u64()>turn { return false }
+    let c=BOOK[t]
+    let when=record.turn.to_u64()
+    let id=record.card.to_u64()
+    if c.category==CARD_FOLLOWER && record.play_mode_id is .None {
+        let i=p.history.dead
+        if i>=256 { return false }
+        let flags=(why.to_u64()-1)|bit_if(record.token,16)|bit_if(record.derived,32)|
+            bit_if(record.private_copy,64)|bit_if(record.from_token,128)
+        p.history.deaths[i&7]=packed(id,flags,when)
+        p.history.reanimated_deaths[i]=bit8((record.origin ?? "")=="reanimated")
+        p.history.casualties[i]=LedgerEntry {token:t.to_u16(),turn:byte(when),source:why,
+            kind:CARD_FOLLOWER,entity:sequence.to_u16(),flags:byte(flags)}
+        p.history.dead+=1
+        if when==turn { p.destroyed+=1 }
+    } else {
+        let i=p.history.lost
+        if i>=64 { return false }
+        let .Some(mode)=live_crystal(id,record.play_mode_id) else { return false }
+        let count=if mode==0 { c.countdown } else { FORMS[mode.to_u64()].countdown }
+        let flags=(why.to_u64()-1)|bit_if(mode!=0,16)|bit_if(record.token,32)|
+            bit_if(record.derived,64)|bit_if(record.private_copy,128)
+        p.history.shrines[i]=LedgerEntry {token:t.to_u16(),kind:mode,turn:byte(when),
+            source:count,flags:byte(flags),entity:sequence.to_u16()}
+        p.history.prior_deaths[i]=p.history.dead.to_u16()
+        p.history.lost+=1
+    }
+    true
+}
+
+priv fn restore_play_history(mut p:Player,r:LiveSide,turn:u64,own:bool) ->bool {
+    if !r.played_card_base_costs.is_empty() && r.played_card_base_costs.len()!=r.played.len() { return false }
+    for j in 0..r.played.len() {
+        let t=live_id(r.played[j])
+        if t==0 { return false }
+        let word=BOOK[t].packed
+        if !r.played_card_base_costs.is_empty() {
+            let cost=r.played_card_base_costs[j]
+            if cost<0 || cost>127 { return false }
+            word=word-(word&127)+cost.to_u64()
+        }
+        record_play(mut p.history,word,turn)
+    }
+    for item in r.entered {
+        let t=live_id(item)
+        if t==0 || BOOK[t].category!=CARD_FOLLOWER { return false }
+        entry(mut p.history,item.to_u64(),false,turn)
+        p.history.entries[(p.history.entered-1)&7]=packed(item.to_u64(),0,turn)
+        p.history.arrival_details[(p.history.entered-1)&255]=(byte(turn).to_u16()<<8)
+    }
+    let hidden=if own { 0 } else { natural(r.banished_hidden) }
+    if hidden>256 || r.banished.len()>256 { return false }
+    for id in r.banished {
+        let t=live_id(id)
+        if t==0 { return false }
+        p.history.exile[p.history.banished&15]=t.to_u16()
+        p.history.banished+=1
+    }
+    for _ in 0..hidden {
+        p.history.exile[p.history.banished&15]=book_index(live_filler(p.class_id)).to_u16()
+        p.history.banished+=1
+    }
+    if r.public_history is .Some(h) {
+        if h.entries.len()!=r.entered.len() { return false }
+        let next:u64=0
+        p.history.logs=0
+        for x in h.cards {
+            let t=live_id(x.card)
+            if t==0 || x.kind<1 || x.kind>5 || x.turn.to_u64()>turn { return false }
+            if x.kind==1 {
+                if next>=r.played.len() || x.card!=r.played[next] { return false }
+                next+=1
+            }
+            let event=packed(x.card.to_u64(),x.kind.to_u64(),x.turn.to_u64())
+            p.history.events[p.history.logs%40]=event
+            p.history.snapshots[p.history.logs&127]=event
+            p.history.logs+=1
+        }
+        if next!=r.played.len() { return false }
+        for j in 0..h.entries.len() {
+            let row=h.entries[j]
+            let code=live_entry_type(row.cause)
+            if row.turn<0 || row.turn.to_u64()>turn || code==255 { return false }
+            p.history.entries[j&7]=packed(r.entered[j].to_u64(),code,row.turn.to_u64())
+            p.history.arrival_details[j&255]=(p.history.entries[j&7]>>16).to_u16()
+        }
+        let k:u64=0
+        for record in h.banished {
+            if record.cause>15 { return false }
+            while k<r.banished.len() && r.banished[k]!=record.card { k+=1 }
+            if k==r.banished.len() { return false }
+            k+=1
+            let t=live_id(record.card)
+            let flags=record.cause.to_u64()|16|(BOOK[t].category.to_u64()<<5)
+            p.history.public_exile[p.history.exile_count&7]=((t+1)|(flags<<16)).to_u32()
+            p.history.exile_count+=1
+        }
+        if !own && h.banished.len()!=r.banished.len() { return false }
+        if !restore_tutors(mut p.history,h.tutors,r.deck_changes.len()) { return false }
+    } else if !own {
+        for id in r.banished { public_banish(mut p.history,id.to_u64(),1) }
+    }
+    let fallback=own && r.revealed.is_empty() && r.public_history is .None
+    let size=if fallback { r.played.len() } else { r.revealed.len() }
+    let rev_ids:Vec<i64>=[]
+    for j in 0..size {
+        let id=if fallback { r.played[j] } else { r.revealed[j] }
+        let t=live_id(id)
+        if t==0 { return false }
+        if fallback && BOOK[t].collectible==0 { continue }
+        rev_ids.push(id)
+    }
+    rev_ids.sort()
+    for id in rev_ids {
+        let k=p.history.reveals.to_u64()
+        if k<40 {
+            p.history.revealed[k]=live_id(id).to_u16()
+            p.history.reveals+=1
+        }
+    }
+    true
+}
+
+priv fn restore_history(mut g:Battle,s:u64,r:LiveSide,own:bool) ->bool {
+    if !restore_graves(mut g,s,r,own) || !restore_play_history(mut g.players[s],r,g.turn,own) { return false }
+    for j in 0..r.destroyed.len() {
+        if !restore_destroyed(mut g.players[s],r.destroyed[j],g.turn,j+1) { return false }
+    }
+    let arrivals=g.players[s].history.arrivals
+    if r.shadows<0 { return false }
+    if r.shadows.to_u64()>=arrivals { g.players[s].bonus_shadows=r.shadows.to_u64()-arrivals }
+    else { g.players[s].used_shadows=arrivals-r.shadows.to_u64() }
+    true
+}
+
+priv fn destroy_view(item:LedgerEntry,amulet:bool,flags:u8,own:bool,reanimated:bool=false) ->LiveDestroyed {
+    let id=BOOK[item.token.to_u64()].packed>>32
+    let token=(flags&if amulet { 32 } else { 16 })!=0 && (own || id>=90000000)
+    let concealed=(flags&if amulet { 128 } else { 64 })!=0
+    let derived=(!own && id>=90000000) || ((flags&if amulet { 64 } else { 32 })!=0 && (own || !concealed))
+    let code=if amulet { (flags&15)+1 } else { item.source }
+    let row=LiveDestroyed {card:id.to_i64(),turn:item.turn.to_i64(),cause:live_cause(code),token,
+        derived,private_copy:own && concealed,from_token:own && ((!amulet && (flags&128)!=0) || (token && derived && !reanimated))}
+    if reanimated { row.origin=.Some("reanimated") }
+    else if token && derived { row.origin=.Some("token") }
+    else if derived { row.origin=.Some("generated") }
+    if amulet { row.play_mode_id=live_form(item.kind) }
+    row
+}
+
+priv fn live_history_view(g:Battle,s:u64,own:bool,mut r:LiveSide) {
+    let p:view Player=g.players[s]
+    let h:view History=p.history
+    let public=LiveHistory {}
+    for i in 0..h.reveals.to_u64() { r.revealed.push((BOOK[h.revealed[i].to_u64()].packed>>32).to_i64()) }
+    r.revealed.sort()
+    for i in 0..std.num.min(h.logs,128) {
+        let v=h.snapshots[(h.logs-std.num.min(h.logs,128)+i)&127].to_u64()
+        let t=v&65535
+        if t==0 || t>=BOOK.len() { continue }
+        let id=(BOOK[t].packed>>32).to_i64()
+        let kind=((v>>16)&255).to_u8()
+        public.cards.push(LiveCardEvent {card:id,kind,turn:byte(v>>24)})
+        if kind==1 {
+            r.played_card_base_costs.push(h.played_costs[r.played.len()&255].to_i64())
+            r.played.push(id)
+        }
+    }
+    for i in 0..std.num.min(h.entered,256) {
+        let t=h.followers[i].to_u64()
+        r.entered.push((BOOK[t].packed>>32).to_i64())
+        let event=h.arrival_details[i].to_u64()<<16
+        public.entries.push(LiveEntry {cause:live_entry_cause(event>>16),turn:(event>>24).to_i64()})
+    }
+    if own {
+        for i in 0..std.num.min(h.banished,16) {
+            let t=h.exile[(h.banished-std.num.min(h.banished,16)+i)&15].to_u64()
+            if t!=0 && t<BOOK.len() { r.banished.push((BOOK[t].packed>>32).to_i64()) }
+        }
+    }
+    for i in 0..std.num.min(h.exile_count,8) {
+        let x=h.public_exile[(h.exile_count-std.num.min(h.exile_count,8)+i)&7].to_u64()
+        if (x&65535)<2 { continue }
+        let card=(BOOK[(x&65535)-1].packed>>32).to_i64()
+        public.banished.push(LiveBanish {card,cause:byte((x>>16)&15)})
+        if !own { r.banished.push(card) }
+    }
+    r.banished_hidden=(h.banished-std.num.min(h.banished,r.banished.len())).to_i64()
+    export_tutors(h,mut public.tutors)
+    if !public.cards.is_empty() || !public.entries.is_empty() || !public.banished.is_empty() || !public.tutors.is_empty() {
+        r.public_history=.Some(public)
+    }
+    for j in 0..std.num.min(h.gy,256) {
+        let item=h.cemetery[j]
+        let reason=item.flags&15
+        let burn=reason==8 || reason==9
+        if burn { r.graveyard_burns.push(LiveBurn {slot:j,hand_full:reason==9}) }
+        if !own && burn { continue }
+        let id=BOOK[item.token.to_u64()].packed>>32
+        r.graveyard.push(id.to_i64())
+        if burn || reason==0 { continue }
+        let row=LiveGraveInfo {slot:j,cause:live_cause(reason),private_copy:own && (item.kind&1)!=0,
+            from_token:own && (item.kind&4)!=0}
+        if (item.kind&2)!=0 && (own || (item.kind&1)==0) { row.origin=.Some("transformed") }
+        else if (item.flags&32)!=0 && (own || (item.kind&1)==0 || id>=90000000) {
+            row.origin=.Some(if id>=90000000 { "token" } else { "generated" })
+        }
+        r.graveyard_info.push(row)
+    }
+    let dead=std.num.min(h.dead,256)
+    let lost=std.num.min(h.lost,64)
+    let i:u64=0
+    let j:u64=0
+    while i<dead || j<lost {
+        if j<lost && (i==dead || h.prior_deaths[j].to_u64()<=i) {
+            let item=h.shrines[j]
+            r.destroyed.push(destroy_view(item,true,item.flags,own))
+            j+=1
+        } else {
+            let item=h.casualties[i]
+            let flags=if dead-i<=8 { byte((h.deaths[i&7].to_u64()>>16)&255) } else { item.flags }
+            r.destroyed.push(destroy_view(item,false,flags,own,h.reanimated_deaths[i]!=0))
+            i+=1
+        }
+    }
+}

@@ -1,0 +1,55 @@
+namespace swb
+
+@overflow(wrap)
+priv fn privileged(g: Battle, who: u64, modern: bool, top: bool, mut out: [u8]) {
+    if out.len() < 256 { return }
+    for x in mut out { x = 0 }
+    let other = 1-who
+    let q: view Player = g.players[other]
+    let bag: u64 = if modern { 90 } else { 72 }
+    hand_slots_private(g,other,modern,mut out[0..bag])
+    sorted_bag(q,modern,mut out[bag..bag+80])
+    let th: u64 = if modern { 170 } else { 164 }
+    let next = std.num.min(q.maximum+1,10)
+    let unlock: u64 = if other==g.first { 5 } else { 4 }
+    let lo: u64 = 255
+    let hi: u64 = 0
+    for i in 0..q.cards {
+        let c = q.hand[i]
+        let cost = c & 127
+        let atk = byte((c>>14)&127)
+        let info = definition(c>>32)
+        if cost<=next {
+            out[th]+=1
+            if info.category==CARD_FOLLOWER {
+                let printed_kw=info.original
+                if (printed_kw&1)!=0 { out[th+1]=byte(out[th+1].to_u64()+atk.to_u64()) }
+                if (printed_kw&4)!=0 { out[th+2]+=1 }
+            }
+        }
+        if modern {
+            lo=std.num.min(lo,cost)
+            hi=std.num.max(hi,cost)
+            out[th+5]=byte(out[th+5].to_u64()+atk.to_u64())
+            out[th+5+info.category.to_u64()]+=1
+        }
+    }
+    out[th+3]=byte(bit_if(q.turns+1>=unlock,1))
+    out[th+4]=byte(bit_if(q.turns+1>=unlock+2,1))
+    if modern {
+        out[th+9]=byte(lo)
+        out[th+10]=byte(hi)
+        out[th+11]=byte(bit_if(top,1))
+    }
+    if !modern || top {
+        let at: u64 = if modern { 186 } else { 152 }
+        for side in 0..2 {
+            let seat = side ^ who
+            let n = g.players[seat].left
+            for i in 0..std.num.min(n,3) {
+                let card = deck_at(g,seat,n-1-i)
+                put16(mut out,at+6*side+2*i,token(card>>32)+bit_if(modern,1))
+            }
+        }
+    }
+}

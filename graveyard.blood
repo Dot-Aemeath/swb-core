@@ -1,0 +1,157 @@
+namespace swb
+
+priv fn shadows(p:Player) ->u64 { p.history.arrivals+p.bonus_shadows-p.used_shadows }
+
+priv fn reanimate(mut g:Battle,f:Frame,op:Instruction,ceiling:u64) {
+    let s=f.seat.to_u64()
+    let best:u64=0
+    let n:u64=0
+    let pool:[u16;256]=[0;256]
+    for j in 0..std.num.min(g.players[s].history.dead,256) {
+        let rec=g.players[s].history.casualties[j]
+        let c=BOOK[rec.token.to_u64()]
+        let price=c.packed&127
+        if price>ceiling || price<best || c.category!=CARD_FOLLOWER { continue }
+        if price>best { n=0
+            best=price }
+        pool[n]=rec.token
+        n+=1
+    }
+    if n==0 { return }
+    if (g.seeded==0) && n>1 { g.chance=1
+        return }
+    let chosen=if (g.seeded!=0) { g.random.below(n) } else { 0 }
+    let copy=summon_via(mut g,s,BOOK[pool[chosen].to_u64()].packed,0,true,7)
+    if copy!=0 {
+        signal(mut g,EV_REANIMATE_RESOLVED,s,copy,BOOK[pool[chosen].to_u64()].packed>>32,best)
+        bind_one(mut g,f,op,copy)
+    }
+}
+
+priv fn is_grave(t:u8) ->bool {
+    t==T_OWN_GRAVEYARD_CARD || t==T_ALL_OWN_GRAVEYARD_CARDS || t==T_RANDOM_OWN_GRAVEYARD_CARD
+}
+
+priv fn grave_match(item:LedgerEntry,op:Instruction) ->bool {
+    if op.card!=0 && item.token!=op.card { return false }
+    if op.kind==OP_SUMMON_FROM_GRAVEYARD || (op.flags&F_GRAVEYARD_FOLLOWER_ONLY)!=0 {
+        return BOOK[item.token.to_u64()].category==CARD_FOLLOWER
+    }
+    true
+}
+
+priv fn grave_size(p:Player,op:Instruction) ->u64 {
+    let total:u64=0
+    for i in 0..std.num.min(p.history.gy,256) {
+        if grave_match(p.history.cemetery[i],op) { total+=1 }
+    }
+    total
+}
+
+priv fn grave_page(mut g:Battle) {
+    let s=g.request.seat.to_u64()
+    let op=PROGRAM[g.request.pc.to_u64()]
+    let offset=g.request.page.to_u64()*16
+    let n:u64=0
+    for i in 0..std.num.min(g.players[s].history.gy,256) {
+        let item=g.players[s].history.cemetery[i]
+        if !grave_match(item,op) { continue }
+        if n>=offset && n<offset+16 {
+            g.request.objects[n-offset]=object(REF_GRAVE,s,(i+1).to_u32())
+            g.request.options[n-offset]=byte(i)
+        }
+        n+=1
+    }
+    g.request.count=n
+}
+
+priv fn resolve_grave(mut g:Battle,f:Frame,op:Instruction) {
+    let s=f.seat.to_u64()
+    let n=grave_size(g.players[s],op)
+    if n==0 { cursor_after(mut g,f,op)
+        return }
+    if op.target==T_OWN_GRAVEYARD_CARD {
+        g.request=Request { kind:SELECT_GRAVE,seat:f.seat,id:f.id.to_u64(),pc:f.pc,subject:f.source,scope:f.scope,bound:1 }
+        grave_page(mut g)
+        stage(mut g,f)
+        return
+    }
+    cursor_after(mut g,f,op)
+    let all=op.target==T_ALL_OWN_GRAVEYARD_CARDS
+    if !all && (g.seeded==0) && n>1 { g.chance=1
+        return }
+    let k=if all || (g.seeded==0) { 0 } else { g.random.below(n) }
+    let i:u64=0
+    while i<g.players[s].history.gy {
+        if !grave_match(g.players[s].history.cemetery[i&255],op) { i+=1
+            continue }
+        if k>0 { k-=1
+            i+=1
+            continue }
+        let before=g.players[s].history.gy
+        use_grave(mut g,op,object(REF_GRAVE,s,(i+1).to_u32()))
+        if !all { break }
+        if g.players[s].history.gy==before { i+=1 }
+    }
+    schedule_events(mut g)
+}
+
+priv fn extract_grave(mut h:History,ix:u64) {
+    h.gy-=1
+    for i in ix..h.gy { h.cemetery[i&255]=h.cemetery[(i+1)&255] }
+    for j in 0..std.num.min(h.gy,32) {
+        let i=h.gy-j-1
+        let r=h.cemetery[i&255]
+        h.graves[i&31]=r.token.to_u32()|(r.flags.to_u32()<<16)|(r.kind.to_u32()<<24)
+    }
+}
+
+priv fn use_grave(mut g:Battle,op:Instruction,obj:u32) {
+    let s=owner_of(obj)
+    let ix=(obj>>4).to_u64()-1
+    if ix>=g.players[s].history.gy { return }
+    let item=g.players[s].history.cemetery[ix&255]
+    let c=BOOK[item.token.to_u64()]
+    let created=(item.flags&32)!=0
+    if op.kind==OP_SUMMON_FROM_GRAVEYARD {
+        if g.players[s].count>=5 || c.category!=CARD_FOLLOWER { return }
+        let i=g.players[s].count
+        summon_entity(mut g,s,c.packed,0,created,5,item.entity.to_u32())
+        signal(mut g,EV_GRAVEYARD_CARD_SUMMONED,s,at_board(g,s,i),c.packed>>32,1)
+        g.players[s].board[i].source_token=bit8((item.kind&4)!=0)
+        set_origin(mut g,at_board(g,s,i),if (item.kind&2)!=0 { 4 } else { 0 },(item.kind&1)!=0)
+    } else if op.kind==OP_RETURN_FROM_GRAVEYARD_TO_HAND {
+        let j=g.players[s].cards
+        if j>=9 { return }
+        g.players[s].hand[j]=c.packed
+        let origin=if (item.kind&2)!=0 { 4+(item.kind&1) } else if (item.kind&1)!=0 { 2 } else { 0 }
+        g.players[s].held[j]=CardState {entity:item.entity.to_u32(),origin,source_token:bit8((item.kind&4)!=0)}
+        g.players[s].spells[j]=0
+        g.players[s].boosts[j]=0
+        g.players[s].created[j]=bit8(created)
+        g.players[s].shown[j]=1
+        g.players[s].cards+=1
+        if hand_listener(c.packed>>32) { g.players[s].hand_watch+=1 }
+        announce(mut g,EV_GRAVEYARD_CARD_RETURNED,s,obj,c.packed>>32)
+    } else if op.kind==OP_BANISH_FROM_GRAVEYARD {
+        exile_private(mut g,s,c.packed>>32,3)
+        signal(mut g,EV_GRAVEYARD_CARD_BANISHED,s,object(REF_GRAVE,s,item.entity.to_u32()),c.packed>>32,1)
+    } else { return }
+    extract_grave(mut g.players[s].history,ix)
+}
+
+priv fn grave_arrival(mut g:Battle,s:u64,id:u64,reason:u64,derived:bool,entity:u32) {
+    let key=entity
+    if key==0 { g.entities+=1
+        key=g.entities.to_u32() }
+    bury(mut g.players[s].history,id,reason,derived,key)
+    if !observing(g) { return }
+    let ev=captured(g,EV_GRAVEYARD_ENTERED,s,object(REF_GRAVE,s,key),id)
+    if derived { ev.flags=ev.flags|SIGNAL_DERIVED }
+    if id>=90000000 { ev.flags=ev.flags|SIGNAL_TOKEN }
+    ev.amount=1
+    deliver(mut g,ev)
+    ev.kind=EV_SHADOWS_CHANGED
+    deliver(mut g,ev)
+}
+

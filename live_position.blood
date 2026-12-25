@@ -1,0 +1,218 @@
+namespace swb
+
+// External positions are player-relative. The viewer is always seat zero
+// and acts next. Do not assign or inspect the other player's private cards.
+priv fn probe_side(r:ProbeSide,half:i64) ->Option<LiveSide> {
+    if r.class_id<0 || r.class_id>7 || r.board.len()>5 || r.hand.len()>9 { return .None }
+    let filler=live_filler(r.class_id.to_u64()).to_i64()
+    let side=LiveSide {class_id:r.class_id,hp:r.hp,pp:r.pp,max_pp:r.max_pp ?? r.pp,evo:r.evo,
+        super_evo:r.super_evo,turns_started:r.turns_started ?? half,hand:r.hand.clone(),deck:r.deck.clone(),
+        initial_deck_size:.Some(40)}
+    if side.deck.is_empty() { for _ in 0..20 { side.deck.push(filler) } }
+    for _ in 0..40 { side.deck_list.push(filler) }
+    for item in r.board {
+        side.board.push(LiveBoard {kind:"unit",card:item.card ?? filler,atk:item.atk,hp:item.hp,
+            summoned_this_turn:!item.can_attack,evolved:item.evolved,super_evolved:item.super_evolved,kw:item.kw.clone()})
+    }
+    .Some(side)
+}
+
+priv fn resolve_turn(spec:LiveSpec) ->u64 {
+    if spec.first<0 || spec.first>1 { return 0 }
+    if spec.turn is .Some(n) {
+        if n<1 || n==9223372036854775807 { return 0 }
+        return n.to_u64()
+    }
+    let a=spec.me.turns_started
+    let b=spec.opp.turns_started
+    if a<0 || b<0 || a>=9223372036854775807-b { return 0 }
+    std.num.max(1,(a+b).to_u64())
+}
+
+priv fn live_activity(mut p:Player,kind:u8,ids:[i64]) ->bool {
+    if p.activities+ids.len()>128 { return false }
+    for id in ids {
+        let tok=live_id(id)
+        if tok==0 { return false }
+        record_use(mut p,kind,BOOK[tok].name,tok.to_u16())
+    }
+    true
+}
+
+priv fn live_resources(r:LiveSide,second:bool) ->Option<Player> {
+    if r.class_id<0 || r.class_id>7 || r.hp<0 || r.hp>65535 || r.turns_started<0 ||
+        !live_u8(r.pp) || !live_u8(r.max_pp) || !live_u8(r.evo) || !live_u8(r.super_evo) ||
+        r.followers_evolved_this_match<0 || r.leader_barrier_charges<0 || r.cards_played_this_turn<0 ||
+        r.follower_leader_attacks_last_turn<0 || r.follower_leader_attacks_this_turn<0 { return .None }
+    let p=Player {class_id:r.class_id.to_u64(),hp:r.hp.to_u64(),max_hp:std.num.max(natural(r.max_hp ?? 20),r.hp.to_u64()),
+        maximum:r.max_pp.to_u64(),mana:r.pp.to_u64(),turns:r.turns_started.to_u64(),
+        ep:r.evo.to_u64(),sep:r.super_evo.to_u64(),cards:0,left:0,evolved:bit8(r.evolved_this_turn),
+        super_used:bit8(r.super_evolved_this_turn),played:r.cards_played_this_turn.to_u64(),attacks:r.attackers_this_turn.len(),
+        bonus:bit8(r.extra_pp_available ?? second),pending:bit8(r.extra_pp_pending),paid:bit8(r.extra_pp_active && !r.extra_pp_pending),
+        uses:natural(r.extra_pp_uses ?? 0),evolved_count:r.followers_evolved_this_match.to_u64(),
+        face_count:r.follower_leader_attacks_this_turn.to_u64(),previous_face:r.follower_leader_attacks_last_turn.to_u64(),
+        face:bit8(r.follower_leader_attacks_this_turn>0),last_face:bit8(r.follower_leader_attacks_last_turn>0),
+        barrier:r.leader_barrier_charges.to_u64(),rally:natural(r.cooperation ?? 0)}
+    if r.initial_deck_size is .Some(initial) {
+        if initial>65534 { return .None }
+        p.history.initial=(initial+1).to_u16()
+    }
+    if r.empty_deck_outcome is .Some(outcome) {
+        if outcome!="victory" && outcome!="defeat" { return .None }
+        p.won_empty=bit8(outcome=="victory")
+    }
+    if !live_activity(mut p,1,r.cards_used_this_turn) || !live_activity(mut p,2,r.attackers_this_turn) ||
+        !live_activity(mut p,3,r.amulets_activated_this_turn) { return .None }
+    p.history.activation_count=r.amulets_activated_this_turn.len()
+    .Some(p)
+}
+
+priv fn live_originals(mut lane:Lane,s:u64,r:LiveSide,own:bool) ->bool {
+    let rev:Vec<i64>=if !own { r.revealed.clone() } else { [] }
+    if !own { rev.sort() }
+    let n=if own { if r.deck_list.is_empty() { r.deck.len() } else { r.deck_list.len() } }
+        else { rev.len()+r.hand_hidden+r.deck_count }
+    let filler=live_filler(r.class_id.to_u64()).to_i64()
+    for i in 0..40 {
+        if i>=n { lane.decks[40*s+i]=0
+            continue }
+        let id=if own { if r.deck_list.is_empty() { r.deck[i] } else { r.deck_list[i] } }
+            else if i<rev.len() { rev[i] } else { filler }
+        let tok=live_id(id)
+        if tok==0 { return false }
+        lane.decks[40*s+i]=BOOK[tok].packed
+    }
+    true
+}
+
+priv fn recover_side(mut lane:Lane,s:u64,r:LiveSide,own:bool) ->bool {
+    let .Some(p)=live_resources(r,lane.state.first!=s) else { return false }
+    lane.state.players[s]=p
+    if !restore_hand(mut lane.state,s,r,own) || !restore_live_deck(mut lane.state,s,r,own) ||
+        !restore_board(mut lane.state,s,r.board) || !restore_history(mut lane.state,s,r,own) ||
+        !restore_leaders(mut lane.state,s,r) { return false }
+    live_originals(mut lane,s,r,own)
+}
+
+priv fn build_live(spec:LiveSpec,probe:bool=false) ->Option<Lane> {
+    let number=resolve_turn(spec)
+    if number==0 || spec.me.class_id<0 || spec.me.class_id>7 || spec.opp.class_id<0 ||
+        spec.opp.class_id>7 { return .None }
+    let a=spec.me.class_id.to_u64()
+    let b=spec.opp.class_id.to_u64()
+    let decks:[u64;80]=[0;80]
+    for i in 0..40 {
+        decks[i]=definition(live_filler(a)).packed
+        decks[40+i]=definition(live_filler(b)).packed
+    }
+    // Match the allocations and RNG stream of two keep-all exchanges.
+    let lane=fixed_first(SeedTable.new(),decks,spec.seed,a,b,spec.first.to_u64())
+    if !advance(mut lane,45) || !advance(mut lane,45) || lane.state.phase!=2 || lane.state.request.count!=0 ||
+        !set_scenario_order(mut lane.state,spec.first,0,number.to_i64()) { return .None }
+    if !recover_side(mut lane,0,spec.me,true) || !recover_side(mut lane,1,spec.opp,probe) ||
+        !restore_leader_damage(mut lane.state,0,spec.me.leader_damage_modifiers) ||
+        !restore_leader_damage(mut lane.state,1,spec.opp.leader_damage_modifiers) { return .None }
+    let rng=SearchRng.new(spec.seed)
+    if !sample_known_effects(mut lane.state.players[1],mut rng) { return .None }
+    if !restore_fusions(mut lane.state,spec) { return .None }
+    if !link_copy_material_refs(mut lane.state,spec) { return .None }
+    .Some(lane)
+}
+
+priv fn build_probe(spec:ProbeSpec) ->Option<Lane> {
+    if spec.turn<1 || spec.turn==9223372036854775807 { return .None }
+    let half=(spec.turn+1)/2
+    let .Some(me)=probe_side(spec.me,half) else { return .None }
+    let .Some(opp)=probe_side(spec.opp,half) else { return .None }
+    build_live(LiveSpec {seed:spec.seed,turn:.Some(spec.turn),me,opp},true)
+}
+
+priv fn side_view(lane:Lane,s:u64,viewer:u64) ->LiveSide {
+    let own=s==viewer
+    let g:view Battle=lane.state
+    let p:view Player=g.players[s]
+    let r=LiveSide {class_id:p.class_id.to_i64(),hp:p.hp.to_i64(),max_hp:.Some(p.max_hp.to_i64()),
+        pp:p.mana.to_i64(),max_pp:p.maximum.to_i64(),evo:p.ep.to_i64(),super_evo:p.sep.to_i64(),
+        turns_started:p.turns.to_i64(),evolved_this_turn:(p.evolved!=0),super_evolved_this_turn:(p.super_used!=0),
+        cards_played_this_turn:p.played.to_i64(),shadows:shadows(p).to_i64(),extra_pp_available:.Some((p.bonus!=0)),
+        extra_pp_uses:.Some(p.uses.to_i64()),extra_pp_active:(p.paid!=0) || (p.pending!=0),extra_pp_pending:(p.pending!=0),deck_count:p.left,
+        leader_barrier_charges:p.barrier.to_i64(),followers_evolved_this_match:p.evolved_count.to_i64(),
+        follower_leader_attacks_this_turn:p.face_count.to_i64(),follower_leader_attacks_last_turn:p.previous_face.to_i64()}
+    if p.history.initial!=0 { r.initial_deck_size=.Some(p.history.initial.to_u64()-1) }
+    if p.rally!=0 { r.cooperation=.Some(p.rally.to_i64()) }
+    if (p.won_empty!=0) { r.empty_deck_outcome=.Some("victory") }
+    for j in 0..p.activities {
+        let action=p.history.actions[j]
+        let tok=p.history.action_tokens[j].to_u64()
+        if tok==0 || tok>=BOOK.len() { continue }
+        let id=(BOOK[tok].packed>>32).to_i64()
+        if action>>12==1 { r.cards_used_this_turn.push(id) }
+        else if action>>12==2 { r.attackers_this_turn.push(id) }
+        else if action>>12==3 { r.amulets_activated_this_turn.push(id) }
+    }
+    live_hand_view(g,s,viewer,mut r)
+    if own {
+        live_deck_view(g,s,mut r)
+        for j in 0..40 {
+            let id=lane.decks[40*s+j]>>32
+            if id!=0 { r.deck_list.push(id.to_i64()) }
+        }
+    }
+    live_history_view(g,s,own,mut r)
+    live_leader_view(g,s,viewer,mut r)
+    live_fusions_view(g,s,viewer,mut r)
+    for j in 0..p.count { r.board.push(visible_board(g,s,j,own)) }
+    r
+}
+
+priv fn project_live(lane:Lane,viewer:u64,seed:u64) ->LiveSpec {
+    LiveSpec {seed,turn:.Some(lane.state.turn.to_i64()),first:(lane.state.first^viewer).to_i64(),
+        me:side_view(lane,viewer,viewer),opp:side_view(lane,1-viewer,viewer)}
+}
+
+priv fn decode_live(raw:[u8],probe:bool) ->Option<Lane> {
+    if probe {
+        let .Ok(spec)=try std.json.decode_bytes<ProbeSpec>(raw) else { return .None }
+        return build_probe(spec)
+    }
+    let .Ok(spec)=try std.json.decode_bytes<LiveSpec>(raw) else { return .None }
+    build_live(spec)
+}
+
+priv fn load_public_position(mut lanes:[Lane],spec:[u8],mut metadata:[u64],probe:bool) ->u32 {
+    if lanes.len()!=1 || metadata.len()!=84 || spec.is_empty() { return 0 }
+    let .Some(lane)=decode_live(spec,probe) else { return 0 }
+    for s in 0..2 {
+        let cls=lane.state.players[s].class_id
+        for j in 0..40 { metadata[40*s+j]=live_filler(cls) }
+        metadata[80+s]=cls
+    }
+    metadata[82]=lane.seed
+    metadata[83]=lane.state.first
+    lanes[0]=lane
+    1
+}
+
+@export("swb_live_position")
+pub fn read_live(mut lanes:[Lane],spec:[u8],mut metadata:[u64]) ->u32 {
+    load_public_position(mut lanes,spec,mut metadata,false)
+}
+
+@export("swb_scenario")
+pub fn read_probe(mut lanes:[Lane],spec:[u8],mut metadata:[u64]) ->u32 {
+    load_public_position(mut lanes,spec,mut metadata,true)
+}
+
+@export("swb_live_view")
+pub fn write_live(lanes:[Lane],viewer:u64,seed:u64,mut out:[u8],mut length:[u64]) ->u32 {
+    if lanes.len()!=1 || viewer>1 || length.len()!=1 || !valid_visible_fusions(lanes[0].state,viewer) { return 0 }
+    let spec=project_live(lanes[0],viewer,seed)
+    let wire=""
+    emit_LiveSpec(spec,mut wire)
+    let bytes:[u8]=wire
+    length[0]=bytes.len()
+    if out.len()>=bytes.len() {
+        for i in 0..bytes.len() { out[i]=bytes[i] }
+    }
+    1
+}

@@ -1,0 +1,196 @@
+namespace swb
+
+// Compare the policy index, action metadata and the typed command entry.
+// The payment bands deliberately include both sides of every printed mode.
+priv fn port_observation(g:Battle,s:u64) ->[u8;1792] {
+    let out:[u8;1792]=[0;1792]
+    observe(g,s,true,mut out)
+    out
+}
+
+priv fn port_same_state(a:Battle,b:Battle) {
+    assert a.active()==b.active() && a.turn==b.turn && a.winner==b.winner
+    assert a.random.digest()==b.random.digest()
+    assert state_key(a)==state_key(b)
+    assert a.entities==b.entities && a.flow.top==b.flow.top && a.request.count==b.request.count
+    let x=a.mask()
+    let y=b.mask()
+    assert x.lo==y.lo && x.hi==y.hi
+    assert a.tape.size==b.tape.size
+    for i in 0..a.tape.size { assert a.tape.words[i]==b.tape.words[i] }
+    for s in 0..2 {
+        let one=port_observation(a,s)
+        let two=port_observation(b,s)
+        for i in 0..1792 { assert one[i]==two[i] }
+        assert a.players[s].left==b.players[s].left
+        for j in 0..a.players[s].left { assert deck_at(a,s,j)==deck_at(b,s,j) }
+    }
+}
+
+priv fn port_verify_command(g:Battle,action:u64,focus:u64,kind:u64,slot:u64,mode:u64,
+    cost:u64,flags:u64,view:[u8],mut mask:Mask,mut coverage:[u64;9]) {
+    let s=g.active()
+    let p=g.players[s]
+    let spent=(p.pending!=0) && cost==p.mana
+    assert !mask.contains(action)
+    mask.enable(action)
+    assert view[656+2*action].to_u64()==cost
+    assert view[657+2*action].to_u64()==(flags|bit_if(spent,32))
+    if kind==7 || (kind<5 && slot!=focus) { return }
+    let by_action=g.clone()
+    let direct=g.clone()
+    assert by_action.step(action)
+    if kind==6 {
+        mark(mut direct,11,s,0)
+        direct.players[s].pending=1
+        direct.players[s].bonus=0
+        direct.players[s].mana+=1
+    } else if kind==5 { activate_amulet(mut direct,s,slot) }
+    else if kind==4 { begin_fusion(mut direct,s,slot) }
+    else { command_play(mut direct,s,slot,mode) }
+    drive(mut direct)
+    port_same_state(by_action,direct)
+    if kind<4 || kind==5 {
+        let id=if kind==5 { p.board[slot].id } else { p.hand[slot]>>32 }
+        let found=false
+        for i in 0..(by_action.tape.size/2) {
+            let head=by_action.tape.words[2*i]
+            let note_kind=head&255
+            if (kind==5 && note_kind==31) || (kind<4 && (note_kind==6 || note_kind==7)) {
+                assert (head>>8)&1==s
+                assert by_action.tape.words[2*i+1]&4294967295==id
+                if kind!=5 {
+                    let charged=head>>33
+                    if kind==0 { assert charged==0 }
+                    else {
+                        assert charged==cost
+                        assert (head>>17)&65535==kind-1
+                    }
+                }
+                found=true
+                break
+            }
+        }
+        assert found
+        assert (tape_count(by_action,12)!=0)==spent
+    }
+    coverage[kind]+=1
+    if spent { coverage[7]+=1 }
+    coverage[8]+=1
+}
+
+priv fn port_verify_actions(g:Battle,focus:u64,mut coverage:[u64;9]) {
+    let s=g.active()
+    let p=g.players[s]
+    let mask=g.mask()
+    let copy=g.clone()
+    let again=copy.mask()
+    assert mask.lo==again.lo && mask.hi==again.hi
+    let view=port_observation(g,s)
+    let host_view:[u8;1792]=[0;1792]
+    let lanes:[Lane;1]=[Lane {state:copy,decks:g.deck,seed:33}]
+    observe(lanes[0].state,s,true,mut host_view)
+    for i in 0..1792 { assert host_view[i]==view[i] }
+    let expected=Mask {}
+    port_verify_command(g,0,focus,7,0,0,0,0,view,mut expected,mut coverage)
+    for i in 0..p.cards {
+        let options=play_choices(g,s,i)
+        if options.normal {
+            port_verify_command(g,1+i,focus,0,i,0,p.hand[i]&127,0,view,mut expected,mut coverage)
+        }
+        assert options.count<=3
+        for k in 0..options.count.to_u64() {
+            let code=options.special[k]
+            let at=79+3*i+k
+            if code==FORM_FUSION {
+                port_verify_command(g,at,focus,4,i,0,0,8,view,mut expected,mut coverage)
+            } else {
+                let mode=FORMS[code.to_u64()]
+                let tag=mode.kind.to_u64()
+                port_verify_command(g,at,focus,tag,i,code.to_u64(),mode.cost.to_u64(),1<<(tag-1),view,mut expected,mut coverage)
+            }
+        }
+    }
+    // The only follower in the fixture is a freshly summoned Mammoth.
+    // It cannot attack but either paid evolution is available.
+    assert p.count>0 && p.board[0].id==FIXTURE_MAMMOTH
+    port_verify_command(g,40,focus,7,0,0,0,0,view,mut expected,mut coverage)
+    port_verify_command(g,106,focus,7,0,0,0,0,view,mut expected,mut coverage)
+    if p.count>1 && can_activate(g,s,1) {
+        let cost=definition(p.board[1].id).activation.to_u64()-1
+        port_verify_command(g,41,focus,5,1,0,cost,16,view,mut expected,mut coverage)
+    }
+    if (p.bonus!=0) {
+        port_verify_command(g,111,focus,6,0,0,0,32,view,mut expected,mut coverage)
+    }
+    assert expected.lo==mask.lo && expected.hi==mask.hi
+    for i in 0..112 {
+        if !mask.contains(i) { assert view[656+i*2]==0 && view[657+i*2]==0 }
+    }
+    let other=port_observation(g,1-s)
+    for i in 656..880 { assert other[i]==0 }
+}
+
+priv fn port_price_band(mut g:Battle,s:u64,slot:u64,token:u64,mut coverage:[u64;9]) {
+    let c=BOOK[token]
+    let id=c.packed>>32
+    let old=g.players[s].hand[slot]>>32
+    if hand_listener(old) { g.players[s].hand_watch-=1 }
+    if hand_listener(id) { g.players[s].hand_watch+=1 }
+    g.players[s].hand[slot]=c.packed
+    let limits:u64=(1<<std.num.min(10,c.packed&127)) | (1<<10)
+    let k=c.modes.to_u64()
+    while k!=0 {
+        let m=FORMS[k]
+        let fee=m.cost.to_u64()
+        limits=limits | (1<<fee) | (1<<(std.num.max(1,fee)-1))
+        if m.more==0 { break }
+        k+=1
+    }
+    for pp in 0..11 {
+        if (limits&(1<<pp))==0 { continue }
+        g.players[s].mana=pp
+        g.players[s].pending=bit8(s==1 && pp!=0)
+        port_verify_actions(g,slot,mut coverage)
+    }
+    if c.activation!=0 {
+        // The Rust position installs an Amulet directly, including for a
+        // follower whose crystallized form is the source of the activation.
+        g.players[s].history.auxiliary+=1
+        g.players[s].board[1]=Unit {id,remaining:0}
+        g.players[s].count+=1
+        register_unit(mut g,s,1)
+        g.players[s].rally-=1
+        g.players[s].perm[1]=Permanent {amulet:1}
+        g.players[s].mana=c.activation.to_u64()-1
+        g.players[s].pending=bit8(s==1 && g.players[s].mana!=0)
+        port_verify_actions(g,9,mut coverage)
+    }
+}
+
+test "action_contract::catalog_actions_agree_with_direct_commands_at_cost_boundaries" {
+    let coverage:[u64;9]=[0;9]
+    for s in 0..2 {
+        let base=fixture_start(s,33,10001110)
+        base.turn=16
+        base.first=1-s
+        base.players[0].class_id=4
+        base.players[1].class_id=5
+        base.players[s].bonus=bit8(s==0)
+        base.players[s].maximum=10
+        for owner in 0..2 {
+            let obj=enter_card(mut base,owner,definition(FIXTURE_MAMMOTH).packed,0,false,false,0)
+            assert obj!=0
+        }
+        while base.players[s].cards<9 { give(mut base,s,10001110) }
+        for t in 1..BOOK.len() {
+            let g=base.clone()
+            port_price_band(mut g,s,8*s,t,mut coverage)
+        }
+    }
+    let expected:[u64;9]=[3842,228,10,10,8,86,2121,1052,6305]
+    for i in 0..9 {
+        assert coverage[i]>0
+        if BOOK.len()==983 { assert coverage[i]==expected[i] }
+    }
+}

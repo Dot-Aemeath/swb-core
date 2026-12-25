@@ -1,0 +1,177 @@
+namespace swb
+
+priv fn live_faith_ability(ability:u8) ->str {
+    if ability==1 { "sasanid_evolve_leader_damage" }
+    else if ability==2 { "yidmetra_enhance_allied_buff" }
+    else { "" }
+}
+
+priv fn emblem_grants_empty_victory(code:u8) ->bool {
+    let pc=EMBLEMS[code.to_u64()].gain.to_u64()
+    while pc!=0 {
+        let op=PROGRAM[pc]
+        if op.kind==OP_SET_EMPTY_DECK_OUTCOME && op.variant!=0 { return true }
+        if op.more==0 { break }
+        pc+=1
+    }
+    false
+}
+
+// Rebind abilities to the loaded program. A JSON snapshot names an ability
+// but cannot supply instructions or a program counter for its execution.
+priv fn live_faith(row:LiveFaith,entity:u32,index:u64) ->Option<LeaderObject> {
+    if row.value<0 || row.value>65535 || !live_u8(row.mode_selection_bonus) ||
+        row.granted_abilities.len()>255 { return .None }
+    let code=for i in 1..FAITHS.len() { if live_faith_name(i)==row.id { break byte(i) } } else { 0 }
+    if code==0 { return .None }
+    let id=BOOK[FAITHS[code.to_u64()].source.to_u64()].packed>>32
+    let a=LeaderObject {entity,cid:id.to_u32(),faith:code,order:(1+index).to_u16(),
+        progress:row.value.to_u16(),bonus:row.mode_selection_bonus.to_u8()}
+    for name in row.granted_abilities {
+        let ok=for op in PROGRAM {
+            if op.kind==OP_GRANT_FAITH_ABILITY && op.faith==code && live_faith_ability(op.variant)==name {
+                if a.stacks!=0 && a.grant!=op.body { return .None }
+                a.ability=op.variant
+                a.grant=op.body
+                a.stacks+=1
+                break true
+            }
+        } else { false }
+        if !ok { return .None }
+    }
+    .Some(a)
+}
+
+priv fn live_crest(row:LiveEmblem,entity:u32,index:u64,turn:u64) ->Option<LeaderObject> {
+    let code=for i in 1..EMBLEMS.len() { if live_crest_name(i)==row.id { break byte(i) } } else { 0 }
+    if code==0 { return .None }
+    let .Some(countdown)=live_countdown(row.countdown,0) else { return .None }
+    let .Some(before)=live_countdown(row.countdown_before,countdown) else { return .None }
+    let def=EMBLEMS[code.to_u64()]
+    let a=LeaderObject {entity,cid:def.source,definition:code,countdown,before,order:(1+index).to_u16()}
+    for item in row.activation_counts {
+        if item.len()!=2 || item[1]<0 || item[1]>65535 { return .None }
+        if item[0]==0 { a.progress=item[1].to_u16() }
+        else if item[0]==1 { a.second=item[1].to_u16() }
+        else { return .None }
+    }
+    for i in row.once_per_turn_used {
+        if i==0 { a.activated=byte(turn) }
+        else if i==1 { a.used_second=byte(turn) }
+        else { return .None }
+    }
+    if !recover_listener(a.cid.to_u64(),ZONE_LEADER_AREA,row.listeners,turn,mut a.progress,mut a.activated) { return .None }
+    if !restore_random_choices(row.random_choice_history,mut a.random_a,mut a.random_b) { return .None }
+    .Some(a)
+}
+
+priv fn restore_leaders(mut g:Battle,s:u64,r:LiveSide) ->bool {
+    if r.faiths.len()+r.emblems.len()>5 { return false }
+    // Public reload allocates emblem IDs before faith IDs. Runtime lookup
+    // keeps faiths first, followed by the emblems in acquisition order.
+    let base=g.entities
+    let offset=r.faiths.len()
+    for i in 0..r.emblems.len() {
+        for j in 0..i { if r.emblems[i].id==r.emblems[j].id { return false } }
+        let .Some(a)=live_crest(r.emblems[i],(base+i+1).to_u32(),i,g.turn) else { return false }
+        g.players[s].leader[offset+i]=a
+    }
+    g.entities+=r.emblems.len()
+    for i in 0..offset {
+        for j in 0..i { if r.faiths[i].id==r.faiths[j].id { return false } }
+        g.entities+=1
+        let .Some(a)=live_faith(r.faiths[i],g.entities.to_u32(),i) else { return false }
+        g.players[s].leader[i]=a
+    }
+    g.players[s].nleader=offset+r.emblems.len()
+    g.players[s].emblems=r.emblems.len()
+    if r.empty_deck_outcome is .None {
+        for i in offset..g.players[s].nleader {
+            if emblem_grants_empty_victory(g.players[s].leader[i].definition) {
+                g.players[s].won_empty=1
+            }
+        }
+    }
+    true
+}
+
+priv fn restore_leader_damage(mut g:Battle,s:u64,rows:[WireLeader]) ->bool {
+    for m in rows {
+        let .Some(reset)=live_expiry(m.duration,m.expires_for_player,g.turn) else { return false }
+        if !valid_live_delta(m.value.amount) { return false }
+        if m.value.source is .Some(src) {
+            if m.duration!="while_source_in_play" || src.side<0 || src.side>1 { return false }
+            let t=src.side.to_u64()
+            if src.slot>=g.players[t].count || g.players[t].board[src.slot].id.to_i64()!=src.card { return false }
+            if m.value.amount< -127 || m.value.amount>127 { return false }
+            let exp_bits:u8=if m.expires_for_player is .Some(es) { byte((es.to_u64()+1)<<3) } else { 0 }
+            if m.value.mode=="set_zero_if_positive" {
+                g.players[t].perm[src.slot].aura_target=byte(s+1)|4|exp_bits
+                g.players[t].perm[src.slot].aura_damage=0
+            } else if m.value.mode=="additive" {
+                g.players[t].perm[src.slot].aura_target=byte(s+1)|exp_bits
+                g.players[t].perm[src.slot].aura_damage=m.value.amount.to_i8()
+            } else { return false }
+            continue
+        } else if m.duration=="while_source_in_play" { return false }
+        if m.value.mode=="set_zero_if_positive" {
+            g.players[s].prevented=1
+            g.players[s].protected_until=reset
+        } else if m.value.mode=="additive" {
+            if m.value.amount<0 { g.players[s].damage_reduction+=natural(-m.value.amount) }
+            else { g.players[s].damage_bonus+=m.value.amount.to_u64() }
+        } else { return false }
+    }
+    true
+}
+
+priv fn live_leader_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
+    let p:view Player=g.players[s]
+    for i in 0..p.nleader {
+        let a=p.leader[i]
+        if a.faith!=0 {
+            let f=LiveFaith {id:live_faith_name(a.faith.to_u64()),value:a.progress.to_i64(),
+                mode_selection_bonus:a.bonus.to_i64()}
+            for _ in 0..a.stacks.to_u64() { f.granted_abilities.push(live_faith_ability(a.ability)) }
+            r.faiths.push(f)
+        } else {
+            let row=LiveEmblem {id:live_crest_name(a.definition.to_u64()),countdown:live_clock_value(a.countdown),
+                countdown_before:live_clock_value(a.before),
+                listeners:visible_listener(a.cid.to_u64(),ZONE_LEADER_AREA,a.progress,a.activated,g.turn)}
+            if a.progress!=0 && row.listeners.is_empty() { row.activation_counts.push([0,a.progress.to_i64()]) }
+            if a.second!=0 { row.activation_counts.push([1,a.second.to_i64()]) }
+            if a.activated.to_u64()==g.turn && row.listeners.is_empty() { row.once_per_turn_used.push(0) }
+            if a.used_second.to_u64()==g.turn { row.once_per_turn_used.push(1) }
+            row.random_choice_history=export_random_choices(a.random_a,a.random_b)
+            r.emblems.push(row)
+        }
+    }
+    if (p.prevented!=0) {
+        let value=LiveLeaderDamage {mode:"set_zero_if_positive",amount:0}
+        r.leader_damage_modifiers.push(WireLeader {value,duration:live_duration(p.protected_until,g.turn),
+            expires_for_player:live_expiring_seat(p.protected_until,g.turn,g.active(),viewer)})
+    }
+    if p.damage_reduction!=0 {
+        let value=LiveLeaderDamage {mode:"additive",amount:-p.damage_reduction.to_i64()}
+        r.leader_damage_modifiers.push(WireLeader {value,duration:"permanent"})
+    }
+    if p.damage_bonus!=0 {
+        let value=LiveLeaderDamage {mode:"additive",amount:p.damage_bonus.to_i64()}
+        r.leader_damage_modifiers.push(WireLeader {value,duration:"permanent"})
+    }
+    let want=byte(s+1)
+    for t in 0..2 {
+        let q:view Player=g.players[t]
+        for j in 0..q.count {
+            let tg=q.perm[j].aura_target
+            if (tg&3)!=want { continue }
+            let prevented=(tg&4)!=0
+            let exp_code=(tg>>3)&3
+            let exp:Option<i64>=if exp_code!=0 { .Some(((exp_code.to_u64()-1)^viewer).to_i64()) } else { .None }
+            let src=LiveDamageSource {side:(t^viewer).to_i64(),slot:j,card:q.board[j].id.to_i64()}
+            let val=LiveLeaderDamage {mode:if prevented { "set_zero_if_positive" } else { "additive" },
+                amount:if prevented { 0 } else { q.perm[j].aura_damage.to_i64() },source:.Some(src)}
+            r.leader_damage_modifiers.push(WireLeader {value:val,duration:"while_source_in_play",expires_for_player:exp})
+        }
+    }
+}

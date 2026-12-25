@@ -1,0 +1,164 @@
+namespace swb
+
+test "public JSON preserves relative seats and omission rules" {
+    let source="{\"seed\":17,\"first\":1,\"turn\":15,\"me\":{\"class_id\":3,\"hand\":[10031310],\"hand_info\":[{\"spellboost\":9}]},\"opp\":{\"class_id\":7,\"board\":[{\"kind\":\"amulet\",\"card\":10663110}]}}"
+    let .Ok(spec)=try std.json.decode<LiveSpec>(source) else { assert false
+        return }
+    assert spec.seed==17 && spec.first==1 && spec.me.hp==20
+    assert spec.me.hand[0]==10031310 && spec.me.hand_info[0].spellboost==9
+    assert spec.opp.board[0].kind=="amulet" && spec.opp.board[0].card==10663110
+    let text=""
+    emit_LiveSpec(spec,mut text)
+    let .Ok(decoded)=try std.json.decode_bytes<LiveSpec>(text) else { assert false
+        return }
+    let again=""
+    emit_LiveSpec(decoded,mut again)
+    assert again==text
+}
+
+test "typed compact cards and zones reconstruct at both seats" {
+    let state=scenario(5,7)
+    let side=LiveSide {class_id:3}
+    side.hand.push(10031310)
+    side.deck.push(10001110)
+    side.board.push(LiveBoard {kind:"amulet",card:10663110})
+    side.board.push(LiveBoard {kind:"unit",card:10001110,hp:2,atk:2})
+    for s in 0..2 {
+        assert restore_board(mut state,s,side.board)
+        assert restore_hand(mut state,s,side,true)
+        assert restore_live_deck(mut state,s,side,true)
+        let r=LiveSide {class_id:3}
+        live_hand_view(state,s,s,mut r)
+        live_deck_view(state,s,mut r)
+        assert std.slice.eq(r.hand,side.hand) && std.slice.eq(r.deck,side.deck)
+        let c=visible_board(state,s,0,true)
+        assert c.kind=="amulet" && c.countdown is .Some(3)
+        let u=visible_board(state,s,1,true)
+        assert u.kind=="unit" && u.atk==2 && u.hp==2
+    }
+}
+
+test "the projected opponent has no secret hand or deck entries" {
+    let source="{\"seed\":10,\"turn\":17,\"me\":{\"class_id\":3,\"hand\":[10001110],\"deck\":[10001130]},\"opp\":{\"class_id\":7,\"hand_hidden\":3,\"deck_count\":9}}"
+    let .Some(l)=decode_live(source,false) else { assert false
+        return }
+    let spec=project_live(l,0,71)
+    assert spec.seed==71 && spec.me.hand[0]==10001110 && spec.me.deck[0]==10001130
+    assert spec.opp.hand.is_empty() && spec.opp.hand_hidden==3 && spec.opp.deck.is_empty() && spec.opp.deck_count==9
+    assert spec.opp.hand_info.is_empty() && spec.opp.deck_list.is_empty()
+    let body=""
+    emit_LiveSpec(spec,mut body)
+    assert decode_live(body,false) is .Some(_)
+}
+
+test "live board restores raw stats and exports temporary modifiers and capacity" {
+    let source="{\"seed\":5,\"turn\":8,\"me\":{\"class_id\":2,\"board\":[{\"kind\":\"unit\",\"card\":10001110,\"atk\":0,\"hp\":3,\"max_hp\":3,\"base_stats\":{\"atk\":2,\"hp\":3},\"stat_modifiers\":[{\"value\":{\"atk\":-5,\"hp\":0},\"duration\":\"until_end_of_turn\",\"expires_for_player\":0}],\"attack_capacity\":[{\"value\":2,\"duration\":\"until_end_of_turn\",\"expires_for_player\":0}],\"temporary_keywords\":[{\"value\":\"疾驰\",\"duration\":\"until_end_of_turn\",\"expires_for_player\":0}]}]},\"opp\":{\"class_id\":3}}"
+    let .Some(l)=decode_live(source,false) else { assert false
+        return }
+    let u=l.state.players[0].board[0]
+    let a=l.state.players[0].perm[0]
+    assert u.attack==0 && u.raw_attack==-3 && a.minus==3 && u.raw_max==3
+    assert u.capacity==2 && (u.temporary_attacks!=0) && u.temp_capacity==2 && (a.expires_now&1)!=0
+    let view=project_live(l,0,5)
+    let b=view.me.board[0]
+    assert b.base_stats is .Some(bs) && bs.atk==2 && bs.hp==3
+    assert b.stat_modifiers.len()==1 && b.stat_modifiers[0].value.atk==-5
+    assert b.attack_capacity.len()==1 && b.attack_capacity[0].value==2
+    assert b.temporary_keywords.len()==1 && b.temporary_keywords[0].value=="疾驰"
+}
+
+test "live restore accepts clue_depleted destroyed amulets and mjerrabaine empty victory fallback" {
+    let source="{\"seed\":9,\"turn\":6,\"me\":{\"class_id\":0,\"emblems\":[{\"id\":\"mjerrabaine_great_manifest\"}],\"destroyed\":[{\"card\":90001210,\"turn\":4,\"cause\":\"clue_depleted\"}]},\"opp\":{\"class_id\":3}}"
+    let .Some(l)=decode_live(source,false) else { assert false
+        return }
+    assert (l.state.players[0].won_empty!=0)
+    assert l.state.players[0].history.lost==1
+    let view=project_live(l,0,9)
+    assert view.me.empty_deck_outcome is .Some("victory")
+    assert view.me.destroyed.len()==1 && view.me.destroyed[0].cause=="clue_depleted"
+}
+
+test "live C ABI entrypoints load live, scenario, and two-step view buffer" {
+    let lanes=[empty_lane()]
+    let meta:[u64;84]=[0;84]
+    let probe="{\"seed\":12,\"turn\":7,\"me\":{\"class_id\":2,\"pp\":5,\"hand\":[10001110],\"board\":[{\"atk\":3,\"hp\":3}]},\"opp\":{\"class_id\":3,\"hp\":12,\"hand\":[10031310]}}"
+    assert read_probe(mut lanes,probe,mut meta)==1
+    assert meta[80]==2 && meta[81]==3 && meta[82]==12 && meta[83]==0
+    assert lanes[0].state.players[0].board[0].raw_attack==3 && lanes[0].state.players[1].cards==1
+    let len:[u64;1]=[0]
+    let tiny:[u8;4]=[0;4]
+    assert write_live(lanes,0,99,mut tiny,mut len)==1
+    assert len[0]>4
+    let buf=Vec.with_capacity<u8>(len[0])
+    for _ in 0..len[0] { buf.push(0) }
+    assert write_live(lanes,0,99,mut buf.items.slice_mut(0,len[0]),mut len)==1
+    let lanes2=[empty_lane()]
+    assert read_live(mut lanes2,buf.view_of(),mut meta)==1
+    assert lanes2[0].state.players[0].mana==5 && lanes2[0].state.players[1].hp==12 && lanes2[0].state.players[1].cards==1
+}
+
+test "live grants and random choice history roundtrip on board, hand, and emblems" {
+    let source="{\"seed\":4,\"turn\":10,\"me\":{\"class_id\":5,\"hand\":[10001110],\"hand_info\":[{\"granted_last_words\":[{\"card\":10953310,\"trigger\":\"play\",\"index\":0}]}],\"emblems\":[{\"id\":\"slaus_negative_wheel\",\"countdown\":2,\"random_choice_history\":[[\"slaus_negative_wheel\",[0,2]]]}],\"board\":[{\"kind\":\"unit\",\"card\":10574110,\"atk\":4,\"hp\":4,\"granted_last_words_emblems\":[\"rezeal_goddess_of_nacreheim\"],\"granted_turn_end\":[{\"card\":10214120,\"trigger\":\"super_evolve\",\"index\":1}],\"random_choice_history\":[[\"slaus_positive_wheel\",[1]]]}]},\"opp\":{\"class_id\":3}}"
+    let .Some(l)=decode_live(source,false) else { assert false
+        return }
+    assert l.state.players[0].held[0].last!=0
+    assert l.state.players[0].perm[0].last!=0 && l.state.players[0].perm[0].turn_end!=0
+    assert l.state.players[0].perm[0].random_b==2 && l.state.players[0].leader[0].random_a==5
+    let view=project_live(l,0,4)
+    assert view.me.hand_info[0].granted_last_words.len()==1
+    assert view.me.board[0].granted_last_words_emblems.len()==1 && view.me.board[0].granted_last_words_emblems[0]=="rezeal_goddess_of_nacreheim"
+    assert view.me.board[0].granted_turn_end.len()==1 && view.me.board[0].granted_turn_end[0].card==10214120
+    assert view.me.board[0].random_choice_history.len()==1 && view.me.emblems[0].random_choice_history.len()==1
+    let wire=""
+    emit_LiveSpec(view,mut wire)
+    assert decode_live(wire,false) is .Some(_)
+    // Reject unrelated non-grant operation reference.
+    let bad="{\"seed\":4,\"turn\":10,\"me\":{\"class_id\":5,\"board\":[{\"kind\":\"unit\",\"card\":10001110,\"atk\":2,\"hp\":2,\"granted_last_words\":[{\"card\":10001110,\"trigger\":\"play\",\"index\":0}]}]},\"opp\":{\"class_id\":3}}"
+    assert decode_live(bad,false) is .None
+}
+
+test "live fusions and spent materials roundtrip and redact opposing hidden sacrifices" {
+    let source="{\"seed\":8,\"turn\":9,\"me\":{\"class_id\":1,\"hand\":[10213310],\"fusions\":[{\"zone\":\"hand\",\"slot\":0,\"used_this_turn\":true,\"materials\":[{\"card\":10011110,\"into_card\":10213310,\"public_known\":false,\"sequence\":1}]}],\"spent_materials\":[{\"card\":10011110,\"into_card\":10213310,\"public_known\":true,\"sequence\":2}]},\"opp\":{\"class_id\":1,\"known_hand\":[{\"slot\":0,\"card\":10213310}],\"hand_hidden\":1,\"fusions\":[{\"zone\":\"hand\",\"slot\":0,\"materials\":[{\"into_card\":10213310,\"public_known\":false,\"sequence\":1}]}]}}"
+    let .Some(l)=decode_live(source,false) else { assert false
+        return }
+    assert l.state.materials.size==3
+    assert l.state.players[0].held[0].fusion!=0 && l.state.players[1].held[0].fusion!=0
+    let view=project_live(l,0,8)
+    assert view.me.fusions.len()==1 && view.me.fusions[0].used_this_turn
+    assert view.me.fusions[0].materials[0].card is .Some(10011110)
+    assert view.me.spent_materials.len()==1 && view.me.spent_materials[0].card is .Some(10011110)
+    assert view.opp.fusions.len()==1 && view.opp.fusions[0].materials[0].card is .None
+    let wire=""
+    emit_LiveSpec(view,mut wire)
+    assert decode_live(wire,false) is .Some(_)
+}
+
+test "live deck_changes and public_history tutors roundtrip cleanly" {
+    let source="{\"seed\":11,\"turn\":7,\"me\":{\"class_id\":3,\"deck\":[10001110],\"deck_changes\":[{\"insert\":{\"before\":20,\"candidates\":[10001110]}},{\"shown\":{\"through\":1,\"card_id\":10001110}},{\"unique\":{\"removed\":2}}],\"public_history\":{\"tutors\":[{\"source\":10001110,\"deck_step\":1,\"filter\":{\"card_type\":\"随从\",\"cost_min\":2,\"cost_max\":2,\"base_cost\":false}}]}},\"opp\":{\"class_id\":3}}"
+    let .Some(l)=decode_live(source,false) else { assert false
+        return }
+    assert l.state.players[0].history.nchanges==3 && l.state.players[0].history.tutor_count==1
+    let view=project_live(l,0,11)
+    assert view.me.deck_changes.len()==3
+    assert view.me.public_history is .Some(ph) && ph.tutors.len()==1
+    let wire=""
+    emit_LiveSpec(view,mut wire)
+    assert decode_live(wire,false) is .Some(_)
+}
+
+test "live copy_constraints, unplaced discounts, and hand_links roundtrip with public boundaries" {
+    let source="{\"seed\":15,\"turn\":8,\"me\":{\"class_id\":3,\"hand\":[10001110]},\"opp\":{\"class_id\":3,\"hand_hidden\":3,\"unplaced_copy_discounts\":[2],\"copy_constraints\":[{\"slot\":0,\"candidates\":[10001110,10031310],\"candidate_runtime\":[{\"spellboost\":0},{\"spellboost\":4}],\"candidate_exits\":[[0]],\"exact_enemy_copy\":true,\"from_viewer\":true,\"group\":0},{\"slot\":1,\"same_as\":0}],\"hand_links\":[[\"plain\",{\"pair\":1},{\"pair\":1}]]}}"
+    let .Some(l)=decode_live(source,false) else { assert false
+        return }
+    assert (l.state.players[1].has_copies!=0) && l.state.players[1].history.ndiscounts==1 && l.state.players[1].history.discounts[0]==2
+    assert l.state.players[1].held[0].copy_kind==2 && l.state.players[1].held[1].copy_link==1
+    assert l.state.players[1].copy_pool.exits==1 && (l.state.players[1].history.fusion_links!=0)
+    let view=project_live(l,0,15)
+    assert view.opp.unplaced_copy_discounts.len()==1 && view.opp.unplaced_copy_discounts[0]==2
+    assert view.opp.copy_constraints.len()==2 && view.opp.copy_constraints[0].candidates.len()==2
+    assert view.opp.copy_constraints[0].candidate_runtime.len()==2 && view.opp.copy_constraints[0].candidate_runtime[1].spellboost==4
+    assert view.opp.copy_constraints[0].candidate_exits.len()==1 && view.opp.copy_constraints[1].same_as is .Some(0)
+    let wire=""
+    emit_LiveSpec(view,mut wire)
+    assert decode_live(wire,false) is .Some(_)
+}

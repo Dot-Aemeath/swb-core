@@ -1,0 +1,64 @@
+namespace swb
+
+// Replay is optional. The host collects one command at a time. The simulation
+// keeps a separate queue for pending rules, also when this tape is disabled.
+@repr(C)
+priv struct Tape {
+    enabled:u8=0
+    ended:u8=0
+    size: u64 = 0
+    words: [u64; 256] = [0; 256]
+}
+
+@cold
+@overflow(wrap)
+priv fn note_slow(mut g: Battle, kind: u64, seat: u64, id: u64, target: u64, value: u64, cause: u64) {
+    if kind==23 {
+        if (g.tape.ended!=0) { return }
+        g.tape.ended=1
+    }
+    let i=g.tape.size
+    if i<256 {
+        g.tape.words[i]=kind | (seat<<8) | (g.turn<<9) | (value<<17) | (cause<<33)
+        g.tape.words[i+1]=id | (target<<32)
+        g.tape.size+=2
+    }
+}
+
+@inline
+priv fn note(mut g: Battle, kind: u64, seat: u64, id: u64, target: u64, value: u64, cause: u64) {
+    if (g.tape.enabled==0) { return }
+    note_slow(mut g,kind,seat,id,target,value,cause)
+}
+
+@inline
+priv fn mark(mut g: Battle, kind: u64, seat: u64, id: u64) {
+    if (g.tape.enabled==0) { return }
+    note_slow(mut g,kind,seat,id,0,0,0)
+}
+
+@overflow(wrap)
+priv fn heal(mut g: Battle, seat: u64, amount: u64, drain: u64) {
+    if amount==0 { return }
+    let gain=std.num.min(amount,g.players[seat].max_hp-g.players[seat].hp)
+    g.players[seat].hp+=gain
+    if drain!=0 {
+        note(mut g,17,seat,drain,0,gain,amount)
+        signal(mut g,EV_DRAIN_HEALED,seat,0,drain,gain)
+    }
+    note(mut g,16,seat,0,0,gain,amount)
+    announce(mut g,EV_LEADER_HEALED,seat,0,drain)
+}
+
+@export("swb_events")
+@overflow(wrap)
+pub fn event_tape(mut lanes: [Lane], enable: u64, mut words: [u64]) -> u32 {
+    if lanes.len()!=1 || words.len()<1 { return 0 }
+    let n=lanes[0].state.tape.size
+    if n>256 || n>=words.len() { return 0 }
+    words[0]=n
+    for i in 0..n { words[i+1]=lanes[0].state.tape.words[i] }
+    lanes[0].state.tape.enabled=bit8(enable!=0)
+    lanes[0].state.tape.size=0
+    1
+}

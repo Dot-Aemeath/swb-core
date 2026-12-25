@@ -1,0 +1,431 @@
+namespace swb
+
+@inline
+priv fn numeric(g:Battle,f:Frame,code:u16,base:i8,obj:u32) -> i64 {
+    if code!=0 { evaluate_node(g,f,code,obj) } else { base.to_i64() }
+}
+
+@overflow(wrap)
+priv fn target_key(g:Battle,f:Frame,key:u8) ->u32 {
+    if key==0 { return 0 }
+    for i in 0..g.flow.bound {
+        let b=g.flow.bindings[i]
+        if b.key==key && b.scope==f.scope { return b.subject }
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn unbind(mut g:Battle,f:Frame,key:u8) {
+    if key==0 { return }
+    let n:u64=0
+    for j in 0..g.flow.bound {
+        let b=g.flow.bindings[j]
+        if b.scope==f.scope && b.key==key { continue }
+        if j!=n { g.flow.bindings[n]=b }
+        n+=1
+    }
+    g.flow.bound=n
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn bind_one(mut g:Battle,f:Frame,op:Instruction,obj:u32) {
+    if op.key==0 || op.target==T_PREVIOUS_TARGET { return }
+    let b=Binding { key:op.key,scope:f.scope,subject:obj,kind:op.kind }
+    let s=owner_of(obj)
+    let i=locate(g,obj)
+    if i<5 {
+        if op.kind==OP_BANISH || op.kind==OP_DESTROY || op.kind==OP_SELECT_TARGETS {
+            b.snapshot=remember_unit(mut g,s,i)
+        }
+        b.category=board_category(g.players[s],i)
+        b.kw=unit_keywords(g.players[s],i)
+        b.life=g.players[s].board[i].hp.to_u16()
+        b.last=bit8(words_present(g.players[s],i))
+        b.amount=g.players[s].board[i].attack.to_u16()
+        b.cost=byte(board_price(g.players[s],i))
+        b.card=book_index(g.players[s].board[i].id).to_u16()
+    } else {
+        let j=hand_slot(g,obj)
+        if j<9 {
+            let card=g.players[s].hand[j]
+            b.category=definition(card>>32).category
+            b.amount=((card>>14)&127).to_u16()
+            b.cost=byte(card&127)
+            b.card=book_index(card>>32).to_u16()
+        }
+    }
+    assert g.flow.bound<32
+    g.flow.bindings[g.flow.bound]=b
+    g.flow.bound+=1
+}
+
+@inline
+priv fn output_key(op:Instruction) ->bool {
+    let k=op.kind
+    k==OP_SUMMON || k==OP_SUMMON_EXACT_COPY || k==OP_SUMMON_HAND_COPY || k==OP_SUMMON_FROM_DECK ||
+        k==OP_SUMMON_DESTROYED_AMULETS || k==OP_DRAW || k==OP_DRAW_FILTERED || k==OP_REANIMATE ||
+        k==OP_ADD_CARD || k==OP_COPY_RANDOM_ENEMY_DECK_TO_HAND ||
+        (k==OP_DESTROY && (op.flags&F_BIND_SUCCESSFUL_TARGETS)!=0)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn random_targets(mut g:Battle,options:Choices,need:u64,replacement:bool) -> Choices {
+    let c=Choices {}
+    let n=options.n
+    if need==0 || n==0 { return c }
+    let size=if replacement { need } else { std.num.min(n,need) }
+    if (g.seeded==0) {
+        if n>1 && (size<n || replacement) { g.chance=1
+            return c }
+        for i in 0..size { include_option(mut c,options.ids[i%n]) }
+        return c
+    }
+    if size==1 || replacement {
+        for _ in 0..size {
+            let j=g.random.below(n)
+            include_option(mut c,options.ids[j])
+        }
+    } else {
+        let indices:[u64;16]=[0;16]
+        assert sample_indices(mut g.random,n,mut indices[0..size])
+        for i in 0..size { include_option(mut c,options.ids[indices[i]]) }
+    }
+    c
+}
+
+priv fn picked(mut g:Battle) ->Choices {
+    let c=Choices {n:g.flow.selected}
+    for i in 0..c.n { c.ids[i]=g.flow.picks[i] }
+    g.flow.selected=0
+    c
+}
+
+@overflow(wrap)
+priv fn cursor_after(mut g:Battle,f:Frame,op:Instruction) {
+    let next=f
+    next.pc=if op.more!=0 { f.pc+1 } else { 0 }
+    stage(mut g,next)
+}
+
+// Wheel history belongs to a single unit or emblem, including its final
+// activation. Each bit names the declared option, never the filtered slot.
+priv fn wheel_owner(f:Frame) ->u32 {
+    if f.emblem!=0 { f.emblem } else { f.source }
+}
+
+priv fn wheel_history(g:Battle,f:Frame,key:u8) ->u8 {
+    if key==0 { return 0 }
+    let obj=wheel_owner(f)
+    let s=owner_of(obj)
+    if area(obj)==REF_EMBLEM {
+        let i=leader_slot(g,obj)
+        if i<12 { let a=g.players[s].leader[i]
+            return if key==1 { a.random_a } else { a.random_b } }
+    } else {
+        let i=locate(g,obj)
+        if i<5 { let a=g.players[s].perm[i]
+            return if key==1 { a.random_a } else { a.random_b } }
+    }
+    0
+}
+
+priv fn save_wheel(mut g:Battle,f:Frame,op:Instruction,c:Choices) {
+    let obj=wheel_owner(f)
+    let s=owner_of(obj)
+    let key=op.variant
+    let mask=wheel_history(g,f,key).to_u64()
+    for j in 0..c.n { mask=mask|(1<<(c.ids[j].to_u64()-op.first.to_u64())) }
+    if area(obj)==REF_EMBLEM {
+        let i=leader_slot(g,obj)
+        if i==12 { return }
+        if key==1 { g.players[s].leader[i].random_a=byte(mask) }
+        else { g.players[s].leader[i].random_b=byte(mask) }
+    } else {
+        let i=locate(g,obj)
+        if i==5 { return }
+        if key==1 { g.players[s].perm[i].random_a=byte(mask) }
+        else { g.players[s].perm[i].random_b=byte(mask) }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn choose_branch(mut g:Battle,f:Frame,op:Instruction) {
+    let c=Choices {}
+    let confirm=op.kind==OP_OPTIONAL
+    if g.flow.selected!=0 { c=picked(mut g) }
+    else {
+        if confirm {
+            include_option(mut c,1)
+            include_option(mut c,0)
+        } else {
+            let history=if op.kind==OP_RANDOM_CHOICE { wheel_history(g,f,op.variant).to_u64() } else { 0 }
+            for i in 0..op.size.to_u64() {
+                if (history&(1<<i))!=0 { continue }
+                let j=op.first.to_u64()+i
+                if condition(g,f,BRANCHES[j].condition,0) { include_option(mut c,j.to_u32()) }
+            }
+        }
+        let bonus=if op.kind==OP_CHOOSE_ONE { faith_bonus(g.players[f.seat.to_u64()]) } else { 0 }
+        let need=if op.kind==OP_RANDOM_CHOICE { natural(op.amount.to_i64()) } else { std.num.min(c.n,op.choose.to_u64()+bonus) }
+        if need==0 || need>c.n { cursor_after(mut g,f,op)
+            return }
+        if op.kind==OP_RANDOM_CHOICE { note_random_grant(mut g,f,op) }
+        if op.kind==OP_RANDOM_CHOICE || (f.flags&16)!=0 {
+            c=random_targets(mut g,c,need,false)
+        } else {
+            request_choice(mut g,f,c,if confirm { SELECT_CONFIRM } else { SELECT_MODE },need)
+            stage(mut g,f)
+            return
+        }
+    }
+    if op.kind==OP_RANDOM_CHOICE && c.n!=0 {
+        if op.variant!=0 { save_wheel(mut g,f,op,c) }
+        announce(mut g,EV_RANDOM_CHOICES_SELECTED,f.seat.to_u64(),f.source,f.id.to_u64())
+    }
+    if op.kind==OP_CHOOSE_ONE && c.n!=0 {
+        announce(mut g,EV_MODE_SELECTED,f.seat.to_u64(),f.source,f.id.to_u64())
+    }
+    if op.kind==OP_CHOOSE_ONE && c.n>1 {
+        for i in 1..c.n {
+            let from=i
+            let item=c.ids[i]
+            while from>0 && c.ids[from-1]>item {
+                c.ids[from]=c.ids[from-1]
+                from-=1
+            }
+            c.ids[from]=item
+        }
+    }
+    cursor_after(mut g,f,op)
+    if confirm {
+        if c.n!=0 && c.ids[0]!=0 { delegate(mut g,f,op.body) }
+    } else {
+        for i in 0..c.n {
+            let branch=BRANCHES[c.ids[c.n-i-1].to_u64()]
+            delegate(mut g,f,branch.body)
+        }
+    }
+    if op.kind==OP_RANDOM_CHOICE { schedule_events(mut g) }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn meta(mut g:Battle,f:Frame,op:Instruction) -> bool {
+    let k=op.kind
+    if k==OP_CHOOSE_ONE || k==OP_OPTIONAL || k==OP_RANDOM_CHOICE {
+        choose_branch(mut g,f,op)
+        return true
+    }
+    if k==OP_CONDITIONAL || k==OP_TARGET_EXISTS {
+        let obj=target_key(g,f,op.condition_key)
+        if op.condition_key!=0 && obj==0 {
+            cursor_after(mut g,f,op)
+            return true
+        }
+        let yes=condition(g,f,op.condition,obj)
+        if k==OP_TARGET_EXISTS {
+            let cs=evaluate_node(g,f,op.condition,0)
+            yes=cs!=0 && candidates(g,f,op,cs).n!=0
+        }
+        cursor_after(mut g,f,op)
+        delegate(mut g,f,if yes { op.body } else { op.alt })
+        schedule_events(mut g)
+        return true
+    }
+    if k==OP_RANDOM_DISTRIBUTE {
+        cursor_after(mut g,f,op)
+        distribute_faith(mut g,f,op)
+        return true
+    }
+    if k==OP_REPEAT {
+        let n=natural(numeric(g,f,op.amount_expr,op.amount,0))
+        cursor_after(mut g,f,op)
+        if n>0 {
+            let child=f
+            child.pc=op.body
+            child.repeat=byte(n-1)
+            child.limit=op.body
+            submit(mut g,child)
+        }
+        return true
+    }
+    false
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn finish_program(mut g:Battle,f:Frame) {
+    if f.repeat>0 {
+        let next=f
+        next.repeat-=1
+        next.pc=f.limit
+        stage(mut g,next)
+        return
+    }
+    if (f.flags&8)!=0 && g.flow.discard_count>0 && run_discard(mut g,f) { return }
+    if (f.flags&264)==264 {
+        g.flow.activating-=1
+        schedule_events(mut g)
+    }
+    if f.emblem!=0 && (f.flags&8)!=0 { finish_emblem(mut g,f) }
+    if f.merge!=0 {
+        let at=g.flow.top
+        merge_stacks(mut g,owner_of(f.merge),f.merge)
+        if at!=0 && g.flow.top>at && g.flow.stack[at-1].tag==JOB_PLAYED {
+            let done=g.flow.stack[at-1]
+            for i in at..g.flow.top { g.flow.stack[i-1]=g.flow.stack[i] }
+            g.flow.stack[g.flow.top-1]=done
+        }
+    }
+    if (f.flags&8)!=0 {
+        g.flow.bound=f.mark.to_u64()
+    }
+    g.flow.running-=1
+}
+
+priv fn preparing_summon(g:Battle,f:Frame,op:Instruction) ->bool {
+    if op.more==0 || op.key==0 || (op.kind!=OP_SUMMON && op.target!=T_PREVIOUS_TARGET) { return false }
+    let pc=f.pc.to_u64()+1
+    loop {
+        let effect=PROGRAM[pc]
+        if effect.key!=op.key || effect.target!=T_PREVIOUS_TARGET || effect.condition!=0 { return false }
+        if effect.kind==OP_REMOVE_LAST_WORDS || effect.kind==OP_ADD_TRIBE {
+            for i in 0..g.flow.bound {
+                let b=g.flow.bindings[i]
+                if b.scope==f.scope && b.key==op.key && b.kind==OP_SUMMON { return true }
+            }
+            return false
+        }
+        if effect.more==0 || (effect.kind!=OP_ADD_KEYWORD && effect.kind!=OP_BUFF_UNIT) { return false }
+        pc+=1
+    }
+}
+
+@cold
+priv fn trace_execute(mut g:Battle,mut f:Frame) {
+    g.trace.owner=if f.emblem!=0 { rule_entity(g,f.emblem) } else if f.dealer!=0 { f.dealer } else { rule_entity(g,f.source) }
+    g.trace.card=f.id
+    if f.trigger==TR_LAST_WORDS && (f.flags&8)!=0 {
+        if f.pc==0 {
+            trace_hit(mut g,EV_LAST_WORDS_COMPLETE,f.seat.to_u64(),g.trace.owner,f.id.to_u64(),0,0,0,0,0)
+        } else if (f.flags&2048)==0 {
+            f.flags=f.flags|2048
+            trace_hit(mut g,EV_LAST_WORDS_START,f.seat.to_u64(),g.trace.owner,f.id.to_u64(),0,0,0,0,0)
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn execute_instruction(mut g:Battle,job:Frame) {
+    let f=job
+    if (g.trace.enabled!=0) { trace_execute(mut g,mut f) }
+    if f.pc==0 { finish_program(mut g,f)
+        return }
+    let op=PROGRAM[f.pc.to_u64()]
+    if meta(mut g,f,op) { return }
+    let partial=if (f.flags&128)!=0 && f.pc>=f.limit && f.pc-f.limit<16 {
+        let bit:u64=1<<(f.pc-f.limit).to_u64()
+        if (f.counter.to_u64()&bit)==0 { 0 } else { 1 }
+    } else { evaluate_node(g,f,op.condition,0) }
+    if partial==0 {
+        cursor_after(mut g,f,op)
+        return
+    }
+    if op.kind==OP_TRANSFORM && (op.target==T_ALL_OWN_HAND || op.target==T_RANDOM_OWN_HAND) {
+        forget_candidates(mut g.players[f.seat.to_u64()])
+    }
+    if (op.target==T_ALL_OWN_HAND || op.target==T_ALL_ENEMY_HAND) && op.filter!=0 &&
+        (op.kind==OP_CHANGE_COST || op.kind==OP_BUFF_HAND_CARD) {
+        let target_seat=f.seat.to_u64()^bit_if(op.target==T_ALL_ENEMY_HAND,1)
+        if (g.players[target_seat].has_copies!=0) { record_copy_filter(mut g,f,op,target_seat) }
+    }
+    if is_grave(op.target) && g.flow.selected==0 {
+        resolve_grave(mut g,f,op)
+        return
+    }
+    let c=Choices {}
+    if g.flow.selected!=0 { c=picked(mut g) }
+    else {
+        c=candidates(g,f,op,partial)
+        let random=op.target>=T_RANDOM_ANY_UNIT && op.target<=T_RANDOM_OWN_UNIT
+        let manual=selected_target(op.target)
+        if random || manual {
+            let need=requested(g,f,op)
+            let dup=(op.flags&F_ALLOW_DUPLICATE_TARGETS)!=0
+            if !dup && c.n<need {
+                need=if (op.flags&F_REQUIRES_FULL_TARGET_COUNT)!=0 { 0 } else { c.n }
+            }
+            if c.n==0 || need==0 { cursor_after(mut g,f,op)
+                return }
+            if random || (f.flags&16)!=0 { c=random_targets(mut g,c,need,dup) }
+            else {
+                let kind=if op.target==T_OWN_HAND { SELECT_HAND } else if op.target==T_OWN_GRAVEYARD_CARD { SELECT_GRAVE } else { SELECT_BOARD }
+                request_choice(mut g,f,c,kind,need)
+                stage(mut g,f)
+                return
+            }
+        }
+    }
+    let paired=op.kind==OP_SUMMON && op.key!=0 && op.more!=0
+    if paired && PROGRAM[f.pc.to_u64()+1].kind==OP_RANDOM_DISTRIBUTE {
+        // Crystal Depths rolls from pre-entry faith. Its buckets see the new
+        // unit, while the entry and its listeners wait for the allocation.
+        let dist=PROGRAM[f.pc.to_u64()+1]
+        let next=f
+        next.pc+=1
+        cursor_after(mut g,next,dist)
+        stage(mut g,Frame {tag:JOB_SETTLE})
+        g.flow.holding=byte(g.flow.top)
+        distribute_faith(mut g,f,dist)
+        unbind(mut g,f,op.key)
+        if c.n!=0 { execute_effect(mut g,f,op,c.ids[0]) }
+        g.flow.holding=0
+        return
+    }
+    cursor_after(mut g,f,op)
+    if op.key!=0 && op.target!=T_PREVIOUS_TARGET {
+        unbind(mut g,f,op.key)
+        if !output_key(op) {
+            for i in 0..c.n { bind_one(mut g,f,op,c.ids[i]) }
+        }
+    }
+    let s=f.seat.to_u64()
+    if op.kind==OP_DISTRIBUTE_DAMAGE {
+        let n=natural(numeric(g,f,op.amount_expr,op.amount,0))
+        distribute(mut g,s,n,(op.flags&F_INCLUDE_LEADER)!=0)
+    } else if op.kind==OP_SPELLBOOST_HAND {
+        let n=natural(numeric(g,f,op.amount_expr,op.amount,0))
+        if op.target==T_OWN_HAND {
+            for i in 0..c.n {
+                let j=hand_slot(g,c.ids[i])
+                if j<9 && n!=0 {
+                    stage(mut g,Frame {tag:JOB_BOOST,seat:byte(s),index:byte(j),count:byte(j+1),
+                        counter:n.to_u16(),limit:n.to_u16()})
+                }
+            }
+        } else { queue_boost(mut g,s,n) }
+    } else {
+        for i in 0..c.n {
+            let obj=c.ids[i]
+            execute_effect(mut g,f,op,obj)
+        }
+    }
+    if op.target==T_ALL_LEADERS && g.players[s].hp==0 { g.winner=1-s }
+    if (op.flags&F_SIMULTANEOUS_WITH_NEXT)!=0 { return }
+    if preparing_summon(g,f,op) { return }
+    // Hand groups move every captured entity and advance without a
+    // settlement. A following choice owns the original pending events.
+    if op.target==T_ALL_OWN_HAND || op.target==T_ALL_ENEMY_HAND { return }
+    if g.winner!=2 { note(mut g,23,g.active(),0,0,g.winner,0) }
+    // A listener batch resolves all captured sources and pending notices
+    // before checking for lethal damage. Otherwise a later source can observe
+    // a premature death, or fire once per draw on a different board.
+    if g.flow.defer_events==0 || (g.flow.awaiting_dispatch==0) { finish_damage(mut g) }
+    g.flow.accounting=0
+    schedule_events(mut g)
+}

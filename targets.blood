@@ -1,0 +1,264 @@
+namespace swb
+
+priv const SELECT_BOARD:u8=1
+priv const SELECT_HAND:u8=2
+priv const SELECT_MODE:u8=3
+priv const SELECT_CONFIRM:u8=4
+priv const SELECT_GRAVE:u8=5
+priv const SELECT_FUSION:u8=6
+
+@repr(C)
+priv struct Choices {
+    ids:[u32;16]=[0;16]
+    n:u64=0
+}
+
+@inline
+@overflow(wrap)
+priv fn include_option(mut c:Choices,obj:u32) {
+    assert c.n<16
+    c.ids[c.n]=obj
+    c.n+=1
+}
+
+@inline
+priv fn selected_target(t:u8) -> bool {
+    t==T_ANY_BOARD || t==T_ANY_UNIT || t==T_ENEMY_BOARD || t==T_ENEMY_UNIT ||
+        t==T_ENEMY_UNIT_OR_LEADER || t==T_OWN_BOARD || t==T_OWN_UNIT || t==T_OWN_HAND || t==T_OWN_GRAVEYARD_CARD
+}
+
+@inline
+priv fn choose_hand(t:u8) -> bool {
+    t==T_OWN_HAND || t==T_RANDOM_ENEMY_HAND || t==T_RANDOM_OWN_HAND ||
+        t==T_ALL_OWN_HAND || t==T_ALL_ENEMY_HAND
+}
+
+@inline
+priv fn needs_unit(k:u8) -> bool {
+    k==OP_GRANT_IGNORES_WARD || k==OP_GRANT_ATTACK_ABILITY || k==OP_ADD_TRIBE ||
+    k==OP_DAMAGE_UNIT || k==OP_SUMMON_COPY || k==OP_SUMMON_FROM_HAND ||
+    k==OP_GRANT_TURN_END_DESTROY || k==OP_BUFF_UNIT || k==OP_ADD_KEYWORD ||
+    k==OP_ADD_RANDOM_KEYWORDS || k==OP_GRANT_LAST_WORDS || k==OP_GRANT_EFFECT_DESTROY_IMMUNITY ||
+    k==OP_REMOVE_KEYWORD || k==OP_SET_STATS || k==OP_TRANSFORM_BOARD_FROM_RANDOM_OWN_DECK ||
+    k==OP_EVOLVE_UNIT || k==OP_SUPER_EVOLVE_UNIT || k==OP_ADD_ATTACK_RESTRICTION
+}
+
+priv fn forced(p:Player,i:u64) -> bool {
+    (p.perm[i].amulet==0) && (p.perm[i].silenced==0) &&
+        (definition(p.board[i].id).traits & PASS_FORCES_ENEMY_ABILITY_TARGET)!=0
+}
+
+priv fn protected_target(p:Player,i:u64) -> bool {
+    if (p.perm[i].amulet==0) { return (p.perm[i].no_target!=0) || (p.board[i].kw&272)!=0 }
+    let c=definition(p.board[i].id)
+    c.category==CARD_AMULET && (c.tribe==8 || c.tribe==21 || (c.original&256)!=0)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn hand_options(g:Battle,f:Frame,op:Instruction) -> Choices {
+    let t=op.target
+    let s=if t==T_RANDOM_ENEMY_HAND || t==T_ALL_ENEMY_HAND { 1-f.seat.to_u64() } else { f.seat.to_u64() }
+    let units=op.kind==OP_ADD_KEYWORD || op.kind==OP_GRANT_LAST_WORDS ||
+        op.kind==OP_GRANT_EFFECT_DESTROY_IMMUNITY || op.kind==OP_SUMMON_FROM_HAND
+    let c=Choices {}
+    let low:u64=128
+    for i in 0..g.players[s].cards {
+        let obj=hand_ref(g.players[s],s,i)
+        if obj==f.source { continue }
+        let card=g.players[s].hand[i]
+        if !match_entry(op.filter,card) || (units && definition(card>>32).category!=CARD_FOLLOWER) { continue }
+        if op.pick==PICK_LOWEST_COST {
+            if (card&127)>low { continue }
+            if (card&127)<low {
+                c.n=0
+                low=card&127
+            }
+        }
+        include_option(mut c,obj)
+    }
+    c
+}
+
+priv fn bound_contains(g:Battle,f:Frame,key:u8,obj:u32) -> bool {
+    if key==0 { return false }
+    for i in 0..g.flow.bound {
+        let b=g.flow.bindings[i]
+        if b.key==key && b.scope==f.scope && b.subject==obj { return true }
+    }
+    false
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn board_options(g:Battle,f:Frame,op:Instruction,partial:i64) -> Choices {
+    let c=Choices {}
+    let t=op.target
+    let s=f.seat.to_u64()
+    let both=t==T_ANY_UNIT || t==T_ANY_BOARD || t==T_ALL_UNITS || t==T_ALL_BOARD ||
+        t==T_RANDOM_ANY_UNIT || t==T_RANDOM_ANY_UNIT_OR_LEADER
+    let mine=t==T_OWN_UNIT || t==T_OWN_BOARD || t==T_ALL_OWN_UNITS || t==T_ALL_OWN_AMULETS ||
+        t==T_ALL_OWN_BOARD || t==T_RANDOM_OWN_UNIT || t==T_RANDOM_OWN_BOARD
+    let board=t==T_ANY_BOARD || t==T_OWN_BOARD || t==T_ENEMY_BOARD || t==T_ALL_BOARD ||
+        t==T_ALL_OWN_BOARD || t==T_RANDOM_OWN_BOARD
+    let manual=selected_target(t)
+    let demand=false
+    if manual && !mine {
+        for i in 0..g.players[1-s].count {
+            if forced(g.players[1-s],i) { demand=true
+                break }
+        }
+    }
+    let best:u64=0
+    for side in 0..2 {
+        if !both && (mine!=(side==0)) { continue }
+        let owner=s^side
+        for i in 0..g.players[owner].count {
+            let a=g.players[owner].perm[i]
+            let u=g.players[owner].board[i]
+            if demand && (side==0 || !forced(g.players[owner],i)) { continue }
+            if !board && a.amulet!=bit8((t==T_ALL_OWN_AMULETS)) { continue }
+            if (a.amulet!=0) && needs_unit(op.kind) { continue }
+            if (op.kind==OP_EVOLVE_UNIT || op.kind==OP_SUPER_EVOLVE_UNIT) && (u.evolved!=0) { continue }
+            if manual && side==1 && protected_target(g.players[owner],i) { continue }
+            if !match_board(g.players[owner],i,op.filter) { continue }
+            let obj=at_board(g,owner,i)
+            if (op.flags&F_EXCLUDE_SOURCE)!=0 && f.source==obj { continue }
+            if op.pick==PICK_LEFTMOST && c.n>=op.count.to_u64() { continue }
+            if op.pick==PICK_HIGHEST_ATTACK || op.pick==PICK_HIGHEST_HEALTH || op.pick==PICK_LOWEST_HEALTH {
+                if (a.amulet!=0) { continue }
+                let val=if op.pick==PICK_HIGHEST_ATTACK { u.attack } else { u.hp }
+                if c.n!=0 && val!=best {
+                    if (val>best)==(op.pick==PICK_LOWEST_HEALTH) { continue }
+                    c.n=0
+                }
+                best=val
+            }
+            include_option(mut c,obj)
+        }
+    }
+    if partial==UNRESOLVED || (op.flags&F_EXCLUDE_ATTACK_TARGET)!=0 || op.other_key!=0 {
+        let n:u64=0
+        for i in 0..c.n {
+            let obj=c.ids[i]
+            if partial==UNRESOLVED && !condition(g,f,op.condition,obj) { continue }
+            if (op.flags&F_EXCLUDE_ATTACK_TARGET)!=0 && obj==f.target { continue }
+            if bound_contains(g,f,op.other_key,obj) { continue }
+            c.ids[n]=obj
+            n+=1
+        }
+        c.n=n
+    }
+    if t==T_RANDOM_ANY_UNIT_OR_LEADER || t==T_ALL_LEADERS {
+        include_option(mut c,object(REF_LEADER,s,0))
+    }
+    if (t==T_ENEMY_UNIT_OR_LEADER && !demand && partial!=UNRESOLVED) ||
+        t==T_RANDOM_ENEMY_UNIT_OR_LEADER || t==T_RANDOM_ANY_UNIT_OR_LEADER || t==T_ALL_ENEMY_UNITS_AND_LEADER || t==T_ALL_LEADERS {
+        include_option(mut c,object(REF_LEADER,1-s,0))
+    }
+    c
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn candidates(g:Battle,f:Frame,op:Instruction,partial:i64) -> Choices {
+    let t=op.target
+    let c=Choices {}
+    let s=f.seat.to_u64()
+    if choose_hand(t) { return hand_options(g,f,op) }
+    if t==T_ALL_OWN_EMBLEMS {
+        for i in 0..g.players[s].nleader {
+            let a=g.players[s].leader[i]
+            if a.faith==0 && (op.emblem==0 || a.definition==op.emblem) {
+                include_option(mut c,object(REF_EMBLEM,s,a.entity))
+            }
+        }
+        return c
+    }
+    if t==T_PREVIOUS_TARGET {
+        for i in 0..g.flow.bound {
+            let item=g.flow.bindings[i]
+            if item.key==op.key && item.scope==f.scope && item.subject!=0 {
+                include_option(mut c,item.subject)
+            }
+        }
+        return c
+    }
+    if t==T_OWN_LEADER || t==T_ENEMY_LEADER {
+        include_option(mut c,object(REF_LEADER,if t==T_OWN_LEADER { s } else { 1-s },0))
+        return c
+    }
+    if t==T_SELF || t==T_EMBLEM_SELF || t==T_EVENT_SOURCE || t==T_ATTACK_TARGET {
+        let obj=if t==T_EVENT_SOURCE { f.event } else if t==T_ATTACK_TARGET { f.target }
+            else if t==T_EMBLEM_SELF && f.emblem!=0 { f.emblem } else { f.source }
+        let i=locate(g,obj)
+        if t==T_ATTACK_TARGET && i==5 { return c }
+        if op.filter!=0 && (i>=5 || !match_board(g.players[owner_of(obj)],i,op.filter)) { return c }
+        include_option(mut c,obj)
+        return c
+    }
+    if t==T_ALL_LEADERS {
+        for seat in 0..2 {
+            if op.pick==PICK_HIGHEST_HEALTH && g.players[seat].hp<g.players[1-seat].hp { continue }
+            if op.pick==PICK_LOWEST_HEALTH && g.players[seat].hp>g.players[1-seat].hp { continue }
+            include_option(mut c,object(REF_LEADER,seat,0))
+        }
+        return c
+    }
+    board_options(g,f,op,partial)
+}
+
+@inline
+priv fn requested(g:Battle,f:Frame,op:Instruction) ->u64 {
+    if op.count_expr==0 { return op.count.to_u64() }
+    natural(evaluate_node(g,f,op.count_expr,0))
+}
+
+priv fn eligible(g:Battle,f:Frame,op:Instruction) ->bool {
+    let need=requested(g,f,op)
+    if selected_target(op.target) && need==0 { return false }
+    let partial=evaluate_node(g,f,op.condition,0)
+    if partial==0 { return true }
+    if is_grave(op.target) { return grave_size(g.players[f.seat.to_u64()],op)>0 }
+    let c=candidates(g,f,op,partial)
+    c.n>0 && ((op.flags&F_REQUIRES_FULL_TARGET_COUNT)==0 || c.n>=need)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn request_choice(mut g:Battle,f:Frame,c:Choices,kind:u8,need:u64) {
+    assert c.n<=16 && need>0 && need<=c.n
+    let s=f.seat.to_u64()
+    let r=Request {id:f.id.to_u64(),source:locate(g,f.source),kind,seat:f.seat,pc:f.pc,scope:f.scope,bound:1,
+        count:c.n,need:byte(need),evolve:bit8(f.trigger==TR_EVOLVE || f.trigger==TR_SUPER_EVOLVE)}
+    for i in 0..c.n {
+        let obj=c.ids[i]
+        r.objects[i]=obj
+        if kind==SELECT_BOARD {
+            if area(obj)==REF_LEADER { r.options[i]=if s==owner_of(obj) { 11 } else { 10 } }
+            else { r.options[i]=byte((s^owner_of(obj))*5+locate(g,obj)) }
+        } else if kind==SELECT_HAND {
+            r.options[i]=byte(hand_slot(g,obj))
+        } else { r.options[i]=byte(i) }
+    }
+    g.request=r
+}
+
+@overflow(wrap)
+priv fn accept_choice(mut g:Battle,index:u64) -> bool {
+    if index>=g.request.count { return false }
+    let n=g.request.selected.to_u64()
+    g.flow.picks[n]=g.request.objects[index]
+    g.request.selected+=1
+    if g.request.selected<g.request.need {
+        g.request.count-=1
+        for i in index..g.request.count {
+            g.request.objects[i]=g.request.objects[i+1]
+            g.request.options[i]=g.request.options[i+1]
+        }
+        return false
+    }
+    g.flow.selected=n+1
+    g.request=Request {}
+    true
+}

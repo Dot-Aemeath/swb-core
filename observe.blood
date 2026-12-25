@@ -1,0 +1,753 @@
+namespace swb
+
+// All encoders operate on the requested seat. The privileged writer is a
+// separate entry point and never supplies fields to the policy observation.
+@inline
+@overflow(wrap)
+priv fn byte(x: u64) -> u8 { std.num.min(x, 255).to_u8() }
+
+@inline
+@overflow(wrap)
+priv fn put16(mut out: [u8], i: u64, value: u64) {
+    std.bytes.store_u16_le_slice(mut out, i, value.to_u16())
+}
+
+@inline
+@overflow(wrap)
+priv fn remaining(unlock: u64, turns: u64) -> u8 {
+    if unlock <= turns { 0 } else { byte(unlock-turns) }
+}
+
+@overflow(wrap)
+priv fn hand_slots_v4(g:Battle,who:u64,mut out:[u8]) {
+    if out.len()<1792 { return }
+    let p: view Player = g.players[who]
+    let pending=g.request.count>0 && g.request.seat.to_u64()==who &&
+        (g.request.kind==SELECT_HAND || g.request.kind==SELECT_FUSION)
+    let blocked=suppress_enhance(p)
+    let ncards=std.num.min(p.cards,9)
+    for i in 0..ncards {
+        let c=p.hand[i]
+        let h=p.held[i]
+        let j=92+10*i
+        let id=c>>32
+        let tok=token(id)
+        let info=BOOK[tok]
+        put16(mut out,j,tok+1)
+        out[j+2]=byte(c&127)
+        out[j+3]=byte((c>>14)&127)
+        out[j+4]=byte((c>>7)&127)
+        let kind=if info.category==CARD_AMULET { 4 } else { info.category.to_u64() }
+        let fused=h.fused_at.to_u64()==g.turn
+        let changed=h.cost!=0 || h.hp!=0 || h.atk!=0 || (h.flags&12)!=0
+        let selected=pending && already_chosen(g,hand_ref(p,who,i))
+        let count:u8=if h.fusion==0 { 0 } else { material_count(g,h.fusion) }
+        let flags=kind | bit_if((info.traits&PASS_CANNOT_BE_PLAYED)!=0,8) | bit_if(changed,16) |
+            bit_if(fused,32) | bit_if((p.shown[i]!=0),64) | bit_if((p.created[i]!=0) || id>=90000000,128)
+        let mode=info.modes!=0 && !(blocked && info.category==CARD_FOLLOWER) && enhance_index(info,p.mana)!=0
+        out[j+8]=count | byte(bit_if(mode,16) | ((h.flags.to_u64()&3)<<5) | bit_if(selected,128))
+        let mark:u8=if h.fusion==0 { 0 } else { material_mark(g,who,tok,h.fusion) }
+        let additions=h.ability & (65535^intrinsic(info))
+        let grants:u64=if h.last==0 { 0 } else { hand_grant_count(g,h) }
+        out[83+i]=byte((additions.to_u64()&15) | bit_if((h.flags&2)!=0,16) | (grants<<5))
+        out[1677+i]=mark
+        out[j+5]=byte(flags)
+        out[j+6]=p.spells[i]
+        out[j+7]=byte(p.turns+p.boosts[i].to_u64()+h.gauge.to_u64())
+    }
+    if pending { fusion_hints(g,who,true,mut out) }
+}
+
+@overflow(wrap)
+priv fn hand_slots_v3(g:Battle,who:u64,mut out:[u8]) {
+    if out.len()<1024 { return }
+    let p: view Player = g.players[who]
+    let pending=g.request.count>0 && g.request.seat.to_u64()==who &&
+        (g.request.kind==SELECT_HAND || g.request.kind==SELECT_FUSION)
+    let ncards=std.num.min(p.cards,9)
+    for i in 0..ncards {
+        let c=p.hand[i]
+        let h=p.held[i]
+        let j=32+8*i
+        let id=c>>32
+        let tok=token(id)
+        let info=BOOK[tok]
+        put16(mut out,j,tok)
+        out[j+2]=byte(c&127)
+        out[j+3]=byte((c>>14)&127)
+        out[j+4]=byte((c>>7)&127)
+        let kind=if info.category==CARD_AMULET { 4 } else { info.category.to_u64() }
+        let fused=h.fused_at.to_u64()==g.turn
+        let changed=h.cost!=0 || h.hp!=0 || h.atk!=0 || (h.flags&12)!=0
+        let selected=pending && already_chosen(g,hand_ref(p,who,i))
+        let count:u8=if h.fusion==0 { 0 } else { material_count(g,h.fusion) }
+        let mark:u8=if h.fusion==0 { 0 } else { material_mark(g,who,tok,h.fusion) }
+        let additions=h.ability & (65535^intrinsic(info))
+        let grants:u64=if h.last==0 { 0 } else { hand_grant_count(g,h) }
+        out[886+i]=byte((additions.to_u64()&15) | bit_if((h.flags&2)!=0,16) | (grants<<5))
+        let flags=kind | bit_if((info.traits&PASS_CANNOT_BE_PLAYED)!=0,8) | bit_if(changed,16) | (mark.to_u64()<<5)
+        out[984+i]=count | byte(bit_if(fused,16) | bit_if((p.shown[i]!=0),32) |
+            bit_if((h.flags&1)!=0,64) | bit_if(selected,128))
+        out[j+5]=byte(flags)
+        out[j+6]=p.spells[i]
+        out[j+7]=byte(p.turns+p.boosts[i].to_u64()+h.gauge.to_u64())
+    }
+    if pending { fusion_hints(g,who,false,mut out) }
+}
+
+@overflow(wrap)
+priv fn hand_slots_private(g:Battle,who:u64,modern:bool,mut out:[u8]) {
+    let need:u64=if modern { 90 } else { 72 }
+    if out.len()<need { return }
+    let stride:u64=if modern { 10 } else { 8 }
+    let delta=bit_if(modern,1)
+    let p: view Player = g.players[who]
+    let blocked=modern && suppress_enhance(p)
+    let ncards=std.num.min(p.cards,9)
+    for i in 0..ncards {
+        let c=p.hand[i]
+        let h=p.held[i]
+        let j=stride*i
+        let id=c>>32
+        let tok=token(id)
+        let info=BOOK[tok]
+        put16(mut out,j,tok+delta)
+        out[j+2]=byte(c&127)
+        out[j+3]=byte((c>>14)&127)
+        out[j+4]=byte((c>>7)&127)
+        let kind=if info.category==CARD_AMULET { 4 } else { info.category.to_u64() }
+        let fused=h.fused_at.to_u64()==g.turn
+        let changed=h.cost!=0 || h.hp!=0 || h.atk!=0 || (h.flags&12)!=0
+        let flags=kind | bit_if((info.traits&PASS_CANNOT_BE_PLAYED)!=0,8) | bit_if(changed,16)
+        if modern {
+            let count:u8=if h.fusion==0 { 0 } else { material_count(g,h.fusion) }
+            flags=flags | bit_if(fused,32) | bit_if((p.shown[i]!=0),64) | bit_if((p.created[i]!=0) || id>=90000000,128)
+            let mode=info.modes!=0 && !(blocked && info.category==CARD_FOLLOWER) && enhance_index(info,p.mana)!=0
+            out[j+8]=count | byte(bit_if(mode,16) | ((h.flags.to_u64()&3)<<5))
+        }
+        out[j+5]=byte(flags)
+        out[j+6]=p.spells[i]
+        out[j+7]=byte(p.turns+p.boosts[i].to_u64()+h.gauge.to_u64())
+    }
+}
+
+priv fn hand_slots(g:Battle,who:u64,modern:bool,private_view:bool,mut out:[u8]) {
+    if private_view { hand_slots_private(g,who,modern,mut out) }
+    else if modern { hand_slots_v4(g,who,mut out) }
+    else { hand_slots_v3(g,who,mut out) }
+}
+
+@overflow(wrap)
+@overflow(wrap)
+priv fn build_bag(mut g: Battle, seat: u64) {
+    let n=std.num.min(g.players[seat].left,128)
+    let base=seat*40
+    for i in 0..n {
+        let word=if i<40 { g.deck[base+i] } else { g.players[seat].spill[i-40] }
+        let t = token(word >> 32).to_u16()
+        let k = i
+        while k > 0 && g.players[seat].bag[k-1] > t {
+            g.players[seat].bag[k] = g.players[seat].bag[k-1]
+            k -= 1
+        }
+        g.players[seat].bag[k] = t
+    }
+}
+
+@overflow(wrap)
+priv fn pop_bag(mut p: Player, id: u64) {
+    // Non-observing rollouts have no bag.
+    if p.bag[0]==0 { return }
+    let t = token(id).to_u16()
+    let n = p.left
+    let k = n
+    while k>0 && p.bag[k]>t { k-=1 }
+    for j in k..n { p.bag[j]=p.bag[j+1] }
+    p.bag[n]=0
+}
+
+@overflow(wrap)
+priv fn sorted_bag(p: Player, modern: bool, mut out: [u8]) {
+    if out.len()<80 { return }
+    let n=std.num.min(p.left,40)
+    if modern {
+        for i in 0..n { put16(mut out, 2*i, p.bag[i].to_u64()+1) }
+    } else {
+        for i in 0..n { put16(mut out, 2*i, p.bag[i].to_u64()) }
+    }
+}
+
+@overflow(wrap)
+priv fn slots_v4(g:Battle,who:u64,side:u64,mut out:[u8]) {
+    if side>1 || out.len()<1792 { return }
+    let p: view Player = g.players[who^side]
+    let turn=g.turn
+    let ncount=std.num.min(p.count,5)
+    for i in 0..ncount {
+        let u = p.board[i]
+        let s = side*5+i
+        let j = 272+16*s
+        let tok = token(u.id)
+        let info = BOOK[tok]
+        put16(mut out, j, tok+1)
+        let a=p.perm[i]
+        let phase:u8=if a.activated.to_u64()==turn { 1 }
+            else if a.progress==0 { 0 }
+            else { listener_phase(u.id,ZONE_BOARD,a.progress,a.activated,turn) }
+        out[1632+s]=phase
+        let count:u8=if a.fusion==0 { 0 } else { material_count(g,a.fusion) }
+        let transformed=(a.transformed!=0) && (side==0 || (u.concealed==0))
+        if (a.amulet!=0) {
+            out[j+2]=a.clues
+            out[j+3]=byte(bit_if(a.used_at.to_u64()==turn,1))
+            out[j+10]=a.countdown
+            out[j+11]=a.earth
+            out[j+12]=count
+            let cost=info.activation
+            out[j+13]=if cost!=0 { cost-1 } else { 0 }
+            out[j+14]=if a.crystal!=0 { 3 } else if transformed { 5 } else { 2 }
+            continue
+        }
+        let m:u8=if a.fusion==0 { 0 } else { material_mark(g,who,tok,a.fusion) }
+        let used=(a.random_a | a.random_b)&7
+        let innate=if (a.silenced!=0) { 0 } else { info.traits }
+        let force=(innate&PASS_FORCES_ENEMY_ABILITY_TARGET)!=0
+        let permanent=a.ban==255 || ((a.need_overflow!=0) && p.maximum<7) || (innate&PASS_CANNOT_ATTACK)!=0
+        let blocked=if permanent { 3 } else { restriction_code(a.ban,turn) }
+        let units=std.num.max(blocked,restriction_code(a.ban_units,turn))
+        let leader=std.num.max(blocked,restriction_code(a.ban_leader,turn))
+        let bans=units|(leader<<2)
+        let kw_raw:u16=if (a.silenced!=0) { u.given } else { intrinsic(info)|u.given }
+        let eff_kw=(kw_raw & (65535^a.retired_keywords) & 511).to_u64()
+        out[j+2] = byte(u.attack)
+        out[j+3] = byte(u.hp)
+        out[j+4] = byte(u.max_hp)
+        put16(mut out,j+5,eff_kw)
+        out[j+7] = byte(bit_if((u.ready!=0),1) | bit_if((u.rush!=0),2) | bit_if((u.evolved!=0),4) |
+            bit_if((u.super!=0),8) | bit_if((u.kw & 64)!=0,16) | bit_if((u.kw & 16)!=0,32) |
+            bit_if(u.entered!=0,64) | bit_if((u.ready!=0) && (u.rush==0) && leader==0,128))
+        let base=if (u.temporary_attacks!=0) { std.num.max(u.prior_capacity,1) } else { u.capacity }
+        let extra=if (u.temporary_attacks!=0) { std.num.max(u.temp_capacity,1) } else { 1 }
+        let limit:u8=std.num.min(base-1,3)|(std.num.min(extra-1,3)<<2)
+        let leaves=a.leave!=0 || a.destroy_timing!=0 || a.banish_timing!=0
+        out[1652+s]=byte(a.minus.to_u64())
+        out[1665+s]=byte(bans)
+        out[1686+s]=m
+        out[1696+s]=used
+        out[j+8]=byte(bit_if((a.silenced!=0),1) | bit_if(a.last!=0,2) | bit_if((a.immune!=0),4) |
+            bit_if((a.no_last!=0),8) | bit_if(blocked!=0,16) | bit_if((a.no_target!=0),32) | bit_if(force,64) | bit_if(leaves,128))
+        out[j+9] = u.remaining
+        out[j+12] = count | byte(std.num.min(15,u.spare.to_u64()+bit_if((u.kw & 64)!=0,1))*16)
+        out[j+13] = limit | byte(bit_if(u.hp<u.max_hp,32) | bit_if(u.super_at.to_u64()==turn,64) | bit_if(a.turn_end!=0,128))
+        out[j+14] = if transformed { 4 } else { 1 }
+    }
+}
+
+@overflow(wrap)
+priv fn slots_v3(g:Battle,who:u64,side:u64,mut out:[u8]) {
+    if side>1 || out.len()<1024 { return }
+    let p: view Player = g.players[who^side]
+    let turn=g.turn
+    let ncount=std.num.min(p.count,5)
+    for i in 0..ncount {
+        let u = p.board[i]
+        let s = side*5+i
+        let j = 104+12*s
+        let tok = token(u.id)
+        let info = BOOK[tok]
+        put16(mut out, j, tok)
+        let a=p.perm[i]
+        let phase:u8=if a.activated.to_u64()==turn { 1 }
+            else if a.progress==0 { 0 }
+            else { listener_phase(u.id,ZONE_BOARD,a.progress,a.activated,turn) }
+        out[j+9]=phase<<6
+        if (a.amulet!=0) {
+            out[j+2]=a.clues
+            out[j+3]=byte(bit_if(a.used_at.to_u64()==turn,1))
+            out[j+10]=byte(a.countdown.to_u64()+1)
+            out[j+11]=a.earth
+            if a.fusion!=0 { out[1013+s]=128 }
+            continue
+        }
+        let m:u8=if a.fusion==0 { 0 } else { material_mark(g,who,tok,a.fusion) }
+        let used=(a.random_a | a.random_b)&7
+        let innate=if (a.silenced!=0) { 0 } else { info.traits }
+        let force=(innate&PASS_FORCES_ENEMY_ABILITY_TARGET)!=0
+        let permanent=a.ban==255 || ((a.need_overflow!=0) && p.maximum<7) || (innate&PASS_CANNOT_ATTACK)!=0
+        let blocked=if permanent { 3 } else { restriction_code(a.ban,turn) }
+        let units=std.num.max(blocked,restriction_code(a.ban_units,turn))
+        let leader=std.num.max(blocked,restriction_code(a.ban_leader,turn))
+        let bans=units|(leader<<2)
+        let kw_raw:u16=if (a.silenced!=0) { u.given } else { intrinsic(info)|u.given }
+        let eff_kw=(kw_raw & (65535^a.retired_keywords) & 511).to_u64()
+        out[j+2] = byte(u.attack)
+        out[j+3] = byte(u.hp)
+        out[j+4] = byte(u.max_hp)
+        put16(mut out,j+5,eff_kw)
+        out[j+7] = byte(bit_if((u.ready!=0),1) | bit_if((u.rush!=0),2) | bit_if((u.evolved!=0),4) |
+            bit_if((u.super!=0),8) | bit_if((u.kw & 64)!=0,16) | bit_if((u.kw & 16)!=0,32) |
+            bit_if(u.entered!=0,64) | bit_if((u.ready!=0) && (u.rush==0) && leader==0,128))
+        let base=if (u.temporary_attacks!=0) { std.num.max(u.prior_capacity,1) } else { u.capacity }
+        let extra=if (u.temporary_attacks!=0) { std.num.max(u.temp_capacity,1) } else { 1 }
+        let limit:u8=std.num.min(base-1,3)|(std.num.min(extra-1,3)<<2)
+        let leaves=a.leave!=0 || a.destroy_timing!=0 || a.banish_timing!=0
+        let mark=if used!=0 { used } else { m }
+        out[827+i]=out[827+i] | byte(std.num.min(3,a.minus.to_u64())<<(4+2*side))
+        out[j+6]=out[j+6] | byte((bans<<1) | (mark.to_u64()<<5))
+        out[j+8]=u.remaining
+        out[j+9]=out[j+9] | (limit<<2) | byte(bit_if((a.silenced!=0),1) | bit_if(a.last!=0,2))
+        out[j+11]=u.spare
+        out[1013+s]=byte(bit_if((a.immune!=0),1) | bit_if((a.no_last!=0),2) | bit_if(leaves,4) | bit_if((a.no_target!=0),8) |
+            bit_if(force,16) | bit_if(u.super_at.to_u64()==turn,32) | bit_if(a.turn_end!=0,64) | bit_if(a.fusion!=0,128))
+    }
+}
+
+priv fn slots(g:Battle,who:u64,side:u64,modern:bool,mut out:[u8]) {
+    if modern { slots_v4(g,who,side,mut out) }
+    else { slots_v3(g,who,side,mut out) }
+}
+
+@overflow(wrap)
+priv fn records_v4(h: History, side: u64, turn: u64, mut out: [u8]) {
+    if side>1 || out.len()<1792 { return }
+    let nlogs = std.num.min(h.logs, 32)
+    if nlogs != 0 {
+        let eidx = (h.logs - 1) % 40
+        let base_idx = side * 32
+        for i in 0..nlogs {
+            let v = h.events[eidx].to_u64()
+            if eidx == 0 { eidx = 39 } else { eidx -= 1 }
+            let idx = base_idx + i
+            let b = 880 + 4*idx
+            put16(mut out, b, (v & 65535) + 1)
+            out[b+2] = ((v >> 16) & 255).to_u8()
+            out[b+3] = (v >> 24).to_u8()
+            let bit = (1 << (idx & 7)).to_u8()
+            let j = 1136 + (idx >> 3)
+            out[j] = out[j] | bit
+            if (v >> 24) == turn { out[j+8] = out[j+8] | bit }
+        }
+    }
+    let ngy = std.num.min(h.gy, 32)
+    for i in 0..ngy {
+        let v = h.graves[(h.gy-1-i)&31].to_u64()
+        let flags = v >> 16
+        let reason = flags & 15
+        let hidden = side==1 && (reason==8 || reason==9)
+        let tok = if hidden { 0 } else { v & 65535 }
+        let f = if hidden { 0 } else { (flags & 240) | bit_if(side == 1 && (flags & 16)!=0,32) }
+        if side==0 && ((v>>24)&4)!=0 { f=f|16 }
+        if side==1 && ((v>>24)&1)!=0 && (flags&16)==0 { f=f & 223 }
+        let j = 1152 + 96*side + 3*i
+        put16(mut out,j,tok+1)
+        out[j+2] = (reason|f).to_u8()
+    }
+    let nex = std.num.min(h.exile_count, 8)
+    for i in 0..nex {
+        let v=h.public_exile[(h.exile_count-i-1)&7].to_u64()
+        let j=1344+24*side+3*i
+        put16(mut out,j,v&65535)
+        out[j+2]=byte(v>>16)
+    }
+    out[75+side] = byte(h.logs)
+    out[77+side] = byte(h.dead)
+    out[79+side] = byte(h.lost)
+    let nlost = std.num.min(h.lost, 8)
+    for i in 0..nlost {
+        let a=h.shrines[(h.lost-i-1)&63]
+        let j=1440+32*side+4*i
+        put16(mut out,j,a.token.to_u64()+1)
+        let flags=a.flags.to_u64()&127
+        if side==1 && BOOK[a.token.to_u64()].packed>>32<90000000 { flags=flags&95 }
+        if side==1 && (a.flags&128)!=0 && (flags&32)==0 { flags=flags&63 }
+        out[j+2]=byte(flags|bit_if(side==1 && (flags&32)!=0,64)|bit_if(a.turn.to_u64()==turn,128))
+        out[j+3]=a.source
+    }
+    out[81+side] = byte(h.entered)
+    out[1716+side] = byte(h.costs)
+    put16(mut out,1718+side*4,h.artifacts)
+    out[1720+side*4]=h.subjects
+    out[1721+side*4]=h.drache
+    let ndead = std.num.min(h.dead, 8)
+    for i in 0..ndead {
+        let v = h.deaths[(h.dead-1-i)&7].to_u64()
+        let j = 1392+24*side+3*i
+        put16(mut out,j,(v & 65535)+1)
+        let f = (v>>16) & 63
+        if side==0 && ((v>>16)&128)!=0 { f=f|16 }
+        if side==1 && ((v>>16)&64)!=0 && (f&16)==0 { f=f&31 }
+        out[j+2] = (f | bit_if(side == 1 && (f & 16)!=0,32) | bit_if((v>>24)==turn,64)).to_u8()
+    }
+    let nent = std.num.min(h.entered, 8)
+    for i in 0..nent {
+        let v = h.entries[(h.entered-1-i)&7].to_u64()
+        let j = 1504+24*side+3*i
+        put16(mut out,j,(v & 65535)+1)
+        out[j+2] = (((v>>16)&63) | bit_if((v>>24)==turn,16)).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn records_v3(h: History, side: u64, mut out: [u8]) {
+    if side>1 || out.len()<1024 { return }
+    let nlogs = std.num.min(h.logs, 40)
+    if nlogs != 0 {
+        let eidx = (h.logs - 1) % 40
+        let base_idx = side * 40
+        for i in 0..nlogs {
+            let v = h.events[eidx].to_u64()
+            if eidx == 0 { eidx = 39 } else { eidx -= 1 }
+            let b = 496 + 4*(base_idx + i)
+            put16(mut out, b, v & 65535)
+            out[b+2] = ((v >> 16) & 255).to_u8()
+            out[b+3] = (v >> 24).to_u8()
+        }
+    }
+    let ngy = std.num.min(h.gy, 32)
+    for i in 0..ngy {
+        let v = h.graves[(h.gy-1-i)&31].to_u64()
+        let flags = v >> 16
+        let reason = flags & 15
+        let hidden = side==1 && (reason==8 || reason==9)
+        let tok = if hidden { 0 } else { v & 65535 }
+        let f = if hidden { 0 } else { (flags & 240) | bit_if(side == 1 && (flags & 16)!=0,32) }
+        if side==0 && ((v>>24)&4)!=0 { f=f|16 }
+        if side==1 && ((v>>24)&1)!=0 && (flags&16)==0 { f=f & 223 }
+        let j = 304 + 96*side + 3*i
+        put16(mut out,j,tok)
+        let code=if reason<6 { reason } else if reason==6 { 5 } else { std.num.min(reason-1,7) }
+        let category=if (f>>6)==3 { 128 } else { (f&192)>>1 }
+        out[j+2]=(code|category|((f&48)>>1)).to_u8()
+    }
+    out[301+side]=byte(h.banished)
+    out[297+side] = byte(h.gy)
+    out[299+side] = byte(h.logs)
+    out[288+side] = out[288+side] | byte((h.costs & 31)<<3)
+    out[825+side] = out[825+side] | byte((h.costs & 96)<<1)
+    out[895] = out[895] | byte((h.costs>>7) << (3+side))
+    let j = 634+160*side
+    out[j+12]=out[j+12] | (h.subjects<<4)
+    out[j+16]=out[j+16] | ((h.drache&15)<<4)
+    out[j+20]=out[j+20] | (h.drache&240)
+    out[j] = out[j] | byte((h.artifacts & 15) << 4)
+    out[j+4] = out[j+4] | byte(((h.artifacts >> 4) & 15) << 4)
+    out[j+8] = out[j+8] | byte(((h.artifacts >> 8) & 15) << 4)
+}
+
+priv fn records(h: History, side: u64, turn: u64, modern: bool, mut out: [u8]) {
+    if modern { records_v4(h,side,turn,mut out) }
+    else { records_v3(h,side,mut out) }
+}
+
+priv fn observe(g: Battle, who: u64, modern: bool, mut out: [u8]) {
+    let offered=if modern && g.active()==who && g.phase==2 && g.request.count==0 { g.mask() } else { Mask {} }
+    observe_prepared(g,who,modern,offered,mut out)
+}
+
+@inline
+@overflow(wrap)
+priv fn damage_summary(p:Player,q:Player,who:u64) ->[i64;4] {
+    let p_net=p.damage_bonus.to_i64()-p.damage_reduction.to_i64()
+    let q_net=q.damage_bonus.to_i64()-q.damage_reduction.to_i64()
+    let p_prev:i64=if p.prevented!=0 { 1 } else { 0 }
+    let q_prev:i64=if q.prevented!=0 { 1 } else { 0 }
+    let w_me=byte(who+1)
+    let w_op=byte(2-who)
+    let pc=std.num.min(p.count,5)
+    for j in 0..pc {
+        let tg=p.perm[j].aura_target
+        if tg!=0 {
+            let t=tg&3
+            if t==w_me {
+                if (tg&4)!=0 { p_prev=1 } else { p_net+=p.perm[j].aura_damage.to_i64() }
+            } else if t==w_op {
+                if (tg&4)!=0 { q_prev=1 } else { q_net+=p.perm[j].aura_damage.to_i64() }
+            }
+        }
+    }
+    let qc=std.num.min(q.count,5)
+    for j in 0..qc {
+        let tg=q.perm[j].aura_target
+        if tg!=0 {
+            let t=tg&3
+            if t==w_me {
+                if (tg&4)!=0 { p_prev=1 } else { p_net+=q.perm[j].aura_damage.to_i64() }
+            } else if t==w_op {
+                if (tg&4)!=0 { q_prev=1 } else { q_net+=q.perm[j].aura_damage.to_i64() }
+            }
+        }
+    }
+    [p_net,q_net,p_prev,q_prev]
+}
+
+@overflow(wrap)
+priv fn observe_v4_prepared(g:Battle,who:u64,m:Mask,mut out:[u8]) {
+    if out.len()<1792 { return }
+    for x in mut out { x = 0 }
+    let p: view Player = g.players[who]
+    let q: view Player = g.players[1-who]
+    let active = g.active() == who
+    let first = g.first == who
+    let charges=cost_marks(q)
+    let phase: u8 = if g.winner != 2 { 3 } else if g.phase < 2 { 0 } else if g.request.count>0 { 2 } else { 1 }
+    let pending = phase==0 && active
+    let ep: u64 = if first { 5 } else { 4 }
+    let foe_ep = 9-ep
+    let unlocked = bit_if(p.turns>=ep,1) | bit_if(p.turns>=ep+2,2) |
+        bit_if(q.turns>=foe_ep,4) | bit_if(q.turns>=foe_ep+2,8)
+    let own_refresh = !first && p.turns >= 6
+    let opp_refresh = first && q.turns >= 6
+    let ds=damage_summary(p,q,who)
+    let p_net=ds[0]
+    let q_net=ds[1]
+    let p_prev=ds[2]!=0
+    let q_prev=ds[3]!=0
+    let combat = bit_if((p.face!=0),32) | bit_if((q.last_face!=0),64) | bit_if((p.last_face!=0),128) |
+        bit_if(p_prev || p_net!=0,8) | bit_if(q_prev || q_net!=0,16)
+    let paid = bit_if((p.paid!=0),1) | bit_if((q.pending!=0),2) | bit_if((q.paid!=0),4)
+    let evolved = bit_if((p.evolved!=0),1) | bit_if((p.super_used!=0),2) | bit_if((q.evolved!=0),4)
+    let pp = bit_if((p.bonus!=0),1) | bit_if((p.pending!=0),2) | bit_if((q.bonus!=0),4)
+    out[0]=4
+    out[2]=byte(g.turn)
+    out[3]=phase
+    out[4]=byte(bit_if(active,1))
+    out[5]=byte(bit_if(first,1))
+    out[6]=byte(p.class_id)
+    out[7]=byte(q.class_id)
+    out[8]=byte(p.hp)
+    out[9]=byte(q.hp)
+    out[10]=byte(p.max_hp)
+    out[11]=byte(q.max_hp)
+    out[12]=byte(p.mana)
+    out[13]=byte(p.maximum)
+    out[14]=byte(q.maximum)
+    out[15]=byte(p.ep)
+    out[16]=byte(p.sep)
+    out[17]=byte(q.ep)
+    out[18]=byte(q.sep)
+    out[19]=byte(p.left)
+    out[20]=byte(q.left)
+    out[21]=byte(p.cards)
+    out[22]=byte(q.cards)
+    out[23]=byte(shadows(p))
+    out[24]=byte(shadows(q))
+    out[25]=byte(p.rally)
+    out[26]=byte(q.rally)
+    out[27]=byte(p.played)
+    out[28]=byte(p.turns)
+    out[29]=byte(q.turns)
+    out[30]=byte(evolved | bit_if((q.super_used!=0),8) | (pp<<4) | bit_if(own_refresh,128))
+    out[31]=byte(bit_if(opp_refresh,1) | combat | bit_if((p.won_empty!=0),2) | bit_if((q.won_empty!=0),4))
+    out[36]=byte(p.evolved_count)
+    out[37]=byte(q.evolved_count)
+    out[32]=byte(counts_on_board(p,true))
+    out[33]=byte(counts_on_board(q,true))
+    out[34]=byte(counts_on_board(p,false))
+    out[35]=byte(counts_on_board(q,false))
+    out[38]=byte(p.destroyed)
+    out[39]=byte(p.history.activation_count)
+    out[43]=byte(p.history.banished)
+    out[44]=byte(q.history.banished)
+    out[47]=byte(p.barrier)
+    out[48]=byte(q.barrier)
+    out[40]=byte(p.attacks)
+    out[41]=byte(p.history.gy)
+    out[42]=byte(q.history.gy)
+    out[45]=byte(p.history.plays)
+    out[46]=byte(q.history.plays)
+    out[49]=byte(natural(-p_net))
+    if !p_prev { out[50]=255 }
+    out[51]=byte(natural(-q_net))
+    if !q_prev { out[52]=255 }
+    out[53]=byte(unlocked)
+    out[54]=remaining(ep,p.turns)
+    out[55]=remaining(ep+2,p.turns)
+    out[56]=remaining(foe_ep,q.turns)
+    out[57]=remaining(foe_ep+2,q.turns)
+    put16(mut out,1675,charges)
+    out[1662]=byte(paid)
+    out[1663]=byte(natural(p_net))
+    out[1664]=byte(natural(q_net))
+    if pending {
+        out[64]=6
+        out[65]=1
+        out[67]=16
+        out[70]=1
+        for i in 0..16 {
+            out[560+6*i]=4
+            out[561+6*i]=byte(i)
+            out[564+6*i]=255
+        }
+    }
+    if active && phase==1 {
+        let ncards=std.num.min(p.cards,9)
+        for i in 0..ncards {
+            if (m.hi & (1<<(15+3*i)))!=0 {
+                let choices=play_choices(g,who,i)
+                for k in 0..std.num.min(choices.count.to_u64(),3) {
+                    let ix=814+i*6+2*k
+                    let mode=choices.special[k]
+                    if mode==FORM_FUSION { out[ix+1]=8 }
+                    else {
+                        let form=FORMS[mode.to_u64()]
+                        let flags:u64=1<<(form.kind.to_u64()-1)
+                        out[ix]=form.cost
+                        out[ix+1]=byte(flags | bit_if((p.pending!=0) && form.cost.to_u64()>=p.mana,32))
+                    }
+                }
+            }
+            if (m.lo & (2<<i))!=0 {
+                let cost = p.hand[i] & 127
+                out[658+i*2]=byte(cost)
+                if (p.pending!=0) && cost>=p.mana { out[659+i*2]=32 }
+            }
+        }
+        let ncount=std.num.min(p.count,5)
+        for i in 0..ncount {
+            if (p.perm[i].amulet!=0) && (m.lo & (1<<(40+i)))!=0 {
+                let n=definition(p.board[i].id).activation-1
+                out[736+2*i]=n
+                out[737+2*i]=byte(16 | bit_if((p.pending!=0) && n.to_u64()>=p.mana,32))
+            }
+        }
+        if (m.hi & (1<<47))!=0 { out[879]=32 }
+    }
+    tutor_slots(q.history,mut out)
+    hand_slots_v4(g,who,mut out)
+    let known: [u64; 9] = [0;9]
+    let n: u64 = 0
+    for i in 0..std.num.min(q.cards,9) {
+        if (q.shown[i]!=0) {
+            let v = token(q.hand[i]>>32)+1
+            let j = n
+            while j>0 && known[j-1]>v {
+                known[j]=known[j-1]
+                j-=1
+            }
+            known[j]=v
+            n+=1
+        }
+    }
+    for i in 0..n { put16(mut out,182+i*2,known[i]) }
+    if phase==2 && g.request.seat.to_u64()==who { encode_request(g,who,true,mut out) }
+    leader_slots_v4(p,0,g.turn,mut out)
+    leader_slots_v4(q,1,g.turn,mut out)
+    sorted_bag(p,true,mut out[1552..1632])
+    slots_v4(g,who,0,mut out)
+    slots_v4(g,who,1,mut out)
+    records_v4(p.history,0,g.turn,mut out)
+    records_v4(q.history,1,g.turn,mut out)
+}
+
+@overflow(wrap)
+priv fn observe_v3_prepared(g:Battle,who:u64,mut out:[u8]) {
+    if out.len()<1024 { return }
+    for x in mut out { x = 0 }
+    let p: view Player = g.players[who]
+    let q: view Player = g.players[1-who]
+    let active = g.active() == who
+    let first = g.first == who
+    let charges=cost_marks(q)
+    let phase: u8 = if g.winner != 2 { 3 } else if g.phase < 2 { 0 } else if g.request.count>0 { 2 } else { 1 }
+    let pending = phase==0 && active
+    let ep: u64 = if first { 5 } else { 4 }
+    let foe_ep = 9-ep
+    let unlocked = bit_if(p.turns>=ep,1) | bit_if(p.turns>=ep+2,2) |
+        bit_if(q.turns>=foe_ep,4) | bit_if(q.turns>=foe_ep+2,8)
+    let own_refresh = !first && p.turns >= 6
+    let opp_refresh = first && q.turns >= 6
+    let ds=damage_summary(p,q,who)
+    let p_net=ds[0]
+    let q_net=ds[1]
+    let p_prev=ds[2]!=0
+    let q_prev=ds[3]!=0
+    let combat = bit_if((p.face!=0),32) | bit_if((q.last_face!=0),64) | bit_if((p.last_face!=0),128) |
+        bit_if(p_prev || p_net!=0,8) | bit_if(q_prev || q_net!=0,16)
+    let paid = bit_if((p.paid!=0),1) | bit_if((q.pending!=0),2) | bit_if((q.paid!=0),4)
+    let evolved = bit_if((p.evolved!=0),1) | bit_if((p.super_used!=0),2) | bit_if((q.evolved!=0),4)
+    let pp = bit_if((p.bonus!=0),1) | bit_if((p.pending!=0),2) | bit_if((q.bonus!=0),4)
+    out[0]=byte(g.turn)
+    out[1]=phase
+    out[2]=byte(bit_if(active,1))
+    out[3]=byte(bit_if(first,1))
+    out[4]=byte(p.hp)
+    out[5]=byte(q.hp)
+    out[6]=byte(p.mana)
+    out[7]=byte(p.maximum)
+    out[8]=byte(q.maximum)
+    out[9]=byte(p.ep)
+    out[10]=byte(p.sep)
+    out[11]=byte(q.ep)
+    out[12]=byte(q.sep)
+    out[13]=byte(p.left)
+    out[14]=byte(q.left)
+    out[15]=byte(p.cards)
+    out[16]=byte(q.cards)
+    out[17]=byte(shadows(p))
+    out[18]=byte(shadows(q))
+    out[19]=byte(p.rally)
+    out[20]=byte(p.played)
+    out[21]=byte(p.turns)
+    out[22]=byte(q.turns)
+    out[23]=byte(evolved | (std.num.min(31,charges&255)<<3))
+    out[24]=byte(pp | (std.num.min(31,charges>>8)<<3))
+    out[25]=byte(counts_on_board(p,true))
+    out[26]=byte(counts_on_board(q,true))
+    out[824]=byte(p.history.activation_count)
+    out[294]=byte(p.barrier)
+    out[295]=byte(q.barrier)
+    out[31]=byte(p.attacks)
+    if pending {
+        out[27]=6
+        out[28]=1
+        out[30]=16
+        out[978]=1
+        for i in 0..16 {
+            out[224+4*i]=4
+            out[225+4*i]=byte(i)
+        }
+    }
+    out[296]=2
+    let own=(std.num.clamp(p_net,-4,3)&7).to_u64() | bit_if(p_prev,8)
+    let other=(std.num.clamp(q_net,-4,3)&7).to_u64() | bit_if(q_prev,8)
+    out[303]=byte(own | (other<<4))
+    out[816]=byte(p.class_id)
+    out[817]=byte(q.class_id)
+    out[818]=byte(p.max_hp)
+    out[819]=byte(q.max_hp)
+    out[820]=byte(p.evolved_count)
+    out[821]=byte(q.evolved_count)
+    out[822]=byte(q.rally)
+    out[823]=byte(p.destroyed)
+    out[895]=byte(paid)
+    out[980]=byte(unlocked)
+    out[981]=remaining(ep+2,p.turns)
+    out[982]=remaining(foe_ep+2,q.turns)
+    out[983]=byte(p.left)
+    out[1023]=byte(combat | bit_if((q.super_used!=0),1) | bit_if(own_refresh,2) | bit_if(opp_refresh,4))
+    hand_slots_v3(g,who,mut out)
+    let order=public_order(q)
+    for i in 0..std.num.min(q.cards,9) {
+        let slot=order[i].to_u64()
+        if (q.shown[slot]!=0) { put16(mut out,995+2*i,token(q.hand[slot]>>32)) }
+    }
+    if phase==2 && g.request.seat.to_u64()==who { encode_request(g,who,false,mut out) }
+    leader_slots_v3(p,0,g.turn,mut out)
+    leader_slots_v3(q,1,g.turn,mut out)
+    sorted_bag(p,false,mut out[896..976])
+    slots_v3(g,who,0,mut out)
+    slots_v3(g,who,1,mut out)
+    records_v3(p.history,0,mut out)
+    records_v3(q.history,1,mut out)
+}
+
+priv fn observe_prepared(g:Battle,who:u64,modern:bool,m:Mask,mut out:[u8]) {
+    if modern { observe_v4_prepared(g,who,m,mut out) }
+    else { observe_v3_prepared(g,who,mut out) }
+}
+
+@inline
+@overflow(wrap)
+priv fn restriction_code(until:u8,turn:u64) ->u64 {
+    if until==0 { 0 } else if until==255 { 3 } else if until.to_u64()==turn { 1 } else { 2 }
+}

@@ -1,0 +1,162 @@
+namespace swb
+
+priv fn port_reaper(s:u64,life:u64) ->Battle {
+    let g=port_damage_game(s,10151310)
+    g.players[s].hp=life
+    port_summon(mut g,s,10651110)
+    port_summon(mut g,s,10001110)
+    port_summon(mut g,1-s,10001110)
+    port_summon(mut g,1-s,10001110)
+    g.trace.enabled=1
+    assert g.step(1)
+    g
+}
+
+priv fn port_rule_count(g:Battle,kind:u8) ->u64 {
+    assert (g.trace.enabled!=0) && g.trace.size<=128
+    let n:u64=0
+    for i in 0..g.trace.size {
+        if g.trace.rows[i].kind==kind { n+=1 }
+    }
+    n
+}
+
+test "target_bindings::the_second_reaper_target_is_chosen_before_any_last_words" {
+    for s in 0..2 {
+        for i in 0..2 {
+            let life:u64=if i==0 { 20 } else { 1 }
+            let g=port_reaper(s,life)
+            let demon=g.players[s].board[0].entity
+            let foe=g.players[1-s].board[1].entity
+            assert g.step(45)
+            assert g.players[s].cards==0 && g.players[s].hp==life && g.players[s].board[0].entity==demon
+            assert g.trace.batch==0 && describe_option(g,46).entity==foe.to_u64()
+            assert g.step(46)
+            assert g.players[s].hp==life-1 && g.players[s].cards==1
+            assert g.winner==if life==1 { 1-s } else { 2 }
+            assert g.trace.batch==1 && port_rule_count(g,EV_FOLLOWER_DESTROYED)==2
+            let matches:u64=0
+            for j in 0..g.trace.size {
+                let ev=g.trace.rows[j]
+                if ev.kind!=EV_FOLLOWER_DESTROYED { continue }
+                assert ev.batch==1
+                if ev.source==demon { matches=matches|1 }
+                if ev.source==foe { matches=matches|2 }
+            }
+            assert matches==3
+        }
+    }
+}
+
+test "target_bindings::reaper_requires_one_target_each_but_individual_immunity_is_respected" {
+    for s in 0..2 {
+        for t in 0..2 {
+            let g=port_damage_game(s,10151310)
+            assert !g.mask().contains(1)
+            let ally=port_summon(mut g,s,10001110)
+            port_summon(mut g,1-s,10122140)
+            assert !g.mask().contains(1)
+            let enemy=port_summon(mut g,1-s,10001110)
+            g.players[s^t].perm[t].immune=1
+            assert g.step(1) && g.step(45) && g.step(45)
+            assert (locate(g,ally)<5)==(t==0) && (locate(g,enemy)<5)==(t==1)
+        }
+    }
+}
+
+test "target_bindings::the_second_reaper_choice_keeps_the_first_pick_visible_only_to_its_chooser" {
+    for s in 0..2 {
+        let a=port_reaper(s,1)
+        let b=a.clone()
+        assert a.step(45) && b.step(46)
+        port_compare_obs(a,b,1-s,true)
+        port_compare_obs(a,b,s,false)
+        port_equal_mask(a.mask(),b.mask())
+        let mask=a.mask()
+        for i in 0..112 { assert mask.contains(i)==(i==45 || i==46) }
+        for i in 0..2 {
+            let g=if i==0 { a.clone() } else { b.clone() }
+            let old=port_legacy(g,s)
+            let v=port_observation(g,s)
+            assert old[30]==2 && v[67]==2 && v[656+2*47]==0
+            assert old[233]==byte(i) && v[573]==byte(i) && (v[577]&1)==1
+        }
+        assert a.step(45) && b.step(45)
+        assert a.winner==1-s && b.winner==2
+    }
+}
+
+test "target_bindings::istyndet_destroys_the_pair_before_resolving_either_last_words" {
+    for s in 0..2 {
+        for variant in 0..4 {
+            let own=variant!=2
+            let enemy=variant!=1
+            let immune=variant==3
+            let g=port_damage_game(s,0)
+            port_crest(mut g,s,10954110)
+            if own { port_summon(mut g,s,10651110) }
+            if enemy {
+                port_summon(mut g,1-s,10001110)
+                g.players[1-s].perm[0].immune=bit8(immune)
+            }
+            g.trace.enabled=1
+            assert g.step(0)
+            assert g.trace.batch.to_u64()==bit_if(own,1)
+            if own { assert port_rule_count(g,EV_FOLLOWER_DESTROYED)==1+bit_if(enemy && !immune,1) }
+            assert g.players[s].count==0 && g.players[1-s].count==bit_if(enemy && (!own || immune),1)
+            assert g.players[s].cards==bit_if(own,1) && g.players[s].hp==20-bit_if(own,1)
+        }
+    }
+}
+
+test "target_bindings::silencing_one_forced_target_does_not_redirect_the_follow_up_damage" {
+    for s in 0..2 {
+        for mode in 0..2 {
+            let id:u64=if mode==0 { 10433110 } else { 10861110 }
+            for i in 0..2 {
+                let g=port_damage_game(s,id)
+                g.players[s].turns=8
+                let first=port_summon(mut g,1-s,90074120)
+                let filler=port_summon(mut g,1-s,10001110)
+                let last=port_summon(mut g,1-s,90074120)
+                assert g.step(1)
+                if mode==1 { assert g.step(40) }
+                assert g.request.count==2 && g.request.objects[0]==first && g.request.objects[1]==last
+                assert g.step(45+i)
+                let p=g.players[1-s]
+                let chosen=i*2
+                assert (p.perm[chosen].silenced!=0) && (p.board[chosen].kw&4)==0 && p.board[chosen].hp==3+mode
+                assert forced(p,2-chosen) && p.board[2-chosen].hp==6 && locate(g,filler)<5
+            }
+        }
+    }
+}
+
+test "target_bindings::a_third_lloyd_cannot_intercept_beelzebubs_two_bound_targets" {
+    for s in 0..2 {
+        let g=port_damage_game(s,10474120)
+        port_summon(mut g,1-s,90074120)
+        let second=port_summon(mut g,1-s,90074120)
+        let third=port_summon(mut g,1-s,90074120)
+        assert g.step(1) && g.step(45) && g.request.objects[0]==second
+        assert g.step(45)
+        let p=g.players[1-s]
+        assert p.count==1 && locate(g,third)==0 && p.board[0].hp==6 && forced(p,0)
+    }
+}
+
+test "target_bindings::himeka_binds_random_ambush_for_both_the_ban_and_end_of_turn_banish" {
+    for s in 0..2 {
+        for hidden in 0..2 {
+            let g=port_damage_game(s,10364110)
+            let target=port_summon(mut g,1-s,if hidden==1 { 10122140 } else { 10001110 })
+            assert g.step(1) && g.step(0)
+            let p=g.players[1-s]
+            assert locate(g,target)==0 && (p.board[0].ready!=0)
+            let m=g.mask()
+            for i in 10..16 { assert !m.contains(i) }
+            assert ((p.board[0].kw&16)!=0)==(hidden==1)
+            assert g.step(0) && g.players[1-s].count==0 && g.players[1-s].history.banished==1
+        }
+    }
+}

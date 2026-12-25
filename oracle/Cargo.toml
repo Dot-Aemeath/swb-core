@@ -1,0 +1,14 @@
+[package]
+name = "swb-blood-diff"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+swb-core = { path = "../../swb-core" }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "fat"
+debug = 1

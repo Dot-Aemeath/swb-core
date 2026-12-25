@@ -1,0 +1,62 @@
+namespace swb
+
+// The native host owns all slices. Zero is failure, one is success.
+// Deck metadata rows are (id, name_group, class, collectible).
+priv fn read_catalog(meta: [u64]) -> Option<Catalog> {
+    if meta.len() % 4 != 0 || meta.len() >= 16384 { return .None }
+    let table = Catalog.new()
+    for i in 0..(meta.len() / 4) {
+        let j = i * 4
+        if meta[j+3] > 1 || !table.add(meta[j], i, meta[j+1], meta[j+2], meta[j+3] != 0) { return .None }
+    }
+    .Some(table)
+}
+
+@export("swb_validate")
+pub fn validate_batch(meta: [u64], ids: [u64], classes: [u64], mut rows: [u64], mut valid: [u8]) -> u32 {
+    if ids.len() % 40 != 0 || ids.len() / 40 != classes.len() || rows.len() != ids.len() ||
+        valid.len() != classes.len() { return 0 }
+    let .Some(table) = read_catalog(meta) else { return 0 }
+    for i in 0..classes.len() {
+        let offset = i * 40
+        if table.validate(ids[offset..offset+40], classes[i]) is .Some(deck) {
+            for j in 0..40 { rows[offset+j] = deck.rows[j] }
+            valid[i] = 1
+        } else {
+            valid[i] = 0
+        }
+    }
+    1
+}
+
+// Each request has seed, first and second exchange masks (16 skips).
+// Result = first seat, generator digest, two deck+hand sequences.
+@export("swb_open")
+pub fn open_batch(decks: [u64], requests: [u64], mut result: [u64]) -> u32 {
+    let n = requests.len() / 3
+    if requests.len() % 3 != 0 || decks.len() != 80 || result.len() != 82 * n { return 0 }
+    let base = SeedTable.new()
+    for i in 0..n {
+        let .Some(g) = base.deal(decks, requests[3*i]) else { return 0 }
+        for j in 1..3 {
+            let mask = requests[3*i+j]
+            if mask == 16 { break }
+            let seat = g.active()
+            if !g.exchange(seat, mask) { return 0 }
+        }
+        result[82*i] = g.first
+        result[82*i+1] = g.rng.digest()
+        for j in 0..80 { result[82*i+2+j] = g.cards[j] }
+    }
+    1
+}
+
+@export("swb_stream")
+pub fn stream(seed: u64, mut words: [u32], mut search: [u64]) -> u32 {
+    let base = SeedTable.new()
+    let mt = base.seed(seed)
+    let r = SearchRng.new(seed)
+    for x in mut words { x = mt.next() }
+    for i in 0..search.len() { search[i] = r.below((i % 997).to_u32()) }
+    1
+}

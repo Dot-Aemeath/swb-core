@@ -1,0 +1,171 @@
+namespace swb
+
+priv fn form_setup(id:u64,pp:u64,discount:u64) ->Battle {
+    let g=scenario(324,pp)
+    g.players[1].class_id=4
+    g.players[0].left=3
+    for i in 0..3 { g.deck[i]=definition(10001110).packed }
+    g.players[1].left=10
+    give(mut g,0,id)
+    g.players[0].hand[0]-=discount
+    g
+}
+
+test "form_contract::hand_price_payment_and_history_follow_the_chosen_form" {
+    let ids:[u64;4]=[10001110,10001110,10661110,10671110]
+    let pp:[u64;4]=[3,5,3,4]
+    let hand:[u64;4]=[1,1,4,5]
+    let paid:[u64;4]=[1,4,2,2]
+    for i in 0..4 {
+        let g=form_setup(ids[i],pp[i],1)
+        assert (g.players[0].hand[0]&127)==hand[i]
+        assert g.step(if i==0 { 1 } else { 79 })
+        assert g.players[0].mana==pp[i]-paid[i]
+        assert g.players[0].history.last_price==2
+        if i==2 {
+            let mode=definition(ids[i]).modes
+            assert (g.players[0].perm[0].amulet!=0) && board_price(g.players[0],0)==2
+            mark_dead(mut g,0,0,4)
+            finish_damage(mut g)
+            drive(mut g)
+            let a=g.players[0].history.shrines[0]
+            assert a.kind.to_u16()==mode && FORMS[a.kind.to_u64()].cost==2
+        }
+    }
+}
+
+test "form_contract::raw_observations_describe_special_prices_and_unknowns_in_both_views" {
+    let ids:[u64;3]=[10001110,10661110,10671110]
+    let pp:[u64;3]=[5,3,4]
+    let cost:[u8;3]=[4,2,2]
+    let flags:[u8;3]=[1,4,2]
+    for i in 0..3 {
+        let g=form_setup(ids[i],pp[i],0)
+        assert g.mask().contains(79)
+        for who in 0..2 {
+            let output:[u8;1792]=[0;1792]
+            let other:[u8;1792]=[0;1792]
+            let unknown:[u8;151]=[0;151]
+            observe(g,who,true,mut output)
+            let expected=if who==0 { flags[i] } else { 0 }
+            assert output[814]==(if who==0 { cost[i] } else { 0 }) && output[815]==expected
+            assert overlay(unknown,mut output)==1
+            observe(g,who,true,mut other)
+            for k in 0..1792 { assert output[k]==other[k] }
+            unknown[118]=3
+            assert overlay(unknown,mut output)==1
+            assert output[814]==255 && output[815]==(expected|192)
+        }
+    }
+}
+
+test "form_contract::discounted_normal_price_blocks_alternate_forms_at_equality" {
+    let ids:[u64;2]=[10661110,10671110]
+    for id in ids {
+        let price:u64=if id==10661110 { 4 } else { 5 }
+        let g=form_setup(id,price,1)
+        assert g.mask().contains(1) && !g.mask().contains(79)
+        g.players[0].mana-=1
+        assert !g.mask().contains(1) && g.mask().contains(79)
+    }
+}
+
+test "form_contract::highest_affordable_enhance_is_mandatory_and_foreign_modes_are_rejected" {
+    let values:[u64;4]=[6,7,8,10]
+    for pp in values {
+        let g=form_setup(10624110,pp,0)
+        let o=play_choices(g,0,0)
+        assert o.normal==(pp==6) && o.count==byte(bit_if(pp>6,1))
+        if pp>6 { assert FORMS[o.special[0].to_u64()].cost==byte(std.num.min(pp,8)) }
+    }
+    let g=form_setup(10661110,2,0)
+    assert !mode_allowed(play_choices(g,0,0),definition(10671110).modes.to_u64())
+}
+
+priv fn pirate_flag(pp:u64) ->u8 {
+    let g=scenario(11,pp)
+    place(mut g,0,90021210)
+    g.players[0].perm[0].countdown=6
+    give(mut g,0,10901110)
+    use_card(mut g,10901110,pp==1)
+    assert g.request.count==0
+    g.players[0].perm[0].countdown-1
+}
+
+test "accelerate_card_type::normal_play_is_not_a_spell_play" {
+    assert pirate_flag(10)==5
+}
+
+test "accelerate_card_type::accelerate_play_is_a_spell_play" {
+    assert pirate_flag(1)==4
+}
+
+priv fn research_draw(pp:u64) ->u64 {
+    let g=scenario(11,pp)
+    place(mut g,0,10332210)
+    g.players[0].perm[0].countdown=6
+    give(mut g,0,10962120)
+    g.players[0].hand[0]-=1
+    let before=g.players[0].left
+    use_card(mut g,10962120,pp==1)
+    assert g.request.count==0 && board_category(g.players[0],1)==(if pp==1 { CARD_AMULET } else { CARD_FOLLOWER })
+    before-g.players[0].left
+}
+
+test "crystallize_card_type::normal_play_is_a_follower_play" {
+    assert research_draw(10)==1
+}
+
+test "crystallize_card_type::crystallize_play_is_not_a_follower_play" {
+    assert research_draw(1)==0
+}
+
+test "crystallize_card_type::crystallized_amulet_counts_as_amulet_not_follower_in_board_filters" {
+    let g=scenario(17,2)
+    g.players[0].hp=13
+    g.players[0].rally=15
+    place(mut g,0,10062210)
+    place(mut g,0,10661210)
+    for i in 0..2 { g.players[0].perm[i].countdown=4 }
+    give(mut g,0,10661110)
+    assert g.step(79)
+    assert g.players[0].count==3 && board_category(g.players[0],2)==CARD_AMULET && board_price(g.players[0],2)==2
+    place(mut g,1,10002120)
+    g.players[0].mana=10
+    give(mut g,0,10764120)
+    use_card(mut g,10764120,false)
+    assert g.request.count!=0 && g.step(45) && g.request.count==0 && g.players[0].hp==16
+    let left=place(mut g,1,10002120)
+    let right=place(mut g,1,10002120)
+    give(mut g,0,10723310)
+    use_card(mut g,10723310,false)
+    let j:u64=0
+    while j<g.request.count && g.request.objects[j]!=left { j+=1 }
+    assert j<g.request.count && g.step(45+j)
+    assert g.players[1].board[locate(g,right)].hp==9
+}
+
+test "crystallize_card_type::summon_destroyed_amulets_uses_crystallize_effective_cost" {
+    let g=scenario(17,2)
+    give(mut g,0,10661110)
+    assert g.step(79)
+    let crystal=at_board(g,0,0)
+    g.players[0].mana=10
+    give(mut g,0,10663210)
+    use_card(mut g,10663210,false)
+    assert g.request.objects[0]==crystal && g.step(45) && g.request.count==0
+    let a=g.players[0].history.shrines[0]
+    assert a.token.to_u64()==book_index(10661110) && FORMS[a.kind.to_u64()].cost==2
+    give(mut g,0,10664110)
+    use_card(mut g,10664110,false)
+    assert g.request.count==0
+    let found=false
+    for i in 0..g.players[0].count {
+        if g.players[0].board[i].id==10661110 && board_category(g.players[0],i)==CARD_AMULET {
+            assert board_price(g.players[0],i)==2
+            found=true
+        }
+    }
+    assert found
+}
+

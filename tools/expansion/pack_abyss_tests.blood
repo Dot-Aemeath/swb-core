@@ -1,0 +1,145 @@
+namespace swb
+
+test "winterfest::11151110_self_damage_on_entry_and_enemy_damage_on_death" {
+    let g=winter_fixture(11151110,7)
+    place(mut g,1,10002120)
+    assert g.step(1) && !g.mask().contains(10) && g.players[0].hp==19
+    assert g.step(11) && g.players[0].count==0
+    assert g.players[1].hp==15 && g.players[1].board[0].hp==3
+}
+
+test "winterfest::11151120_fanfare_destroys_only_the_chosen_enemy" {
+    let g=winter_fixture(11151120,6)
+    let first=place(mut g,1,90021120)
+    let last=place(mut g,1,10002120)
+    assert g.step(1) && g.request.count==2
+    winter_pick(mut g,last)
+    assert locate(g,first)==0 && g.players[1].count==1 && g.players[1].history.dead==1
+    assert (g.players[0].board[0].kw&4)!=0
+}
+
+test "winterfest::11151310_needs_an_enemy_and_charges_recoil_once" {
+    let g=winter_fixture(11151310,1)
+    assert !g.mask().contains(1)
+    place(mut g,0,90021120)
+    assert !g.mask().contains(1)
+    place(mut g,1,10002120)
+    assert g.step(1) && g.players[0].hp==20 && g.step(45)
+    winter_body(g.players[1],0,10002120,10,6)
+    assert g.players[0].hp==19 && g.players[1].hp==20
+}
+
+test "winterfest::11152110_attack_ban_ends_after_the_opponents_next_turn" {
+    let g=winter_fixture(11152110,2)
+    place(mut g,1,90021120)
+    place(mut g,1,90021120)
+    assert g.step(1) && g.players[0].hp==19
+    assert g.step(40) && g.step(45) && g.step(0)
+    assert !g.mask().contains(11) && g.mask().contains(17)
+    assert g.step(0) && g.step(0) && g.mask().contains(11)
+}
+
+test "winterfest::11152120_healing_does_not_erase_damage_before_the_draw" {
+    for hurt in 0..2 {
+        let g=winter_fixture(11152120,6)
+        if hurt==1 {
+            give(mut g,0,11152110)
+            assert g.step(2) && g.players[0].hp==19
+            heal(mut g,0,1,0)
+            drive(mut g)
+        }
+        assert g.players[0].hp==20 && g.step(1)
+        assert g.players[0].cards==1+hurt && g.players[0].left==34-hurt
+        assert g.step(40+hurt)
+        winter_body(g.players[0],1+hurt,11161120,2,4)
+    }
+}
+
+test "winterfest::11152310_reanimate_seven_before_self_damage" {
+    let g=winter_fixture(11152310,3)
+    let ids:[u64;3]=[90021120,10002120,10021130]
+    for id in ids {
+        place(mut g,0,id)
+        winter_die(mut g,0,0)
+    }
+    assert g.step(1) && g.players[0].hp==17
+    winter_body(g.players[0],0,10002120,10,10)
+    assert (g.players[0].perm[0].reanimated!=0) && tape_index(g,9,false)<tape_index(g,18,false)
+}
+
+test "winterfest::11153110_only_a_follower_strike_grants_a_second_attack" {
+    let g=winter_fixture(11153110,4)
+    place(mut g,1,90021110)
+    assert g.step(1)
+    let other=g.clone()
+    assert other.step(10) && other.players[0].hp==19 && other.players[1].hp==18
+    assert !other.mask().contains(11)
+    assert g.step(11) && g.players[0].hp==19 && g.players[1].count==0
+    assert g.step(10) && g.players[0].hp==18 && g.players[1].hp==18
+    assert !g.mask().contains(10)
+    winter_return(mut g)
+    assert g.players[0].board[0].remaining==1 && g.players[0].board[0].capacity==1
+}
+
+test "winterfest::11153310_prevented_damage_never_satisfies_the_condition" {
+    for prevention in 0..3 {
+        let g=winter_fixture(11153310,5)
+        give(mut g,0,11152110)
+        if prevention==1 { g.players[0].barrier=1 }
+        if prevention==2 { g.players[0].prevented=1 }
+        assert g.step(2) && g.step(1)
+        if prevention==0 {
+            winter_body(g.players[0],1,90001140,2,1)
+            assert g.players[0].hp==19
+        } else {
+            winter_body(g.players[0],1,90001130,1,3)
+            assert g.players[0].hp==20
+        }
+    }
+}
+
+test "winterfest::11153310_a_previous_turn_hit_does_not_count" {
+    let g=winter_fixture(11153310,2)
+    place(mut g,1,90021120)
+    assert g.step(0) && g.step(10) && g.players[0].hp==18
+    assert g.step(0) && g.step(1)
+    winter_body(g.players[0],0,90001130,1,3)
+}
+
+test "winterfest::11154110_crest_responds_to_each_own_damage_instance" {
+    let g=winter_fixture(11154110,5)
+    assert g.step(1) && g.players[0].hp==19 && g.players[1].hp==19
+    assert g.players[0].count==2 && winter_crest(g.players[0],11154110).countdown==4
+    let other=g.clone()
+    assert other.step(40) && other.players[0].count==3 && other.players[0].hp==18
+    assert g.step(106) && g.players[0].hp==17 && g.players[1].hp==17
+    assert g.players[0].count==4
+    for i in 1..4 {
+        winter_body(g.players[0],i,90051120,1,1)
+        assert (g.players[0].board[i].kw&2)!=0
+    }
+    place(mut g,1,90021120)
+    assert g.step(0) && g.step(10) && g.players[0].hp==15
+    assert g.players[0].count==4
+}
+
+test "winterfest::11154110_barrier_and_simultaneous_lethal" {
+    let g=winter_fixture(11154110,5)
+    let other=g.clone()
+    g.players[0].barrier=1
+    assert g.step(1) && g.players[0].hp==20 && g.players[1].hp==19
+    assert g.players[0].count==1
+    other.players[0].hp=1
+    other.players[1].hp=1
+    assert other.step(1) && other.winner==1
+    assert other.players[0].hp==0 && other.players[1].hp==0
+    assert other.players[0].count==1
+}
+
+test "winterfest::11154120_distinct_limb_cards_have_distinct_timing" {
+    let g=winter_fixture(11154120,2)
+    assert g.step(1) && g.players[0].hp==19 && g.players[0].cards==1
+    check_slot(g.players[0],0,90054120,1)
+    assert g.step(40) && g.players[0].hp==18 && g.players[0].cards==2
+    check_slot(g.players[0],1,90054110,1)
+}

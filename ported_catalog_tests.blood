@@ -1,0 +1,213 @@
+namespace swb
+
+// Reference: tests/turn_boundary.rs. Both generated tokens and collectible
+// cards appear here. The deck, RNG, initial turn and counters match game().
+priv const FIXTURE_MAMMOTH:u64=10002120
+
+priv fn fixture_start(owner:u64,seed:u64,filler:u64) ->Battle {
+    let cards:[u64;80]=[definition(filler).packed;80]
+    let .Some(o)=deal_first(SeedTable.new(),cards,seed,owner) else {
+        assert false
+        return scenario(seed,0)
+    }
+    let g=from_exchange(o)
+    for s in 0..2 {
+        g.players[s].class_id=2
+        build_bag(mut g,s)
+    }
+    g.players[owner].turns=8
+    g.tape.enabled=1
+    g
+}
+
+priv fn fixture_invocation(owner:u64) ->Battle {
+    let g=fixture_start(owner,41,FIXTURE_MAMMOTH)
+    // Rust assigns an already played list for all eight costs.
+    g.players[owner].history.plays=8
+    g.players[owner].history.costs=255
+    g.players[owner].history.prices=510
+    g.players[owner].history.last_price=8
+    for _ in 0..2 {
+        deck_set(mut g,owner,g.players[owner].left,definition(10904110).packed)
+        g.players[owner].left+=1
+    }
+    build_bag(mut g,owner)
+    g
+}
+
+priv fn fixture_token(mut g:Battle,s:u64,id:u64) ->u32 {
+    let obj=enter_card(mut g,s,definition(id).packed,0,true,false,0)
+    assert obj!=0
+    announce(mut g,EV_COOPERATION_CHANGED,s,obj,id)
+    obj
+}
+
+priv fn fixture_play(mut g:Battle,s:u64,id:u64) ->u64 {
+    fixture_token(mut g,s,if id==10262310 { 10001130 } else { FIXTURE_MAMMOTH })
+    fixture_token(mut g,1-s,if id==10862310 { 90021120 } else { FIXTURE_MAMMOTH })
+    if id==10131310 { give(mut g,s,10134310) }
+    if id==10172320 || id==10272310 {
+        give(mut g,s,90071130)
+        give(mut g,s,90071140)
+    }
+    if id==10521310 { give(mut g,s,10021310) }
+    if id==10632310 { fixture_token(mut g,s,10631110) }
+    if id==10751310 { fixture_token(mut g,s,FIXTURE_MAMMOTH) }
+    if id==90054320 { fixture_token(mut g,s,10354120) }
+    let slot=give(mut g,s,id)
+    if id==10134310 {
+        g.players[s].spells[slot]=8
+        refresh_price(mut g.players[s],slot)
+    }
+    slot
+}
+
+priv fn fixture_form(g:Battle,s:u64,index:u64,mode:u64) ->u64 {
+    let offers=play_choices(g,s,index)
+    if mode==0 && offers.normal { return 1+index }
+    for i in 0..offers.count.to_u64() {
+        if offers.special[i].to_u64()==mode { return 79+3*index+i }
+    }
+    112
+}
+
+priv fn fixture_first_choice(g:Battle) ->u64 {
+    let mask=g.mask()
+    for i in 45..79 { if mask.contains(i) { return i } }
+    112
+}
+
+priv fn fixture_settled(g:Battle,old_turn:u64,ended:bool) {
+    if g.winner!=2 { return }
+    assert g.flow.top==0 && g.request.count==0 && g.flow.bound==0
+    assert g.deferred.size==0 && g.flow.pending_death==0 && g.flow.running==0
+    assert g.flow.written==g.flow.read && g.flow.dispatch==0 && g.flow.defer_events==0
+    assert g.flow.discard_count==0
+    if ended { assert g.turn==old_turn+1 }
+    for s in 0..2 {
+        let p=g.players[s]
+        assert p.count<=5 && p.cards<=9
+        if ended && (p.prevented!=0) { assert p.protected_until.to_u64()!=old_turn }
+        for i in 0..p.cards { if ended { assert p.held[i].reset_at.to_u64()!=old_turn } }
+        for i in 0..p.count {
+            let u=p.board[i]
+            let a=p.perm[i]
+            if (a.amulet!=0) { assert a.leave_cause==0 }
+            else {
+                assert u.hp!=0 && u.hp<=u.max_hp
+                if ended { assert a.ban.to_u64()!=old_turn }
+            }
+        }
+    }
+}
+
+priv fn fixture_settle(mut g:Battle,action:u64) {
+    let seat=g.active()
+    let old=g.turn
+    let seen:[u64;2]=[g.players[0].history.entered,g.players[1].history.entered]
+    let i=action
+    let choices:u64=0
+    loop {
+        g.tape.size=0
+        assert g.step(i)
+        // Compare independent public event recording with the entry history
+        // written on slot allocation, also across a suspended choice.
+        assert g.tape.size<=g.tape.words.len()
+        for k in 0..(g.tape.size/2) {
+            let head=g.tape.words[2*k]
+            let kind=head&255
+            if kind!=8 && kind!=9 { continue }
+            let s=(head>>8)&1
+            let h=g.players[s].history
+            let at=seen[s]
+            assert at<h.entered
+            let id=g.tape.words[2*k+1]&4294967295
+            assert BOOK[h.followers[at&255].to_u64()].packed>>32==id
+            if h.entered-at<=8 { assert h.entries[at&7].to_u64()>>24==((head>>9)&255) }
+            seen[s]+=1
+        }
+        if g.request.count==0 || g.winner!=2 { break }
+        choices+=1
+        assert choices<=64
+        i=fixture_first_choice(g)
+        assert i<112
+    }
+    for s in 0..2 { assert seen[s]==g.players[s].history.entered }
+    if action==0 && g.winner==2 { assert g.active()==1-seat }
+    fixture_settled(g,old,action==0)
+}
+
+@derive(Copy)
+priv struct FixtureTotals {
+    plays:u64=0
+    branches:u64=0
+    attacks:u64=0
+}
+
+priv fn fixture_branches(g:Battle,id:u64,owner:u64,mut total:FixtureTotals) {
+    let decisions=g.mask()
+    for j in 0..11 {
+        let branch=g.clone()
+        if j!=0 {
+            let slot=(j-1)%5
+            let action=if j<=5 { 40+slot } else { 106+slot }
+            if !decisions.contains(action) { continue }
+            if (g.players[owner].perm[slot].amulet==0) && g.players[owner].board[slot].id!=id { continue }
+            fixture_settle(mut branch,action)
+        }
+        total.branches+=1
+        let attacks=branch.mask()
+        for attack in 10..40 {
+            if !attacks.contains(attack) { continue }
+            let combat=branch.clone()
+            fixture_settle(mut combat,attack)
+            if combat.winner==2 { fixture_settle(mut combat,0) }
+            total.attacks+=1
+        }
+        for _ in 0..2 {
+            if branch.winner!=2 { break }
+            fixture_settle(mut branch,0)
+        }
+    }
+}
+
+priv fn fixture_scan(base:Battle,owner:u64,t:u64,mut total:FixtureTotals) {
+    let card=BOOK[t]
+    let id=card.packed>>32
+    let mode:u64=0
+    loop {
+        let g=base.clone()
+        let index=fixture_play(mut g,owner,id)
+        g.players[owner].maximum=10
+        g.players[owner].mana=std.num.min(10,form_price(FORMS[mode],card.packed&127))
+        let action=fixture_form(g,owner,index,mode)
+        if id==90071210 || id==90071220 { assert action==112 }
+        else {
+            assert action<112
+            total.plays+=1
+            fixture_settle(mut g,action)
+            fixture_branches(g,id,owner,mut total)
+        }
+        if mode==0 { mode=card.modes.to_u64() }
+        else if FORMS[mode].more!=0 { mode+=1 }
+        else { break }
+        if mode==0 { break }
+    }
+}
+
+test "turn_boundary::bundle_plays_and_turn_transitions_settle" {
+    let total=FixtureTotals {}
+    for owner in 0..2 {
+        let base=fixture_invocation(owner)
+        for t in 1..BOOK.len() { fixture_scan(base,owner,t,mut total) }
+    }
+    // Counts from the pinned Rust test with --nocapture.
+    if BOOK.len()==983 {
+        assert total.plays==2098
+        assert total.branches==5144
+        assert total.attacks==4750
+    } else {
+        assert total.plays>=2*(BOOK.len()-3)
+        assert total.branches>=total.plays && total.attacks>0
+    }
+}

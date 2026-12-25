@@ -1,0 +1,87 @@
+namespace swb
+
+// An entry packs the original id, row, name group and eligible classes.
+// A zero entry terminates probing, including for unknown external ids.
+// Eight initial collisions across the 982 bundled ids. Always compare the full key.
+@overflow(wrap)
+priv fn bucket(id: u64) -> u64 { (id * 0x98a5c6fa9c233e00) >> 52 }
+
+pub struct Catalog {
+    priv slots: [u64; 4096]
+}
+
+pub fn Catalog.new() -> Catalog { Catalog { slots: [0; 4096] } }
+
+pub fn Catalog.add(mut table: Catalog, id: u64, row: u64, name: u64, class_id: u64, collectible: bool) -> bool {
+    if id == 0 || id > 0xffffffff || row >= 4096 || name >= 4096 || class_id > 7 { return false }
+    let eligible: u64 = if !collectible { 0 } else if class_id == 0 { 254 } else { 1 << class_id }
+    let i = bucket(id)
+    for _ in 0..4096 {
+        let prior = table.slots[i]
+        if prior == 0 {
+            table.slots[i] = (id << 32) | (row << 20) | (name << 8) | eligible
+            return true
+        }
+        if prior >> 32 == id { return false }
+        i = (i + 1) & 4095
+    }
+    false
+}
+
+priv fn lookup(table: Catalog, id: u64) -> u64 {
+    let i = bucket(id)
+    for _ in 0..4096 {
+        let entry = table.slots[i]
+        if entry == 0 || entry >> 32 == id { return entry }
+        i = (i + 1) & 4095
+    }
+    0
+}
+
+// Two bits per name, not per printing. On error no partial deck is returned.
+pub struct Deck {
+    rows: [u64; 40]
+}
+
+pub fn Catalog.validate(table: Catalog, ids: [u64], class_id: u64) -> Option<Deck> {
+    let duplicate:u64=0
+    table.validate_prints(ids,class_id,mut duplicate)
+}
+
+// Expose the offending print for diagnostics without retaining or
+// allocating localized card names in the hot validation table.
+pub fn Catalog.validate_prints(table:Catalog,ids:[u64],class_id:u64,mut duplicate:u64) -> Option<Deck> {
+    duplicate=0
+    if ids.len() != 40 || class_id < 1 || class_id > 7 { return .None }
+    let bit: u64 = 1 << class_id
+    let counts: [u64; 128] = [0; 128]
+    let rows: [u64; 40] = [0; 40]
+    for i in 0..40 {
+        let entry = lookup(table, ids[i])
+        if entry & bit == 0 { return .None }
+        let word = (entry >> 13) & 127
+        let shift = (entry >> 7) & 62
+        let prior = counts[word]
+        if ((prior >> shift) & 3) == 3 {
+            duplicate=ids[i]
+            return .None
+        }
+        counts[word] = prior + (1 << shift)
+        rows[i] = (entry >> 20) & 4095
+    }
+    .Some(Deck { rows })
+}
+
+test "reprints share capacity" {
+    let c = Catalog.new()
+    for i in 0..40 { assert c.add(1 + i, i, i, 0, true) }
+    assert c.add(41, 40, 0, 1, true)
+    let ids: [u64; 40] = [0; 40]
+    for i in 0..40 { ids[i] = 1 + i }
+    ids[1] = 41
+    ids[2] = 1
+    assert c.validate(ids, 1) is .Some(_)
+    assert c.validate(ids, 2) is .None
+    ids[3] = 41
+    assert c.validate(ids, 1) is .None
+}

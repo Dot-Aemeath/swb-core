@@ -1,0 +1,142 @@
+namespace swb
+
+// An option at the decision boundary. Hidden positions carry just the zone,
+// seat and ordinal. No hidden label, price or persistent identity is exported.
+@derive(Copy)
+priv struct ActionView {
+    kind:u8=0
+    zone:u8=0
+    owner:u8=0
+    slot:u64=0
+    index:u64=0
+    id:u64=0
+    entity:u64=0
+    cost:u64=0
+    hidden:bool=false
+    page:u8=0
+    valid:bool=false
+    label:u16=0
+    control:u8=0
+}
+
+priv fn describe_option(g:Battle,action:u64) ->ActionView {
+    let r=g.request
+    let v=ActionView {kind:r.kind,owner:r.seat}
+    if !g.mask().contains(action) { return v }
+    if g.phase<2 { return ActionView {kind:0,index:action-45,owner:byte(g.active()),valid:true} }
+    if r.count==0 { return v }
+    v.valid=true
+    if action==61 || action==62 {
+        v.page=if action==61 { 1 } else { 2 }
+        return v
+    }
+    let grave=r.kind==SELECT_GRAVE
+    let i=if grave { action-63 } else { action-45 }
+    v.index=if grave { r.page.to_u64()*16+i } else { i }
+    let obj=r.objects[i]
+    if r.kind==SELECT_MODE {
+        if obj.to_u64()<BRANCHES.len() { v.label=BRANCHES[obj.to_u64()].label }
+        return v
+    }
+    if r.kind==SELECT_CONFIRM || (r.kind==SELECT_FUSION && r.options[i]>=10) {
+        v.control=if r.kind==SELECT_CONFIRM { byte(i+1) } else { r.options[i]-9 }
+        return v
+    }
+    let s=owner_of(obj)
+    v.owner=byte(s)
+    v.zone=area(obj)
+    if v.zone==REF_BOARD {
+        let j=locate(g,obj)
+        if j>=5 { return ActionView {} }
+        v.slot=j
+        let u=g.players[s].board[j]
+        v.id=u.id
+        v.entity=u.entity.to_u64()
+        v.cost=board_price(g.players[s],j)
+    } else if v.zone==REF_HAND {
+        let j=hand_slot(g,obj)
+        if j>=9 { return ActionView {} }
+        v.slot=j
+        if v.owner!=r.seat { v.hidden=true
+            return v }
+        v.entity=(obj>>4).to_u64()
+        let word=g.players[s].hand[j]
+        v.id=word>>32
+        v.cost=word&127
+    } else if v.zone==REF_GRAVE && obj>>4!=0 {
+        let j=(obj>>4).to_u64()-1
+        if j>=256 || j>=g.players[s].history.gy { return ActionView {} }
+        v.slot=j
+        if v.owner!=r.seat { v.hidden=true
+            return v }
+        let item=g.players[s].history.cemetery[j]
+        let word=BOOK[item.token.to_u64()].packed
+        v.entity=item.entity.to_u64()
+        v.id=word>>32
+        v.cost=word&127
+    }
+    v
+}
+
+priv fn action_view(g:Battle,action:u64,mut data:[u64]) ->bool {
+    if data.len()!=22 || !g.mask().contains(action) { return false }
+    for j in 0..22 { data[j]=0 }
+    let s=decide(g)
+    data[0]=s
+    if g.phase<2 || g.request.count!=0 {
+        let v=describe_option(g,action)
+        if !v.valid { return false }
+        data[1]=1
+        data[2]=v.kind.to_u64()
+        data[3]=v.zone.to_u64()
+        data[4]=v.owner.to_u64()
+        data[5]=v.slot
+        data[6]=v.index
+        data[7]=v.id
+        data[8]=v.entity
+        data[9]=v.cost
+        data[10]=bit_if(v.hidden,1)
+        data[11]=v.page.to_u64()
+        data[12]=v.label.to_u64()
+        data[13]=v.control.to_u64()
+        data[14]=if v.hidden { 0 } else { g.request.id }
+        data[15]=if v.hidden { 0 } else { g.request.pc.to_u64() }
+        data[16]=g.request.need.to_u64()
+        data[17]=g.request.count
+        if g.phase<2 {
+            for i in 0..16 { if g.mask().contains(45+i) { data[17]+=1 } }
+            for i in 0..4 { data[18+i]=g.players[s].hand[i]>>32 }
+        }
+        return true
+    }
+    if action==0 || action==111 { return true }
+    if action<10 || (action>=79 && action<106) {
+        let i=if action<10 { action-1 } else { (action-79)/3 }
+        data[5]=i
+        data[7]=g.players[s].hand[i]>>32
+        if action>=79 {
+            let k=(action-79)%3
+            data[6]=k
+            data[12]=play_choices(g,s,i).special[k].to_u64()
+        }
+    } else if action<40 {
+        let i=(action-10)/6
+        let t=(action-10)%6
+        data[5]=i
+        data[7]=g.players[s].board[i].id
+        if t>0 { data[6]=t
+            data[8]=g.players[1-s].board[t-1].id }
+    } else {
+        let i=if action>=106 { action-106 } else { action-40 }
+        data[5]=i
+        data[7]=g.players[s].board[i].id
+        data[10]=bit_if((g.players[s].perm[i].amulet!=0),1)
+    }
+    true
+}
+
+@export("swb_describe")
+pub fn describe_lane(ls:[Lane],action:u64,mut data:[u64]) ->u32 {
+    if ls.len()!=1 || (ls[0].truncated!=0) { return 0 }
+    if action_view(ls[0].state,action,mut data) { 1 } else { 0 }
+}

@@ -1,0 +1,41 @@
+namespace swb
+
+// Optional missing-information metadata. Empty faith slots can explicitly
+// declare unknown presence. Hand and board flags apply only to occupied slots.
+@export("swb_overlay")
+pub fn overlay(unknown: [u8], mut obs: [u8]) -> u32 {
+    apply_unknown(unknown,mut obs)
+}
+
+priv fn apply_unknown(unknown:[u8],mut obs:[u8]) ->u32 {
+    if unknown.len()!=151 || obs.len()%1792!=0 { return 0 }
+    for row in 0..obs.len()/1792 {
+        let base=row*1792
+        obs[base+1]=unknown[0]
+        obs[base+74]=unknown[1]
+        for i in 0..9 {
+            let b=base+92+i*10
+            if obs[b]!=0 || obs[b+1]!=0 { obs[b+9]=unknown[2+i] }
+        }
+        for i in 0..10 {
+            let b=base+272+i*16
+            if obs[b]!=0 || obs[b+1]!=0 { obs[b+15]=unknown[11+i] }
+            let e=base+432+i*8
+            if obs[e]!=0 || obs[e+1]!=0 { obs[e+7]=unknown[21+i] }
+        }
+        for i in 0..8 {
+            let b=base+517+i*6
+            obs[b]=obs[b] | ((unknown[31+i]&15)<<4)
+        }
+        for i in 0..112 {
+            let flags=unknown[39+i]
+            let b=base+656+i*2
+            if (flags&1)!=0 { obs[b+1]=obs[b+1]|64 }
+            if (flags&2)!=0 {
+                obs[b]=255
+                obs[b+1]=obs[b+1]|128
+            }
+        }
+    }
+    1
+}

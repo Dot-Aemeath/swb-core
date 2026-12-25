@@ -1,0 +1,261 @@
+namespace swb
+
+priv fn obs_hand_game(ids:[u64],seed:u64) ->Battle {
+    let g=attack_base(seed)
+    g.players[0].class_id=7
+    g.players[0].left=8
+    g.players[1].class_id=6
+    g.players[1].sep=2
+    build_bag(mut g,0)
+    for id in ids { give(mut g,0,id) }
+    place(mut g,1,10061130)
+    g.players[1].board[0].attack=2
+    g.players[1].board[0].hp=4
+    g.players[1].board[0].max_hp=4
+    g
+}
+
+priv fn obs_hand_flags(g:Battle,first:u8,second:u8) {
+    let expected:[u8;9]=[first,second,0,0,0,0,0,0,0]
+    for k in 0..2 {
+        let copy=if k==0 { g.clone() } else { attack_view(g,0,17) }
+        let v:[u8;1024]=[0;1024]
+        let x:[u8;1792]=[0;1792]
+        obs_check_prefix(copy,0,mut v)
+        observe(copy,0,true,mut x)
+        assert obs_equal(v[886..895],expected)
+        assert obs_equal(x[83..92],expected)
+    }
+}
+
+priv fn obs_hand_compare(a:Battle,b:Battle,width:u64) {
+    assert obs_same_legal(a,b)
+    obs_compare(a,b,1,true)
+    let v:[u8;1024]=[0;1024]
+    let w:[u8;1024]=[0;1024]
+    let x:[u8;1792]=[0;1792]
+    let y:[u8;1792]=[0;1792]
+    obs_check_prefix(a,0,mut v)
+    obs_check_prefix(b,0,mut w)
+    observe(a,0,true,mut x)
+    observe(b,0,true,mut y)
+    for j in 0..1024 { assert (v[j]!=w[j])==(j>=886 && j<886+width) }
+    for j in 0..1792 { assert (x[j]!=y[j])==(j>=83 && j<83+width) }
+}
+
+priv fn obs_puppet(seed:u64) ->Battle {
+    let ids:[u64;1]=[11071310]
+    let g=obs_hand_game(ids,seed)
+    assert g.step(1)
+    assert g.players[0].hand[0]>>32==90071120
+    g
+}
+
+test "hand_runtime::same_puppet_with_ward_or_bane_changes_the_trade" {
+    let ward=obs_puppet(0)
+    let bane=obs_puppet(1)
+    assert (ward.players[0].held[0].ability&4)!=0 && (bane.players[0].held[0].ability&8)!=0
+    for i in 0..2 {
+        let g=if i==0 { ward.clone() } else { bane.clone() }
+        assert g.step(1) && g.step(11)
+        assert g.players[1].count==1-i
+    }
+    obs_hand_compare(ward,bane,1)
+    obs_hand_flags(ward,4,0)
+    obs_hand_flags(bane,8,0)
+}
+
+test "hand_runtime::flight_chooses_one_of_two_equal_artifacts" {
+    let ids:[u64;3]=[10272310,90071130,90071130]
+    let a=obs_hand_game(ids,0)
+    assert a.step(1)
+    let b=a.clone()
+    assert a.step(45) && b.step(46)
+    for i in 0..2 {
+        let g=if i==0 { a.clone() } else { b.clone() }
+        assert g.step(1)
+        assert g.mask().contains(11)==(i==0)
+    }
+    obs_hand_compare(a,b,2)
+    obs_hand_flags(a,34,0)
+    obs_hand_flags(b,0,34)
+}
+
+test "hand_runtime::repeated_grants_survive_slot_shifts" {
+    let ids:[u64;4]=[10272310,10272310,90071130,90071130]
+    let g=obs_hand_game(ids,0)
+    for _ in 0..2 { assert g.step(1) && g.step(45) }
+    obs_hand_flags(g,66,0)
+    assert g.step(1)
+    obs_hand_flags(g,0,0)
+    assert g.step(11) && g.players[0].cards==4
+}
+
+test "hand_runtime::grants_only_report_new_keywords_not_printed_ones" {
+    let ids:[u64;2]=[10302110,10303110]
+    let g=obs_hand_game(ids,0)
+    obs_hand_flags(g,0,0)
+    assert g.step(0) && g.step(106) && g.step(0)
+    assert g.step(1)
+    obs_hand_flags(g,1,0)
+    assert g.step(1) && g.mask().contains(16)
+}
+
+test "hand_runtime::the_generated_bandit_has_no_last_words" {
+    let ids:[u64;2]=[10941110,10941110]
+    let g=obs_hand_game(ids,0)
+    assert g.step(1) && g.step(0) && g.step(11) && g.step(0)
+    assert g.players[0].hand[1]>>32==10941110
+    assert (g.players[0].held[1].flags&2)!=0
+    obs_hand_flags(g,0,16)
+}
+
+priv fn obs_sample(g:Battle,viewer:u64,seed:u64) ->Battle {
+    let copy=projection_for(g,viewer)
+    let h=copy.players[1-viewer].history
+    let rng=SearchRng.new(seed)
+    let empty:Vec<u64>=[]
+    assert sample_world(mut copy,h,empty,mut rng,viewer)
+    copy.seeded=1
+    copy.random=SeedTable.new().seed(seed)
+    copy
+}
+
+priv fn obs_check_grant(p:Player,j:u64,kw:u16,present:bool) {
+    assert (p.shown[j]!=0)
+    if kw==0 { assert (p.held[j].flags&2)!=0 }
+    else { assert (((p.held[j].ability|intrinsic(definition(p.hand[j]>>32)))&kw)!=0)==present }
+}
+
+priv fn obs_known(g:Battle,slot:u64,kw:u16,present:bool) {
+    for k in 0..3 {
+        let owner=if k==2 { 1 } else { 0 }
+        let copy=if k==0 { g.clone() } else { attack_view(g,owner,44) }
+        obs_check_grant(copy.players[owner],slot,kw,present)
+        for seed in 0..4 {
+            let sampled=obs_sample(copy,1-owner,seed)
+            obs_check_grant(sampled.players[owner],slot,kw,present)
+        }
+    }
+}
+
+test "hand_runtime::known_generated_follower_keeps_its_guaranteed_grant" {
+    let cards:[u64;4]=[10722310,10722310,10912110,11013310]
+    let setup:[u64;4]=[0,0,3,2]
+    let keywords:[u16;4]=[2,2,8,1]
+    for k in 0..4 {
+        let ids:[u64;4]=[90011110;4]
+        ids[setup[k]]=cards[k]
+        let g=obs_hand_game(ids[0..setup[k]+1],0)
+        if k==1 { g.players[0].rally=10 }
+        for _ in 0..=setup[k] { assert g.step(1) }
+        assert g.players[0].cards==1+bit_if(k==1,1)
+        for i in 0..g.players[0].cards { obs_known(g,i,keywords[k],true) }
+    }
+}
+
+test "hand_runtime::known_generated_follower_without_a_grant_stays_plain" {
+    for k in 0..2 {
+        let ids:[u64;1]=[if k==0 { 10912110 } else { 11013310 }]
+        let g=obs_hand_game(ids,0)
+        assert g.step(1)
+        obs_known(g,0,if k==0 { 8 } else { 1 },false)
+    }
+}
+
+test "hand_runtime::publicly_spent_last_words_do_not_reappear_in_a_world" {
+    let ids:[u64;1]=[10941110]
+    let g=obs_hand_game(ids,0)
+    assert g.step(1) && g.step(0) && g.step(11)
+    obs_known(g,0,0,true)
+}
+
+test "hand_runtime::a_known_steelclad_can_trade_after_the_search_handoff" {
+    let ids:[u64;1]=[10722310]
+    let g=obs_hand_game(ids,0)
+    assert g.step(1) && g.step(0)
+    let view=attack_view(g,1,17)
+    for k in 0..4 {
+        let world=if k==0 { g.clone() } else if k==1 { obs_sample(g,1,89) }
+            else if k==2 { view.clone() } else { obs_sample(view,0,89) }
+        assert world.step(0) && world.step(1)
+        assert world.mask().contains(11)
+    }
+}
+
+test "hand_runtime::two_unknown_random_results_generate_the_same_valid_worlds" {
+    let a=obs_puppet(0)
+    let b=obs_puppet(1)
+    assert (a.players[0].held[0].ability&12)!=(b.players[0].held[0].ability&12)
+    assert public_key(a,1)==public_key(b,1)
+    let restored=attack_view(a,1,7)
+    let other=attack_view(b,1,7)
+    assert state_key(restored)==state_key(other)
+    let seen:u16=0
+    for seed in 0..64 {
+        let one=obs_sample(a,1,seed)
+        let two=obs_sample(b,1,seed)
+        let back=obs_sample(restored,0,seed)
+        let kw=one.players[0].held[0].ability&12
+        assert kw==4 || kw==8
+        assert kw==(two.players[0].held[0].ability&12)
+        assert kw==(back.players[1].held[0].ability&12)
+        seen=seen|kw
+    }
+    assert seen==12
+    for k in 0..2 {
+        let original=if k==0 { a.clone() } else { b.clone() }
+        let rebuilt=attack_view(original,0,7)
+        assert (original.players[0].held[0].ability&12)==(rebuilt.players[0].held[0].ability&12)
+    }
+}
+
+test "hand_runtime::private_targeting_of_known_cards_is_not_an_opponent_observation" {
+    let ids:[u64;3]=[10272310,90071130,90071130]
+    let a=obs_hand_game(ids,0)
+    a.players[0].shown[1]=1
+    a.players[0].shown[2]=1
+    assert a.step(1)
+    let b=a.clone()
+    assert a.step(45) && b.step(46)
+    assert public_key(a,1)==public_key(b,1)
+    assert state_key(attack_view(a,1,7))==state_key(attack_view(b,1,7))
+    for seed in 0..8 {
+        let one=obs_sample(a,1,seed)
+        let two=obs_sample(b,1,seed)
+        assert state_key(attack_view(one,0,7))==state_key(attack_view(two,0,7))
+    }
+}
+
+test "hand_runtime::opponent_super_evolution_proves_the_grant_only_for_already_known_cards" {
+    let ids:[u64;3]=[10302110,10303110,10303110]
+    let g=obs_hand_game(ids,0)
+    g.players[0].shown[0]=1
+    g.players[0].shown[1]=1
+    assert g.step(0) && g.step(106)
+    obs_known(g,0,8,true)
+    obs_known(g,1,1,true)
+    assert (g.players[0].held[2].ability&1)!=0 && g.players[0].held[2].public_ability==0
+    let visible=projection_for(g,1)
+    assert visible.players[0].held[0].ability==8 && visible.players[0].held[1].ability==1
+    assert visible.players[0].held[2].ability==0
+}
+
+test "hand_runtime::public_grant_affects_search_but_a_private_addition_does_not" {
+    let ids:[u64;1]=[10722310]
+    let g=obs_hand_game(ids,0)
+    assert g.step(1)
+    let key=public_key(g,1)
+    let other=attack_view(g,1,2)
+    let plain=g.clone()
+    forget_runtime(mut plain.players[0].held[0])
+    assert key!=public_key(plain,1)
+    assert state_key(other)!=state_key(attack_view(plain,1,2))
+    assert !valid_known_grant(other.players[1],0,1)
+    assert !valid_known_grant(other.players[1],0,8|512)
+    g.players[0].held[0].ability=g.players[0].held[0].ability|8
+    assert key==public_key(g,1)
+    assert state_key(other)==state_key(attack_view(g,1,2))
+    let sampled=obs_sample(g,1,33)
+    assert (sampled.players[0].held[0].ability&8)==0
+}

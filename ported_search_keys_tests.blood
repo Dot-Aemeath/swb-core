@@ -1,0 +1,951 @@
+namespace swb
+
+// Ported Rust test suites:
+//   - search_rule_state.rs (36 tests)
+//   - lethal_reactions.rs (7 tests)
+//   - search_heuristic.rs (7 tests)
+
+priv const PSK_END_TURN: u64 = 0
+priv const PSK_PLAY_OFFSET: u64 = 1
+priv const PSK_ATTACK_OFFSET: u64 = 10
+priv const PSK_TARGETS_PER_ATTACKER: u64 = 6
+priv const PSK_EVOLVE_OFFSET: u64 = 40
+priv const PSK_CHOICE_OFFSET: u64 = 45
+priv const PSK_MODE_PLAY_OFFSET: u64 = 79
+priv const PSK_MAX_SPECIAL_MODES: u64 = 3
+priv const PSK_SUPER_EVOLVE_OFFSET: u64 = 106
+
+priv fn psk_probe(me_json: str, opp_json: str) -> Battle {
+    let raw = "{\"turn\":15,\"me\":"
+    raw.push(me_json)
+    raw.push(",\"opp\":")
+    raw.push(opp_json)
+    raw.push("}")
+    let .Some(lane) = decode_live(raw, true) else {
+        assert false
+        return empty_lane().state
+    }
+    lane.state
+}
+
+priv fn psk_live_from(raw: str) -> Lane {
+    let .Some(lane) = decode_live(raw, false) else {
+        assert false
+        return empty_lane()
+    }
+    lane
+}
+
+priv fn psk_live_lane(me_json: str, hp: i64, count: i64) -> Lane {
+    let raw = "{\"turn\":15,\"first\":0,\"me\":"
+    raw.push(me_json)
+    raw.push(",\"opp\":{\"class_id\":7,\"hp\":$hp,\"turns_started\":7,\"deck_count\":$count}}")
+    psk_live_from(raw)
+}
+
+priv fn psk_live(me_json: str, hp: i64, count: i64) -> Battle {
+    psk_live_lane(me_json, hp, count).state
+}
+
+priv fn psk_rebuild(spec: LiveSpec) -> Lane {
+    let .Some(lane) = build_live(spec) else {
+        assert false
+        return empty_lane()
+    }
+    lane
+}
+
+priv fn psk_view_wire(lane: Lane, viewer: u64, seed: u64) -> str {
+    let spec = project_live(lane, viewer, seed)
+    let out = ""
+    emit_LiveSpec(spec, mut out)
+    out
+}
+
+priv fn psk_same_legal(a: Battle, b: Battle) -> bool {
+    let ma = a.mask()
+    let mb = b.mask()
+    ma.lo == mb.lo && ma.hi == mb.hi
+}
+
+priv fn psk_v3(g: Battle, who: u64) -> [u8; 1024] {
+    let buf: [u8; 1024] = [0; 1024]
+    observe(g, who, false, mut buf)
+    buf
+}
+
+priv fn psk_burst(ids: [i64], enabled: bool) -> BurstSet {
+    let b = BurstSet { enabled }
+    if !enabled { return b }
+    for raw in ids {
+        if raw > 0 {
+            let tok = book_index(raw.to_u64())
+            if tok != 0 && tok < 4096 { b.pos[tok >> 6] = b.pos[tok >> 6] | (1 << (tok & 63)) }
+        } else if raw < 0 {
+            let tok = book_index((-raw).to_u64())
+            if tok != 0 && tok < 4096 { b.mana[tok >> 6] = b.mana[tok >> 6] | (1 << (tok & 63)) }
+        }
+    }
+    b
+}
+
+priv fn psk_find_lethal(g: Battle, me: u64, budget: u64, ids: [i64], use_burst: bool) -> (Vec<u64>, u64) {
+    let even = make_search_stack(17)
+    let odd = make_search_stack(16)
+    let seen = SeenSet {}
+    let path: [u64; 32] = [0; 32]
+    let res = find_lethal_battle(g, me, budget, psk_burst(ids, use_burst), false, mut even, mut odd, mut seen, mut path)
+    let line: Vec<u64> = []
+    for i in 0..res.0 { line.push(path[i]) }
+    (line, res.1)
+}
+
+priv fn psk_check_pruning(g: Battle, burst: [i64]) {
+    let unpruned = psk_find_lethal(g, 0, 1000, [], false).0
+    assert !unpruned.is_empty()
+    let replay = g.clone()
+    for act in unpruned { assert replay.step(act) }
+    assert replay.winner == 0
+    let pruned = psk_find_lethal(g, 0, 1000, burst, true).0
+    assert std.slice.eq(pruned, unpruned)
+}
+
+priv fn psk_double_ward() -> Battle {
+    psk_probe(
+        "{\"class_id\":5,\"pp\":8,\"hand\":[10351120]}",
+        "{\"class_id\":2,\"hp\":4,\"board\":[{\"card\":10002120,\"atk\":10,\"hp\":10},{\"card\":10001130,\"atk\":4,\"hp\":5},{\"card\":10001130,\"atk\":4,\"hp\":5}]}",
+    )
+}
+
+priv fn psk_treasure_fusion() -> Battle {
+    psk_probe(
+        "{\"class_id\":2,\"pp\":6,\"evo\":0,\"super_evo\":0,\"hand\":[10323310,10324110,90021320,90021330]}",
+        "{\"class_id\":5,\"hp\":2}",
+    )
+}
+
+priv fn psk_ban(mut g: Battle, duration: str, expires: Option<i64>) {
+    let .Some(exp) = live_expiry(duration, expires, g.turn) else {
+        assert false
+        return
+    }
+    let until: u8 = if exp == 0 { 255 } else { exp }
+    assert live_restriction(mut g.players[1].perm[0], "cannot_attack", until)
+}
+
+priv fn psk_make_zero_atk(base: i64) -> Battle {
+    let g = psk_live(
+        "{\"class_id\":6,\"turns_started\":8,\"pp\":0,\"evo\":1,\"super_evo\":0,\"board\":[{\"kind\":\"unit\",\"card\":11062110,\"atk\":$base,\"hp\":3,\"can_attack\":true}]}",
+        2,
+        10,
+    )
+    for _ in 0..2 { modify_stats(mut g, 0, 0, -2, 0, 0) }
+    assert g.players[0].board[0].attack == 0
+    g
+}
+
+priv fn psk_reaction_game(ally: i64, sep: i64, opp_card: i64, opp_atk: i64, opp_hp: i64, hp: i64, deck: i64) -> Battle {
+    let raw = "{\"turn\":15,\"first\":0,\"me\":{\"class_id\":2,\"turns_started\":8,\"pp\":2,\"max_pp\":8,\"super_evo\":$sep,\"deck\":[10002120,10002120],\"hand\":[$ally]},\"opp\":{\"class_id\":5,\"turns_started\":7,\"hp\":$hp,\"deck_count\":$deck,\"board\":[{\"kind\":\"unit\",\"card\":$opp_card,\"atk\":$opp_atk,\"hp\":$opp_hp}]}}"
+    let g = psk_live_from(raw).state
+    assert g.step(PSK_PLAY_OFFSET)
+    g
+}
+
+priv fn psk_reaction_verify(mut g: Battle, expected: [u64]) {
+    let unfiltered = psk_find_lethal(g, 0, 100, [], false).0
+    assert std.slice.eq(unfiltered, expected)
+    let before = lethal_bound_battle(g, 0, psk_burst([], true))
+    let hp = g.players[1].hp
+    let filtered = psk_find_lethal(g, 0, 100, [], true).0
+    for a in unfiltered { assert g.step(a) }
+    assert g.winner == 0
+    assert before >= hp
+    assert std.slice.eq(filtered, unfiltered)
+}
+
+priv fn psk_heur_board(card: i64, kw_json: str, opp_json: str) -> Battle {
+    let me = "{\"class_id\":7,\"board\":[{\"card\":$card,\"atk\":4,\"hp\":5,\"kw\":"
+    me.push(kw_json)
+    me.push("}]}")
+    let opp = "{\"class_id\":2,\"board\":"
+    opp.push(opp_json)
+    opp.push(",\"hp\":4}")
+    psk_probe(me, opp)
+}
+
+priv fn psk_round_milli(x: f32) -> f32 {
+    let scaled = x * 1000.0
+    let rounded: i64 = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    rounded.to_f32() / 1000.0
+}
+
+priv fn psk_delta(g: Battle, w: EvalWeights) -> f32 {
+    let base = EvalWeights {}
+    let gain = heuristic_battle(g, 0, base) - heuristic_battle(g, 0, w)
+    let sym = gain + heuristic_battle(g, 1, base) - heuristic_battle(g, 1, w)
+    assert sym > -0.001 && sym < 0.001
+    psk_round_milli(gain)
+}
+
+// =====================================================================
+// Suite 1: search_rule_state.rs (36 tests)
+// =====================================================================
+
+test "search_rule_state::same_treasure_options_with_different_fusion_sources_are_distinct" {
+    let a = psk_treasure_fusion()
+    let b = a.clone()
+    assert a.step(PSK_MODE_PLAY_OFFSET)
+    assert b.step(PSK_MODE_PLAY_OFFSET + PSK_MAX_SPECIAL_MODES)
+    for _ in 0..2 {
+        assert psk_same_legal(a, b)
+        assert state_key(a) != state_key(b)
+        assert public_key(a, 0) != public_key(b, 0)
+        assert public_key(a, 1) == public_key(b, 1)
+        assert a.step(PSK_CHOICE_OFFSET)
+        assert b.step(PSK_CHOICE_OFFSET)
+    }
+}
+
+test "search_rule_state::lethal_needs_the_second_fusion_source_not_the_first" {
+    let root = psk_treasure_fusion()
+    let manual = root.clone()
+    let seq: [u64; 5] = [
+        PSK_MODE_PLAY_OFFSET + PSK_MAX_SPECIAL_MODES,
+        PSK_CHOICE_OFFSET,
+        PSK_CHOICE_OFFSET,
+        PSK_CHOICE_OFFSET,
+        PSK_PLAY_OFFSET + 1,
+    ]
+    for a in seq { assert manual.step(a) }
+    assert manual.winner == 0
+    let line = psk_find_lethal(root, 0, 1000, [], false).0
+    assert !line.is_empty()
+    let replay = root.clone()
+    for a in line { assert replay.step(a) }
+    assert replay.winner == 0
+}
+
+test "search_rule_state::public_target_keys_ignore_allocation_order_without_losing_the_first_pick" {
+    let left = psk_double_ward()
+    let right = psk_double_ward()
+    for i in 0..right.players[1].count {
+        if (right.players[1].perm[i].amulet==0) {
+            right.players[1].board[i].entity += 100
+            right.players[1].board[i].serial += 100
+        }
+    }
+    right.entities += 100
+    let actions: [u64; 2] = [PSK_PLAY_OFFSET, PSK_CHOICE_OFFSET + 1]
+    for action in actions {
+        assert left.step(action)
+        assert right.step(action)
+        assert psk_same_legal(left, right)
+        assert public_key(left, 0) == public_key(right, 0)
+    }
+}
+
+test "search_rule_state::first_of_two_targets_matters_even_with_equal_option_counts" {
+    let base = psk_double_ward()
+    assert base.step(PSK_PLAY_OFFSET)
+    let a = base.clone()
+    let b = base
+    assert a.step(PSK_CHOICE_OFFSET)
+    assert b.step(PSK_CHOICE_OFFSET + 1)
+    assert psk_same_legal(a, b)
+    assert state_key(a) != state_key(b)
+    assert public_key(a, 0) != public_key(b, 0)
+}
+
+test "search_rule_state::lethal_search_can_skip_the_first_follower_to_destroy_both_wards" {
+    let root = psk_double_ward()
+    let manual = root.clone()
+    let seq: [u64; 4] = [PSK_PLAY_OFFSET, PSK_CHOICE_OFFSET + 1, PSK_CHOICE_OFFSET + 1, PSK_ATTACK_OFFSET]
+    for a in seq { assert manual.step(a) }
+    assert manual.winner == 0
+    let line = psk_find_lethal(root, 0, 1000, [], false).0
+    assert !line.is_empty()
+    let replay = root.clone()
+    for a in line { assert replay.step(a) }
+    assert replay.winner == 0
+}
+
+test "search_rule_state::use_rush_against_ward_before_spending_potential_face_damage" {
+    let g = psk_probe(
+        "{\"class_id\":7,\"board\":[{\"card\":10001110,\"atk\":2,\"hp\":2},{\"card\":90071110,\"atk\":1,\"hp\":1,\"can_attack\":false}]}",
+        "{\"class_id\":2,\"hp\":2,\"board\":[{\"card\":10001130,\"atk\":1,\"hp\":1}]}",
+    )
+    let res = psk_find_lethal(g, 0, 2, [], false)
+    assert !res.0.is_empty() && res.1 <= 2
+    let replay = g.clone()
+    for a in res.0 { assert replay.step(a) }
+    assert replay.winner == 0
+}
+
+test "search_rule_state::two_wards_and_a_full_board_do_not_hide_storm_lethal_after_one_trade" {
+    let raw = "{\"first\":0,\"turn\":19,\"me\":{\"class_id\":7,\"hp\":16,\"pp\":10,\"max_pp\":10,\"turns_started\":10,\"hand\":[90071160,10674110,10574120,10471130],\"deck\":[10304120,10471130,10573310],\"board\":[{\"kind\":\"unit\",\"card\":10673110,\"atk\":6,\"hp\":5,\"max_hp\":7,\"attacked\":true,\"super_evolved\":true},{\"kind\":\"unit\",\"card\":10674110,\"atk\":6,\"hp\":6},{\"kind\":\"unit\",\"card\":10671110,\"atk\":3,\"hp\":2,\"max_hp\":5,\"evolved\":true},{\"kind\":\"unit\",\"card\":10672110,\"atk\":4,\"hp\":3,\"evolved\":true},{\"kind\":\"unit\",\"card\":90071110,\"atk\":1,\"hp\":1,\"summoned_this_turn\":true}]},\"opp\":{\"class_id\":2,\"hp\":6,\"deck_count\":23,\"board\":[{\"kind\":\"unit\",\"card\":10724120,\"atk\":5,\"hp\":7},{\"kind\":\"unit\",\"card\":90021120,\"atk\":3,\"hp\":5,\"kw\":[\"守护\"]},{\"kind\":\"unit\",\"card\":10722110,\"atk\":2,\"hp\":1}]}}"
+    let root = psk_live_from(raw).state
+    let traded = root.clone()
+    assert traded.step(PSK_ATTACK_OFFSET + PSK_TARGETS_PER_ATTACKER + 1)
+    for idx in 0..2 {
+        let g = if idx == 0 { root.clone() } else { traded.clone() }
+        let res = psk_find_lethal(g, 0, 1000, [], false)
+        assert !res.0.is_empty() && res.1 <= 1000
+        for a in res.0 { assert g.step(a) }
+        assert g.winner == 0
+    }
+}
+
+test "search_rule_state::a_pending_private_hand_selection_is_hidden_from_the_other_player" {
+    let g = psk_probe(
+        "{\"class_id\":1,\"pp\":10,\"hand\":[10711310,10001110,10002120,10001130]}",
+        "{\"class_id\":4}",
+    )
+    assert g.step(PSK_PLAY_OFFSET)
+    let alt = g.clone()
+    assert g.step(PSK_CHOICE_OFFSET)
+    assert alt.step(PSK_CHOICE_OFFSET + 1)
+    assert state_key(g) != state_key(alt)
+    assert public_key(g, 0) != public_key(alt, 0)
+    assert public_key(g, 1) == public_key(alt, 1)
+}
+
+test "search_rule_state::repeated_permanent_attack_bans_and_a_single_ban_have_the_same_public_effect" {
+    let g = psk_double_ward()
+    psk_ban(mut g, "permanent", .None)
+    let temporary = psk_double_ward()
+    psk_ban(mut temporary, "until_end_of_opponent_turn", .Some(1))
+    let twice = g.clone()
+    psk_ban(mut twice, "permanent", .None)
+    let mixed = temporary.clone()
+    psk_ban(mut mixed, "permanent", .None)
+    for seat in 0..2 {
+        let key = public_key(g, seat)
+        assert key == public_key(twice, seat)
+        assert key == public_key(mixed, seat)
+        assert key != public_key(temporary, seat)
+    }
+}
+
+test "search_rule_state::a_leader_attack_restriction_changes_the_search_key" {
+    let g = psk_probe("{\"class_id\":2,\"board\":[{\"atk\":2,\"hp\":2}]}", "{\"class_id\":4}")
+    let alt = g.clone()
+    assert live_restriction(mut alt.players[0].perm[0], "cannot_attack_leader", 255)
+    assert !psk_same_legal(g, alt)
+    assert state_key(g) != state_key(alt)
+}
+
+test "search_rule_state::damage_scaling_spellboost_is_visible_only_in_the_owners_hand" {
+    let g = psk_probe("{\"class_id\":3,\"hand\":[10131320]}", "{\"class_id\":4}")
+    let alt = g.clone()
+    boost_hand(mut alt.players[0], 4)
+    assert (g.players[0].hand[0] & 127) == (alt.players[0].hand[0] & 127)
+    assert state_key(g) != state_key(alt)
+    assert public_key(g, 0) != public_key(alt, 0)
+    assert public_key(g, 1) == public_key(alt, 1)
+}
+
+test "search_rule_state::a_spell_in_the_middle_of_mode_selection_can_still_win" {
+    let g = psk_probe("{\"class_id\":5,\"pp\":3,\"hand\":[10852310]}", "{\"class_id\":4,\"hp\":1}")
+    assert g.step(PSK_PLAY_OFFSET)
+    assert g.players[0].cards == 0
+    let burst: [i64; 1] = [10852310]
+    psk_check_pruning(g, burst)
+}
+
+test "search_rule_state::storm_uses_hand_buffs_and_granted_keywords" {
+    let g = psk_probe("{\"class_id\":2,\"pp\":1,\"hand\":[10021110]}", "{\"class_id\":7,\"hp\":2}")
+    g.players[0].hand[0] = add_stats_to_card(g.players[0].hand[0], 1, 0)
+    alter_hand_stats(mut g.players[0].held[0], 1, 0, 0)
+    psk_check_pruning(g, [])
+
+    let granted = psk_probe("{\"class_id\":2,\"pp\":2,\"hand\":[10001110]}", "{\"class_id\":7,\"hp\":2}")
+    alter_hand_keyword(
+        mut granted.players[0].held[0],
+        definition(10001110),
+        Instruction { kind: OP_ADD_KEYWORD, keyword: 1, duration: 0 },
+    )
+    psk_check_pruning(granted, [])
+}
+
+test "search_rule_state::evolution_damage_scales_with_remaining_face_attacks" {
+    let g = psk_probe(
+        "{\"class_id\":2,\"super_evo\":1,\"board\":[{\"atk\":4,\"hp\":5}]}",
+        "{\"class_id\":7,\"hp\":14}",
+    )
+    grant_attacks(mut g.players[0].board[0], 2, false)
+    psk_check_pruning(g, [])
+}
+
+test "search_rule_state::already_paid_extra_pp_still_raises_the_refill_cap_for_this_turn" {
+    let a = psk_live(
+        "{\"class_id\":3,\"turns_started\":7,\"extra_pp_uses\":1,\"max_pp\":7,\"pp\":0,\"extra_pp_available\":false}",
+        20,
+        8,
+    )
+    assert set_scenario_order(mut a, 1, a.active().to_i64(), a.turn.to_i64())
+    let b = a.clone()
+    b.players[0].paid = 1
+    let cap_a = a.players[0].maximum + bit_if((a.players[0].pending!=0) || (a.players[0].paid!=0), 1)
+    let cap_b = b.players[0].maximum + bit_if((b.players[0].pending!=0) || (b.players[0].paid!=0), 1)
+    assert cap_a == 7
+    assert cap_b == 8
+    assert state_key(a) != state_key(b)
+    assert public_key(a, 1) != public_key(b, 1)
+}
+
+test "search_rule_state::public_board_trigger_progress_changes_the_next_damage" {
+    let a = psk_live(
+        "{\"class_id\":2,\"pp\":4,\"max_pp\":4,\"hand\":[10031310],\"deck\":[10001110],\"board\":[{\"kind\":\"unit\",\"card\":11021120,\"atk\":2,\"hp\":2}]}",
+        20,
+        8,
+    )
+    let b = a.clone()
+    b.players[0].perm[0].activated = byte(b.turn)
+    b.players[0].perm[0].progress = 1
+    let ka0 = public_key(a, 0)
+    let kb0 = public_key(b, 0)
+    let ka1 = public_key(a, 1)
+    let kb1 = public_key(b, 1)
+    assert a.step(PSK_PLAY_OFFSET)
+    assert b.step(PSK_PLAY_OFFSET)
+    assert a.players[1].hp == 18 && b.players[1].hp == 20
+    assert ka0 != kb0
+    assert ka1 != kb1
+}
+
+test "search_rule_state::public_key_tracks_which_hand_slot_is_known_but_not_the_other_identity" {
+    let a = psk_live_lane("{\"class_id\":2,\"hand\":[10001110,10001110]}", 20, 8)
+    a.state.players[0].shown[0] = 1
+    let b = a.clone()
+    b.state.players[0].shown[0] = 0
+    b.state.players[0].shown[1] = 1
+    let c = b.clone()
+    c.state.players[0].hand[0] = definition(10002120).packed
+    let va = project_live(a, 1, 0)
+    let vb = project_live(b, 1, 0)
+    assert va.opp.known_hand.len() == 1 && vb.opp.known_hand.len() == 1
+    assert va.opp.known_hand[0].slot != vb.opp.known_hand[0].slot
+    assert public_key(b.state, 1) == public_key(c.state, 1)
+    assert public_key(a.state, 1) != public_key(b.state, 1)
+}
+
+test "search_rule_state::turn_end_effects_and_an_empty_enemy_draw_can_be_the_winning_move" {
+    let g1 = psk_live(
+        "{\"class_id\":6,\"board\":[{\"kind\":\"amulet\",\"card\":90064210},{\"kind\":\"amulet\",\"card\":10062210},{\"kind\":\"amulet\",\"card\":10062210}]}",
+        3,
+        10,
+    )
+    let d1 = g1.clone()
+    assert d1.step(PSK_END_TURN) && d1.winner == 0
+    let b1: [i64; 1] = [90064210]
+    psk_check_pruning(g1, b1)
+
+    let g2 = psk_live("{\"class_id\":5,\"emblems\":[{\"id\":\"underground_bounty_hunter_balt\"}]}", 1, 10)
+    let d2 = g2.clone()
+    assert d2.step(PSK_END_TURN) && d2.winner == 0
+    let b2: [i64; 1] = [10153140]
+    psk_check_pruning(g2, b2)
+
+    let g3 = psk_live("{\"class_id\":6}", 20, 0)
+    let d3 = g3.clone()
+    assert d3.step(PSK_END_TURN) && d3.winner == 0
+    psk_check_pruning(g3, [])
+}
+
+test "search_rule_state::an_emblem_can_give_a_vanilla_fairy_lethal_damage" {
+    let g1 = psk_live(
+        "{\"class_id\":1,\"pp\":1,\"hand\":[90011110],\"emblems\":[{\"id\":\"gildaria_anathema_attunement\"}]}",
+        1,
+        10,
+    )
+    let b1: [i64; 1] = [10724110]
+    psk_check_pruning(g1, b1)
+
+    let g2 = psk_live(
+        "{\"class_id\":1,\"pp\":1,\"hand\":[90011110],\"emblems\":[{\"id\":\"aria_lady_of_the_woods\"}]}",
+        1,
+        10,
+    )
+    let b2: [i64; 1] = [10114110]
+    psk_check_pruning(g2, b2)
+}
+
+test "search_rule_state::sigil_damage_is_not_capped_by_a_flat_allowance" {
+    let g = psk_live(
+        "{\"class_id\":3,\"pp\":8,\"hand\":[11034120],\"board\":[{\"kind\":\"amulet\",\"card\":90031210,\"stack\":18}]}",
+        18,
+        10,
+    )
+    let b: [i64; 1] = [11034120]
+    psk_check_pruning(g, b)
+}
+
+test "search_rule_state::empty_draw_victory_is_lethal_but_the_opponents_turn_is_not_searchable" {
+    let g = psk_live(
+        "{\"class_id\":2,\"pp\":1,\"hand\":[10031310],\"empty_deck_outcome\":\"victory\"}",
+        20,
+        10,
+    )
+    let b: [i64; 1] = [10031310]
+    psk_check_pruning(g, b)
+    let before = state_key(g)
+    g.players[0].won_empty = 0
+    assert state_key(g) != before
+    assert psk_find_lethal(g, 0, 1000, [], false).0.is_empty()
+}
+
+test "search_rule_state::enemy_countdown_draw_can_exhaust_their_deck_before_the_next_decision" {
+    let lane = psk_live_lane("{\"class_id\":1}", 20, 2)
+    let spec = project_live(lane, 0, 1)
+    let .Ok(amulet) = try std.json.decode<LiveBoard>("{\"kind\":\"amulet\",\"card\":10503210,\"countdown\":1}") else {
+        assert false
+        return
+    }
+    spec.opp.board.push(amulet)
+    let g = psk_rebuild(spec).state
+    psk_check_pruning(g, [])
+    spec.opp.deck_count = 3
+    let g2 = psk_rebuild(spec).state
+    assert psk_find_lethal(g2, 0, 1000, [], false).0.is_empty()
+}
+
+test "search_rule_state::cheap_direct_end_wins_are_checked_before_lengthy_play_sequences" {
+    let g = psk_live("{\"class_id\":1,\"pp\":9,\"hand\":[10001110,10001110,10001110,10001110]}", 20, 0)
+    let res = psk_find_lethal(g, 0, 2, [], false)
+    let expected: [u64; 1] = [PSK_END_TURN]
+    assert std.slice.eq(res.0, expected)
+    assert res.1 <= 2
+}
+
+test "search_rule_state::an_indirect_turn_end_last_words_win_is_still_searchable" {
+    let g = psk_live(
+        "{\"class_id\":7,\"turns_started\":8,\"evo\":1,\"board\":[{\"kind\":\"unit\",\"card\":10173130,\"atk\":5,\"hp\":5,\"summoned_this_turn\":true},{\"kind\":\"unit\",\"card\":90071110,\"atk\":1,\"hp\":1,\"summoned_this_turn\":true,\"turn_end_destroy\":[\"owner_turn\"]}]}",
+        2,
+        10,
+    )
+    let res = psk_find_lethal(g, 0, 50, [], false)
+    assert !res.0.is_empty() && res.0[res.0.len() - 1] == PSK_END_TURN
+    assert res.1 <= 50
+    let replay = g.clone()
+    for a in res.0 { assert replay.step(a) }
+    assert replay.winner == 0
+}
+
+test "search_rule_state::observed_search_failure_and_empty_damage_do_not_share_an_exact_key" {
+    let spell = psk_live(
+        "{\"class_id\":5,\"pp\":8,\"max_pp\":8,\"turns_started\":8,\"hand\":[10353310],\"deck\":[10001110,10002110]}",
+        20,
+        10,
+    )
+    assert spell.step(PSK_PLAY_OFFSET)
+    assert spell.step(PSK_CHOICE_OFFSET)
+    let miss = spell.clone()
+    assert spell.step(PSK_CHOICE_OFFSET + 1)
+    assert miss.step(PSK_CHOICE_OFFSET + 2)
+    assert spell.request.count == 0
+    assert psk_same_legal(spell, miss)
+    assert spell.players[0].history.nchanges > 0
+    assert spell.players[0].history.changes[spell.players[0].history.nchanges.to_u64() - 1].kind == DECK_EXHAUSTED
+    assert miss.players[0].history.nchanges == 0
+    for pi in 0..2 {
+        assert public_key(spell, pi) != public_key(miss, pi)
+    }
+    assert state_key(spell) != state_key(miss)
+}
+
+test "search_rule_state::only_the_holder_can_distinguish_a_private_spell_from_its_drawn_twin" {
+    let a = psk_live_lane(
+        "{\"class_id\":1,\"pp\":8,\"max_pp\":8,\"turns_started\":8,\"hand\":[10712310,10712310],\"hand_info\":[{},{\"origin\":\"private_grant\"}]}",
+        20,
+        10,
+    )
+    let b = a.clone()
+    assert a.state.step(PSK_PLAY_OFFSET)
+    assert b.state.step(PSK_PLAY_OFFSET + 1)
+    assert psk_same_legal(a.state, b.state)
+    let a0 = psk_v3(a.state, 0)
+    let b0 = psk_v3(b.state, 0)
+    let a1 = psk_v3(a.state, 1)
+    let b1 = psk_v3(b.state, 1)
+    assert a0[306] != b0[306]
+    assert std.slice.eq(a1, b1)
+    assert psk_view_wire(a, 1, 0) == psk_view_wire(b, 1, 0)
+    assert public_key(a.state, 1) == public_key(b.state, 1)
+    assert public_key(a.state, 0) != public_key(b.state, 0)
+    assert state_key(a.state) != state_key(b.state)
+}
+
+test "search_rule_state::a_token_parent_is_visible_before_the_transformed_spell_finishes" {
+    let a = psk_live_lane(
+        "{\"class_id\":2,\"hand\":[10121310],\"hand_info\":[{\"origin\":\"transformed\",\"from_token\":true}]}",
+        20,
+        10,
+    )
+    let spec = project_live(a, 0, 1)
+    spec.me.hand_info[0].from_token = false
+    let b = psk_rebuild(spec)
+    assert psk_view_wire(a, 0, 0) != psk_view_wire(b, 0, 0)
+    assert public_key(a.state, 1) == public_key(b.state, 1)
+    assert public_key(a.state, 0) != public_key(b.state, 0)
+}
+
+test "search_rule_state::losing_a_public_or_a_private_copy_changes_what_the_other_seat_will_see" {
+    let raw = "{\"turn\":15,\"first\":0,\"me\":{\"class_id\":4,\"turns_started\":8,\"deck_count\":10,\"board\":[{\"kind\":\"unit\",\"card\":10741110,\"atk\":2,\"hp\":1,\"origin\":\"generated\"},{\"kind\":\"unit\",\"card\":10741110,\"atk\":2,\"hp\":1,\"origin\":\"generated\",\"private_copy\":true}]},\"opp\":{\"class_id\":1,\"turns_started\":7,\"deck_count\":10,\"board\":[{\"kind\":\"unit\",\"card\":90011110,\"atk\":1,\"hp\":1}]}}"
+    let a = psk_live_from(raw).state
+    let b = a.clone()
+    assert a.step(PSK_ATTACK_OFFSET + 1)
+    assert b.step(PSK_ATTACK_OFFSET + 7)
+    assert psk_same_legal(a, b)
+    let x0 = public_key(a, 0)
+    let x1 = public_key(a, 1)
+    let xs = state_key(a)
+    let y0 = public_key(b, 0)
+    let y1 = public_key(b, 1)
+    let ys = state_key(b)
+    assert a.step(PSK_END_TURN)
+    assert b.step(PSK_END_TURN)
+    let va = psk_v3(a, 1)
+    let vb = psk_v3(b, 1)
+    assert va[402] != vb[402]
+    assert x0 != y0 && x1 != y1 && xs != ys
+}
+
+test "search_rule_state::bouncing_one_of_two_super_evolved_fairies_keeps_the_public_turn_flag" {
+    let a = psk_live(
+        "{\"class_id\":1,\"hp\":20,\"pp\":8,\"max_pp\":8,\"turns_started\":8,\"hand\":[10112130],\"deck\":[10001110,10002110],\"board\":[{\"kind\":\"unit\",\"card\":90011110,\"origin\":\"token\",\"atk\":4,\"hp\":4,\"evolved\":true,\"super_evolved\":true},{\"kind\":\"unit\",\"card\":90011110,\"origin\":\"token\",\"atk\":4,\"hp\":4,\"evolved\":true,\"super_evolved\":true,\"super_evolved_this_turn\":true}]}",
+        20,
+        10,
+    )
+    assert a.step(PSK_PLAY_OFFSET)
+    let b = a.clone()
+    assert a.step(PSK_CHOICE_OFFSET)
+    assert b.step(PSK_CHOICE_OFFSET + 1)
+    assert psk_same_legal(a, b)
+    for side in 0..2 {
+        let va = psk_v3(a, side)
+        let vb = psk_v3(b, side)
+        let off = 1013 + 5 * side
+        assert (va[off] & 32) == 32 && (vb[off] & 32) == 0
+        assert public_key(a, side) != public_key(b, side)
+    }
+    assert state_key(a) != state_key(b)
+    assert a.step(PSK_END_TURN)
+    assert b.step(PSK_END_TURN)
+    assert state_key(a) == state_key(b)
+    for side in 0..2 {
+        assert public_key(a, side) == public_key(b, side)
+    }
+}
+
+test "search_rule_state::ghost_banish_retains_whether_clash_destroyed_or_damaged_it" {
+    let raw = "{\"turn\":15,\"first\":0,\"me\":{\"class_id\":5,\"turns_started\":8,\"deck_count\":10,\"board\":[{\"kind\":\"unit\",\"card\":90051130,\"atk\":1,\"hp\":1}]},\"opp\":{\"class_id\":5,\"turns_started\":7,\"deck_count\":10,\"board\":[{\"kind\":\"unit\",\"card\":10654110,\"atk\":12,\"hp\":10},{\"kind\":\"unit\",\"card\":10854120,\"atk\":1,\"hp\":4}]}}"
+    let destroy = psk_live_from(raw)
+    let damage = destroy.clone()
+    assert destroy.state.step(PSK_ATTACK_OFFSET + 1)
+    assert damage.state.step(PSK_ATTACK_OFFSET + 2)
+    assert psk_same_legal(destroy.state, damage.state)
+    assert ((destroy.state.players[0].history.public_exile[0] >> 16) & 15) == 5
+    assert ((damage.state.players[0].history.public_exile[0] >> 16) & 15) == 7
+    for seat in 0..2 {
+        assert psk_view_wire(destroy, seat, 17) != psk_view_wire(damage, seat, 17)
+        assert public_key(destroy.state, seat) != public_key(damage.state, seat)
+    }
+    assert state_key(destroy.state) != state_key(damage.state)
+}
+
+test "search_rule_state::the_visible_graveyard_cause_alone_must_distinguish_replays" {
+    let a = psk_live_lane(
+        "{\"class_id\":1,\"graveyard\":[10001110],\"graveyard_info\":[{\"slot\":0,\"cause\":\"combat\"}]}",
+        20,
+        10,
+    )
+    let spec = project_live(a, 0, 1)
+    spec.me.graveyard_info[0].cause = "discard"
+    let b = psk_rebuild(spec)
+    for pi in 0..2 {
+        assert public_key(a.state, pi) != public_key(b.state, pi)
+    }
+    assert state_key(a.state) != state_key(b.state)
+}
+
+test "search_rule_state::a_world_keys_the_next_draw_and_rng_while_public_keys_ignore_private_order" {
+    let g = psk_live("{\"class_id\":3,\"deck\":[10001110,10002120]}", 20, 10)
+    let alt = g.clone()
+    let d0 = deck_at(alt, 0, 0)
+    let d1 = deck_at(alt, 0, 1)
+    deck_set(mut alt, 0, 0, d1)
+    deck_set(mut alt, 0, 1, d0)
+    let p0 = alt.players[0].deck_prices[0]
+    alt.players[0].deck_prices[0] = alt.players[0].deck_prices[1]
+    alt.players[0].deck_prices[1] = p0
+    let b0 = alt.players[0].boosts_deck[0]
+    alt.players[0].boosts_deck[0] = alt.players[0].boosts_deck[1]
+    alt.players[0].boosts_deck[1] = b0
+    for pi in 0..2 {
+        assert public_key(g, pi) == public_key(alt, pi)
+    }
+    assert state_key(g) != state_key(alt)
+
+    let rng = g.clone()
+    let unused = rng.random.next()
+    assert unused == unused
+    assert public_key(g, 0) == public_key(rng, 0)
+    assert state_key(g) != state_key(rng)
+
+    let discounted = g.clone()
+    discounted.players[0].boosts_deck[0] = 3
+    assert state_key(g) != state_key(discounted)
+    assert public_key(g, 0) != public_key(discounted, 0)
+    assert public_key(g, 1) == public_key(discounted, 1)
+}
+
+test "search_rule_state::otherwise_identical_positions_keep_different_turn_end_damage_and_wheel_history" {
+    let g = psk_live("{\"class_id\":7,\"board\":[{\"kind\":\"unit\",\"card\":10574110,\"atk\":2,\"hp\":2}]}", 20, 10)
+    let charged = g.clone()
+    let .Some(op) = resolve_live_grant(
+        LiveGrant { card: 10214120, trigger: "super_evolve", index: 1 },
+        OP_GRANT_TURN_END_ABILITY,
+    ) else {
+        assert false
+        return
+    }
+    let perm = charged.players[0].perm[0]
+    assert attach_unit_turn_end(mut charged, mut perm, op.body, op.timing)
+    charged.players[0].perm[0] = perm
+
+    let wheel = g.clone()
+    wheel.players[0].perm[0].random_b = 1
+
+    assert state_key(g) != state_key(charged)
+    assert public_key(g, 1) != public_key(charged, 1)
+    assert state_key(g) != state_key(wheel)
+    assert public_key(g, 1) != public_key(wheel, 1)
+}
+
+test "search_rule_state::the_twentieth_use_of_a_name_changes_the_mask_and_key" {
+    let g = psk_live("{\"class_id\":3,\"hand\":[10001110],\"pp\":2}", 20, 10)
+    let alt = g.clone()
+    let tok = book_index(10001110)
+    for _ in 0..20 {
+        record_use(mut alt.players[0], 1, BOOK[tok].name, tok.to_u16())
+    }
+    assert !psk_same_legal(g, alt)
+    assert state_key(g) != state_key(alt)
+    assert public_key(g, 1) != public_key(alt, 1)
+}
+
+test "search_rule_state::a_short_lethal_evolves_before_spending_the_only_face_attack" {
+    let g = psk_live(
+        "{\"class_id\":2,\"turns_started\":8,\"pp\":1,\"evo\":1,\"super_evo\":1,\"hand\":[10021110],\"board\":[{\"kind\":\"unit\",\"card\":10002120,\"atk\":2,\"hp\":4,\"can_attack\":true}]}",
+        5,
+        10,
+    )
+    let res = psk_find_lethal(g, 0, 2, [], false)
+    let expected: [u64; 2] = [PSK_SUPER_EVOLVE_OFFSET, PSK_ATTACK_OFFSET]
+    assert std.slice.eq(res.0, expected)
+    assert res.1 == 2
+}
+
+test "search_rule_state::equal_zero_attack_does_not_imply_equal_damage_after_evolution" {
+    let a = psk_make_zero_atk(3)
+    let b = psk_make_zero_atk(4)
+    let ea = a.clone()
+    assert ea.step(PSK_EVOLVE_OFFSET) && ea.step(PSK_ATTACK_OFFSET)
+    assert ea.players[1].hp == 1 && ea.winner == 2
+    let eb = b.clone()
+    assert eb.step(PSK_EVOLVE_OFFSET) && eb.step(PSK_ATTACK_OFFSET)
+    assert eb.players[1].hp == 0 && eb.winner == 0
+    assert state_key(a) != state_key(b)
+    assert public_key(a, 0) != public_key(b, 0)
+    assert public_key(a, 1) != public_key(b, 1)
+}
+
+// =====================================================================
+// Suite 2: lethal_reactions.rs (7 tests)
+// =====================================================================
+
+test "lethal_reactions::lymaga_can_win_on_the_same_turn_even_when_neither_defender_can_be_killed" {
+    let raw = "{\"turn\":15,\"first\":0,\"me\":{\"class_id\":1,\"turns_started\":8,\"super_evo\":1,\"deck\":[10001110,10001110,10001110],\"board\":[{\"kind\":\"unit\",\"card\":10214120,\"atk\":7,\"hp\":7,\"summoned_this_turn\":true}]},\"opp\":{\"class_id\":7,\"turns_started\":7,\"hp\":2,\"deck_count\":18,\"board\":[{\"kind\":\"unit\",\"card\":10002120,\"atk\":10,\"hp\":10},{\"kind\":\"unit\",\"card\":10002120,\"atk\":10,\"hp\":10}]}}"
+    let g = psk_live_from(raw).state
+    let route = psk_find_lethal(g, 0, 200, [], true).0
+    assert !route.is_empty()
+    assert route[0] == PSK_SUPER_EVOLVE_OFFSET
+    assert route[route.len() - 1] == PSK_END_TURN
+    let replay = g.clone()
+    for a in route { assert replay.step(a) }
+    assert replay.winner == 0
+
+    assert g.step(PSK_SUPER_EVOLVE_OFFSET)
+    for _ in 0..2 {
+        if g.request.count == 0 { break }
+        assert g.step(PSK_CHOICE_OFFSET)
+    }
+    assert g.request.count == 0
+    let pass = g.clone()
+    assert pass.step(PSK_END_TURN) && pass.winner == 0
+    let expected: [u64; 1] = [PSK_END_TURN]
+    psk_reaction_verify(mut g, expected)
+}
+
+test "lethal_reactions::newly_super_evolved_coachman_can_win_without_hitting_face" {
+    let g = psk_reaction_game(10022110, 1, 10021110, 1, 1, 1, 5)
+    assert g.step(PSK_SUPER_EVOLVE_OFFSET)
+    assert !g.mask().contains(PSK_ATTACK_OFFSET)
+    let expected: [u64; 1] = [PSK_ATTACK_OFFSET + 1]
+    psk_reaction_verify(mut g, expected)
+}
+
+test "lethal_reactions::rush_can_win_via_the_defenders_last_words" {
+    let g1 = psk_reaction_game(10121150, 0, 10651110, 2, 2, 1, 5)
+    let expected: [u64; 1] = [PSK_ATTACK_OFFSET + 1]
+    psk_reaction_verify(mut g1, expected)
+    let g2 = psk_reaction_game(10121150, 0, 11051120, 7, 7, 2, 5)
+    psk_reaction_verify(mut g2, expected)
+}
+
+test "lethal_reactions::drawing_the_last_card_on_defense_can_lose_at_handoff" {
+    let g = psk_reaction_game(10121150, 0, 10001120, 0, 2, 20, 1)
+    let expected: [u64; 2] = [PSK_ATTACK_OFFSET + 1, PSK_END_TURN]
+    psk_reaction_verify(mut g, expected)
+}
+
+test "lethal_reactions::an_unaffordable_discard_trigger_can_buff_the_only_attacker" {
+    let raw = "{\"turn\":5,\"first\":0,\"me\":{\"class_id\":4,\"turns_started\":3,\"pp\":1,\"max_pp\":3,\"deck\":[10002120,10002120],\"hand\":[10642310,10142110],\"board\":[{\"kind\":\"unit\",\"card\":10041110,\"atk\":2,\"hp\":2}]},\"opp\":{\"class_id\":5,\"turns_started\":2,\"hp\":3,\"deck_count\":32,\"board\":[{\"kind\":\"unit\",\"card\":10701110,\"atk\":2,\"hp\":2}]}}"
+    let g = psk_live_from(raw).state
+    let burst: [i64; 1] = [10142110]
+    let actual = psk_find_lethal(g, 0, 100, [], false).0
+    assert !actual.is_empty()
+    let filtered = psk_find_lethal(g, 0, 100, burst, true).0
+    assert !g.mask().contains(PSK_PLAY_OFFSET + 1)
+    for a in actual { assert g.step(a) }
+    assert g.winner == 0
+    assert std.slice.eq(filtered, actual)
+}
+
+test "lethal_reactions::attacking_can_spellboost_a_lethal_card_into_range" {
+    let onion = "{\"kind\":\"unit\",\"card\":90032110,\"atk\":1,\"hp\":1,\"can_attack\":true,\"summoned_this_turn\":true,\"leader_attack\":false}"
+    let raw = "{\"turn\":17,\"first\":0,\"me\":{\"class_id\":3,\"turns_started\":9,\"pp\":4,\"max_pp\":9,\"super_evo\":1,\"deck\":[10002120,10002120],\"hand\":[10534120],\"hand_info\":[{\"spellboost\":4,\"cost\":6}],\"board\":[{\"kind\":\"unit\",\"card\":10232110,\"atk\":4,\"hp\":4,\"summoned_this_turn\":true,\"can_attack\":false},"
+    raw.push(onion)
+    raw.push(",")
+    raw.push(onion)
+    raw.push("]},\"opp\":{\"class_id\":4,\"turns_started\":8,\"hp\":5,\"deck_count\":24,\"board\":[{\"kind\":\"unit\",\"card\":90041110,\"atk\":4,\"hp\":4},{\"kind\":\"unit\",\"card\":10643110,\"atk\":9,\"hp\":4,\"barrier\":1}]}}")
+    let g = psk_live_from(raw).state
+    let burst: [i64; 1] = [10534120]
+    let actual = psk_find_lethal(g, 0, 1000, [], false).0
+    assert !actual.is_empty()
+    let filtered = psk_find_lethal(g, 0, 1000, burst, true).0
+    assert (g.players[0].hand[0] & 127) == 6
+    assert !g.mask().contains(PSK_PLAY_OFFSET)
+    for a in actual {
+        if a == PSK_PLAY_OFFSET { assert (g.players[0].hand[0] & 127) == 4 }
+        assert g.step(a)
+    }
+    assert g.winner == 0
+    assert std.slice.eq(filtered, actual)
+}
+
+test "lethal_reactions::ordinary_rush_trade_and_an_exhausted_attacker_do_not_deal_face_damage" {
+    let g = psk_reaction_game(10121150, 0, 10002120, 6, 7, 1, 5)
+    assert lethal_bound_battle(g, 0, psk_burst([], true)) == 0
+    assert psk_find_lethal(g, 0, 100, [], false).0.is_empty()
+
+    let g2 = psk_reaction_game(10022110, 1, 10021110, 1, 1, 2, 5)
+    assert g2.step(PSK_SUPER_EVOLVE_OFFSET)
+    assert g2.step(PSK_ATTACK_OFFSET + 1)
+    assert g2.players[1].hp == 1
+    assert lethal_bound_battle(g2, 0, psk_burst([], true)) == 0
+    assert psk_find_lethal(g2, 0, 100, [], false).0.is_empty()
+}
+
+// =====================================================================
+// Suite 3: search_heuristic.rs (7 tests)
+// =====================================================================
+
+test "search_heuristic::breaking_a_barrier_changes_the_score_even_for_a_printed_barrier" {
+    let g = psk_heur_board(10161120, "[]", "[]")
+    let zero_barrier = EvalWeights { kw_barrier: 0.0 }
+    assert psk_delta(g, zero_barrier) == EvalWeights {}.kw_barrier
+    assert (g.players[0].board[0].kw & 64) != 0
+    g.tape.enabled = 1
+    effect_hit(mut g, 1, 0, 0, 3)
+    assert tape_count(g, 19) == 1
+    assert g.players[0].board[0].hp == 5
+    assert psk_delta(g, zero_barrier) == 0.0
+}
+
+test "search_heuristic::a_ward_that_cannot_be_attacked_does_not_stop_a_face_hit" {
+    let cases: [str; 3] = ["[\"守护\"]", "[\"守护\",\"威慑\"]", "[\"守护\",\"潜行\"]"]
+    let blocks: [bool; 3] = [true, false, false]
+    for i in 0..3 {
+        let opp = "[{\"card\":10001110,\"atk\":1,\"hp\":5,\"kw\":"
+        opp.push(cases[i])
+        opp.push("}]")
+        let g = psk_heur_board(10001110, "[]", opp)
+        assert g.mask().contains(PSK_ATTACK_OFFSET) == !blocks[i]
+        let exp_threat: f32 = if blocks[i] { 0.0 } else { 25.0 }
+        let exp_ward: f32 = if blocks[i] { -1.0 } else { 0.0 }
+        assert psk_delta(g, EvalWeights { threat: 0.0 }) == exp_threat
+        assert psk_delta(g, EvalWeights { kw_ward: 0.0 }) == exp_ward
+    }
+}
+
+test "search_heuristic::permanent_attack_bans_and_bypassing_ward_match_legal_actions" {
+    let cids: [i64; 7] = [10523110, 10464110, 11064120, 10851110, 10944110, 10001110, 10001110]
+    let wards: [bool; 7] = [false, false, false, true, true, true, false]
+    let faces: [bool; 7] = [false, false, false, true, true, false, true]
+    for i in 0..7 {
+        let enemy = if wards[i] { "[{\"card\":10001130,\"atk\":1,\"hp\":5}]" } else { "[]" }
+        let g = psk_heur_board(cids[i], "[]", enemy)
+        assert g.mask().contains(PSK_ATTACK_OFFSET) == faces[i]
+        let expected: f32 = if faces[i] { 25.0 } else { 0.0 }
+        assert psk_delta(g, EvalWeights { threat: 0.0 }) == expected
+    }
+}
+
+test "search_heuristic::one_ward_absorbs_a_hit_that_it_can_actually_block" {
+    let g = psk_probe(
+        "{\"class_id\":7,\"board\":[{\"card\":10851110,\"atk\":4,\"hp\":5},{\"card\":10001110,\"atk\":1,\"hp\":5}]}",
+        "{\"class_id\":2,\"board\":[{\"card\":10001130,\"atk\":1,\"hp\":5}],\"hp\":4}",
+    )
+    assert psk_delta(g, EvalWeights { threat: 0.0 }) == 25.0
+}
+
+test "search_heuristic::puppet_discount_follows_its_current_ability_and_immunity" {
+    let cids: [i64; 3] = [90071110, 90071120, 90034130]
+    for cid in cids {
+        for mode in 0..3 {
+            let g = psk_heur_board(cid, "[]", "[]")
+            if mode == 1 { silence(mut g, 0, 0) }
+            else if mode == 2 { g.players[0].perm[0].immune = 1 }
+            let loss = psk_delta(g, EvalWeights { ephemeral: 0.25 })
+            for _ in 0..2 { assert g.step(PSK_END_TURN) }
+            let gone = g.players[0].count == 0
+            assert gone == (mode == 0)
+            assert (loss > 0.0) == gone
+        }
+    }
+}
+
+test "search_heuristic::own_turn_banish_is_ephemeral_and_ignores_destroy_immunity" {
+    let g = psk_heur_board(90051130, "[]", "[]")
+    assert self_removes_at_turn_end(book_index(90051130), false)
+    assert !self_removes_at_turn_end(book_index(10574110), false)
+    g.players[0].perm[0].immune = 1
+    assert psk_delta(g, EvalWeights { ephemeral: 0.25 }) > 0.0
+    assert g.step(PSK_END_TURN)
+    assert g.players[0].count == 0
+}
+
+test "search_heuristic::empty_deck_victory_flips_the_sign_of_the_draw_threat" {
+    for pi in 0..2 {
+        for vic in 0..2 {
+            let g = psk_heur_board(10001110, "[]", "[]")
+            g.players[pi].left = 0
+            g.players[pi].won_empty = bit8(vic == 0)
+            let gain = psk_delta(g, EvalWeights { deck_empty_penalty: 0.0 })
+            draw_many(mut g, pi, 1)
+            let expected: f32 = if g.winner == 0 { 30.0 } else { -30.0 }
+            assert gain == expected
+        }
+    }
+}

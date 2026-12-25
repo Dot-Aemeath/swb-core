@@ -1,0 +1,398 @@
+namespace swb
+
+priv fn port_bell_game() ->Battle {
+    let g=scenario(41,3)
+    g.turn=15
+    g.tape.enabled=1
+    for s in 0..2 {
+        g.players[s].hp=10
+        g.players[s].maximum=8-s
+        g.players[s].turns=8-s
+        g.players[s].ep=1-s
+        g.players[s].sep=1-s
+        g.players[s].class_id=1
+        g.players[s].left=4+2*s
+        give(mut g,s,10612310)
+        give(mut g,s,10212120)
+        g.players[s].shown[0]=bit8(s==0)
+        g.players[s].shown[1]=bit8(s==0)
+        place(mut g,s,10613110)
+        place(mut g,s,10001120)
+        place(mut g,s,10104110)
+    }
+    for i in 0..4 { g.deck[i]=definition(10001110).packed }
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    g
+}
+
+priv fn port_bell_listeners(g:Battle,s:u64,changed:bool,super:bool) {
+    let p=g.players[s]
+    assert p.evolved_count==bit_if(changed,1)
+    assert p.hp==10+bit_if(changed,1)
+    check_slot(p,0,10612310,if changed { 4 } else { 5 })
+    check_slot(p,1,10212120,if changed && super { 1 } else { 2 })
+}
+
+test "effect_evolution::both_effect_evolutions_count_once_without_spending_points_or_granting_the_paid_draw" {
+    for s in 0..2 {
+        for sup in 0..2 {
+            let g=port_bell_game()
+            let before=g.players[s]
+            for _ in 0..2 {
+                advance_follower(mut g,s,1,sup!=0,false)
+                drive(mut g)
+                let p=g.players[s]
+                assert p.ep==before.ep && p.sep==before.sep && p.left==before.left
+                assert p.evolved==before.evolved && p.super_used==before.super_used
+                port_bell_listeners(g,s,true,sup!=0)
+                port_bell_listeners(g,1-s,false,false)
+            }
+            assert tape_count(g,if sup==0 { 21 } else { 22 })==1
+        }
+    }
+}
+
+test "effect_evolution::ordinary_and_super_point_evolutions_each_apply_evolution_listeners_only_once" {
+    for sup in 0..2 {
+        let g=port_bell_game()
+        assert g.step(if sup==0 { 41 } else { 107 })
+        assert g.players[0].left==3
+        port_bell_listeners(g,0,true,sup!=0)
+        port_bell_listeners(g,1,false,false)
+    }
+}
+
+test "turn_ended_super_evolve_destroy::super_evolved_puppet_destroys_at_opponent_turn_end" {
+    let cards:[u64;3]=[90071110,90071120,90034130]
+    for id in cards {
+        let g=fixture_start(0,41,FIXTURE_MAMMOTH)
+        g.players[0].class_id=7
+        g.players[1].class_id=4
+        g.players[0].turns=1
+        let obj=fixture_token(mut g,0,id)
+        let u=g.players[0].board[0]
+        u.evolved=1
+        u.super=1
+        u.super_at=byte(g.turn)
+        u.attack+=3
+        u.hp+=3
+        u.max_hp+=3
+        g.players[0].board[0]=u
+        assert g.step(0)
+        assert g.active()==1 && g.players[0].count==1 && locate(g,obj)==0
+        assert g.step(0)
+        assert g.active()==0 && g.players[0].count==0 && locate(g,obj)==5
+    }
+}
+
+test "rush_grant_keeps_leader_attack::add_keyword_rush_state_transitions" {
+    let g=scenario(117,0)
+    let obj=place(mut g,0,FIXTURE_MAMMOTH)
+    assert g.mask().contains(10)
+    let grant=Instruction {kind:OP_ADD_KEYWORD,target:T_SELF,keyword:2,duration:DUR_UNTIL_END_OF_TURN}
+    execute_effect(mut g,Frame {seat:0,source:obj},grant,obj)
+    assert g.mask().contains(10)
+    expire_turn(mut g,0)
+    assert g.mask().contains(10) && (g.players[0].board[0].kw&2)==0
+    assert g.step(10)
+    keyword(mut g.players[0].board[0],2)
+    assert (g.players[0].board[0].ready==0) && (g.players[0].board[0].rush==0)
+    let fresh=summon(definition(FIXTURE_MAMMOTH).packed)
+    keyword(mut fresh,2)
+    assert (fresh.ready!=0) && (fresh.rush!=0)
+    let storm=summon(definition(FIXTURE_MAMMOTH).packed)
+    keyword(mut storm,1)
+    keyword(mut storm,2)
+    assert (storm.ready!=0) && (storm.rush==0)
+}
+
+test "drain_rules::effect_damage_from_drain_follower_does_not_drain" {
+    let g=scenario(11,0)
+    g.players[0].hp=10
+    g.players[1].hp=10
+    let bat=place(mut g,0,90051120)
+    let goblin=place(mut g,1,90001110)
+    g.players[0].board[0].attack=3
+    g.players[1].board[0].hp=9
+    g.players[1].board[0].max_hp=9
+    let effect=Instruction {kind:OP_DAMAGE_UNIT,amount:3}
+    let f=Frame {source:bat,seat:0,id:90051120}
+    execute_effect(mut g,f,effect,object(REF_LEADER,1,0))
+    assert g.players[1].hp==7 && g.players[0].hp==10
+    execute_effect(mut g,f,effect,goblin)
+    assert g.players[1].board[0].hp==6 && g.players[0].hp==10
+}
+
+priv fn port_jasper(mut g:Battle,target:u32) {
+    // Jasper grants immunity in the third operation of the Evolve text.
+    let grant=PROGRAM[entrypoint(10273110,TR_EVOLVE)+2]
+    assert grant.kind==OP_GRANT_EFFECT_DESTROY_IMMUNITY
+    execute_effect(mut g,Frame {id:10273110,seat:0},grant,target)
+}
+
+priv fn port_try_destroy(mut g:Battle,target:u32) ->bool {
+    let i=locate(g,target)
+    assert i<5
+    execute_effect(mut g,Frame {seat:byte(1-owner_of(target))},Instruction {kind:OP_DESTROY,target:T_ENEMY_UNIT},target)
+    g.players[owner_of(target)].board[i].hp==0
+}
+
+test "effect_destroy_immunity_grant::board_grant_does_not_panic_and_blocks_effect_destroy" {
+    let g=scenario(31,0)
+    let control=place(mut g,0,FIXTURE_MAMMOTH)
+    let chosen=place(mut g,0,FIXTURE_MAMMOTH)
+    port_jasper(mut g,chosen)
+    assert (g.players[0].perm[0].immune==0) && (g.players[0].perm[1].immune!=0)
+    assert !port_try_destroy(mut g,chosen)
+    assert g.players[0].board[1].hp>0
+    assert port_try_destroy(mut g,control)
+    assert g.players[0].board[0].hp==0
+}
+
+test "effect_destroy_immunity_grant::board_grant_after_silence_still_protects" {
+    let g=scenario(31,0)
+    let chosen=place(mut g,0,FIXTURE_MAMMOTH)
+    silence(mut g,0,0)
+    port_jasper(mut g,chosen)
+    assert (g.players[0].perm[0].silenced!=0)
+    assert !port_try_destroy(mut g,chosen)
+    silence(mut g,0,0)
+    assert port_try_destroy(mut g,chosen)
+}
+
+test "effect_destroy_immunity_grant::hand_grant_unchanged" {
+    let g=scenario(31,0)
+    let index=give(mut g,0,FIXTURE_MAMMOTH)
+    port_jasper(mut g,hand_ref(g.players[0],0,index))
+    assert (g.players[0].held[index].flags&1)!=0
+}
+
+priv fn port_boost_game() ->Battle {
+    let g=fixture_start(0,11,10001110)
+    g.players[0].cards=0
+    g.players[0].mana=10
+    g.players[0].maximum=10
+    g.players[0].turns=1
+    g.players[0].class_id=3
+    g.players[1].class_id=3
+    g
+}
+
+test "spellboost_timing::turn_end_spellboost_uses_the_sources_current_attack" {
+    let amounts:[u64;4]=[0,1,3,6]
+    for attack in amounts {
+        let g=port_boost_game()
+        give(mut g,0,10434110)
+        give(mut g,0,10431120)
+        assert g.step(2)
+        assert g.players[0].board[0].id==10431120
+        g.players[0].board[0].attack=attack
+        assert g.step(0)
+        let h=g.players[0].hand[0]
+        let printed=definition(10434110).packed
+        assert g.players[0].spells[0].to_u64()==attack
+        assert (h>>32)==10434110
+        assert ((h>>14)&127)==((printed>>14)&127)+attack
+        assert ((h>>7)&127)==((printed>>7)&127)+attack
+    }
+}
+
+test "spellboost_timing::nonrecipients_do_not_emit_spellboost_events_or_leave_fake_deck_mods" {
+    let g=port_boost_game()
+    give(mut g,0,10001110)
+    give(mut g,0,10131310)
+    let before=g.flow.written
+    queue_boost(mut g,0,1)
+    assert g.flow.written==before && g.flow.top==0
+    for j in 0..2 {
+        let h=g.players[0].held[j]
+        assert g.players[0].spells[j]==0 && h.cost==0 && h.atk==0 && h.hp==0
+    }
+    for _ in 0..2 {
+        let f=Frame {seat:0}
+        bounce(mut g,f,hand_ref(g.players[0],0,0),true)
+    }
+    for j in 0..g.players[0].left {
+        let word=deck_at(g,0,j)
+        assert word==definition(word>>32).packed && g.players[0].boosts_deck[j]==0
+    }
+}
+
+test "amulet_interactions::babelon_cannot_activate_without_an_offered_card" {
+    let g=scenario(41,7)
+    place(mut g,0,10703210)
+    assert !can_activate(g,0,0)
+    assert !g.mask().contains(40) && !g.step(40)
+}
+
+priv fn port_emblem_code(id:u64) ->u8 {
+    for j in 1..EMBLEMS.len() {
+        if EMBLEMS[j].source.to_u64()==id { return byte(j) }
+    }
+    assert false
+    0
+}
+
+priv fn port_crest(mut g:Battle,s:u64,id:u64) {
+    let f=Frame {seat:byte(s),id:id.to_u32()}
+    manage_emblem(mut g,f,Instruction {kind:OP_GAIN_EMBLEM,emblem:port_emblem_code(id)},s)
+}
+
+test "emblem_timing::second_yube_cannot_stack_or_refresh_the_existing_crest" {
+    for s in 0..2 {
+        let g=fixture_start(s,4,10001110)
+        g.players[s].class_id=4
+        port_crest(mut g,s,10544120)
+        g.players[s].leader[0].used_second=byte(g.turn)
+        let before=g.players[s].leader[0]
+        port_crest(mut g,s,10544120)
+        let p=g.players[s]
+        assert p.emblems==1 && p.leader[0].entity==before.entity
+        assert p.leader[0].used_second==before.used_second
+    }
+}
+
+test "amulet_interactions::the_visible_amulet_itself_supplies_the_first_counter_of_its_own_kind" {
+    let g=scenario(3,7)
+    let cards:[u64;3]=[11003210,90031210,10002210]
+    for id in cards {
+        let obj=place(mut g,0,id)
+        initialize_stack(mut g,0,obj,1)
+    }
+    let copy=g.clone()
+    for seat in 0..2 {
+        let p=if seat==0 { g.players[0] } else { copy.players[0] }
+        assert counts_on_board(p,false)==1 && counts_on_board(p,true)==1
+    }
+    let alt=scenario(3,7)
+    let stack=place(mut alt,0,10031210)
+    initialize_stack(mut alt,0,stack,1)
+    assert counts_on_board(alt.players[0],true)==1
+}
+
+test "target_bindings::only_manual_candidates_exclude_enemy_ambush_before_ranking" {
+    let pc=entrypoint(10433110,TR_FANFARE)
+    let original=PROGRAM[pc]
+    assert original.kind==OP_REMOVE_ALL_ABILITIES
+    for s in 0..2 {
+        let g=fixture_start(s,17,10001110)
+        let hidden=place(mut g,1-s,10122140)
+        let open=place(mut g,1-s,10001110)
+        let kinds:[u8;3]=[T_ENEMY_UNIT,T_RANDOM_ENEMY_UNIT,T_OWN_UNIT]
+        for i in 0..3 {
+            let seat=if i==2 { 1-s } else { s }
+            let f=Frame {seat:byte(seat)}
+            let op=original
+            op.target=kinds[i]
+            op.pick=PICK_LEFTMOST
+            let c=candidates(g,f,op,1)
+            let want=if i==0 { open } else { hidden }
+            assert c.n==1 && c.ids[0]==want
+            let offered=g.clone()
+            request_choice(mut offered,f,c,SELECT_BOARD,1)
+            assert offered.request.count==1 && offered.request.objects[0]==want
+        }
+    }
+}
+
+priv fn port_trackers(head:u16,zone:u8) ->u64 {
+    let i=head.to_u64()
+    let n:u64=0
+    while i!=0 {
+        let r=REACTIONS[i]
+        let flags=bit_if(r.once!=0,1)+bit_if(r.limit!=0,1)+bit_if(r.period!=0,1)
+        if (zone==0 || zone==r.zone) && flags!=0 {
+            assert flags==1 && r.limit<=3 && r.period<=4
+            n+=1
+        }
+        if r.more==0 { break }
+        i+=1
+    }
+    assert n<=1
+    n
+}
+
+test "trigger_progress::the_bundle_fits_the_two_bit_permanent_and_emblem_fields" {
+    let total:u64=0
+    for i in 1..BOOK.len() {
+        let c=BOOK[i]
+        let u=summon(c.packed)
+        assert u.kw<(1<<12)
+        total+=port_trackers(c.reactions,ZONE_BOARD)
+        total+=port_trackers(c.reactions,ZONE_LEADER_AREA)
+    }
+    for j in 1..EMBLEMS.len() {
+        let def=EMBLEMS[j]
+        let source=definition(def.source.to_u64())
+        let linked=port_trackers(source.reactions,ZONE_LEADER_AREA)
+        let direct=port_trackers(def.reactions,0)
+        assert linked+direct<=1
+        total+=direct
+    }
+    assert total>=19
+}
+
+test "follower_suppression::only_followers_lose_enhance_modes" {
+    let base=scenario(3,10)
+    base.turn=29
+    base.players[0].turns=15
+    base.players[0].class_id=5
+    base.players[1].turns=14
+    base.players[0].left=2
+    base.players[1].left=10
+    let seen:u64=0
+    for j in 1..BOOK.len() {
+        let c=BOOK[j]
+        let mode=enhance_index(c,10)
+        if mode==0 { continue }
+        let plain=base.clone()
+        give(mut plain,0,c.packed>>32)
+        let altered=plain.clone()
+        port_crest(mut altered,0,10554110)
+        let offered=mode_allowed(play_choices(plain,0,0),mode)
+        let suppressed=mode_allowed(play_choices(altered,0,0),mode)
+        assert suppressed==(c.category!=CARD_FOLLOWER && offered)
+        if offered { seen+=1 }
+    }
+    assert seen>0
+}
+
+test "turn_order::invalid_scenario_order_is_rejected_without_partial_updates" {
+    let g=scenario(33,1)
+    assert set_scenario_order(mut g,1,0,12)
+    let first:[i64;4]=[2,0,0,1]
+    let active:[i64;4]=[0,-1,1,1]
+    let turns:[i64;4]=[1,1,0,9223372036854775807]
+    for j in 0..4 {
+        assert !set_scenario_order(mut g,first[j],active[j],turns[j])
+        assert g.first==1 && g.active()==0 && g.turn==12
+    }
+}
+
+test "turn_order::both_openings_complete_exactly_once_before_turn_one" {
+    let cards:[u64;80]=[definition(FIXTURE_MAMMOTH).packed;80]
+    for first in 0..2 {
+        let l=fixed_first(SeedTable.new(),cards,33,2,2,first)
+        for i in 0..2 {
+            let who=first^i
+            assert l.state.phase==i && l.state.turn==1 && l.state.first==first
+            assert decide(l.state)==who && l.state.active()==who
+            assert l.state.players[0].turns+l.state.players[1].turns==0
+            let before=l.state.clone()
+            assert !advance(mut l,0)
+            assert !start_scenario_turn(mut l.state,who)
+            port_same_state(before,l.state)
+            assert l.steps==i && l.state.phase==i
+            assert advance(mut l,45)
+        }
+        assert l.state.phase==2 && l.state.turn==1 && l.state.first==first
+        assert l.state.active()==first && l.state.players[first].turns==1 && l.state.players[1-first].turns==0
+        let ready=l.state.clone()
+        assert !start_scenario_turn(mut l.state,1-first)
+        port_same_state(ready,l.state)
+        assert advance(mut l,0)
+        assert l.state.first==first && l.state.active()==1-first && l.state.turn==2
+        assert l.state.players[0].turns==1 && l.state.players[1].turns==1
+    }
+}

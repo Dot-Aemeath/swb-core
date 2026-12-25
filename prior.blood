@@ -1,0 +1,318 @@
+namespace swb
+
+// Public opening-deck priors. Each physical slot contains a BOOK token.
+// Neither an opponent's deck nor a hidden hand is an input to a prior.
+// Reference algorithm: swb-core/src/search/determinize/constructed.rs.
+priv fn prior_collection(class_id:u64,ids:[u64],mut cards:[u16]) ->u64 {
+    if class_id>7 { return 0 }
+    let n:u64=0
+    let m=if ids.is_empty() { BOOK.len()-1 } else { ids.len() }
+    for i in 0..m {
+        let tok=if ids.is_empty() { i+1 } else { book_index(ids[i]) }
+        if tok==0 { return 0 }
+        let c=BOOK[tok]
+        if c.collectible==0 || (c.leader!=0 && c.leader.to_u64()!=class_id) {
+            if ids.is_empty() { continue }
+            return 0
+        }
+        if n+3>cards.len() { return 0 }
+        for j in 0..3 { cards[n+j]=tok.to_u16() }
+        n+=3
+    }
+    n
+}
+
+priv fn prior_shuffle(mut cards:[u16],mut rng:SearchRng) {
+    let n=cards.len()
+    while n>1 {
+        let j=rng.below(n.to_u32())
+        n-=1
+        let temp=cards[n]
+        cards[n]=cards[j]
+        cards[j]=temp
+    }
+}
+
+priv fn prior_charge(tok:u16,mut spent:[u8]) ->bool {
+    if tok==0 || tok.to_u64()>=BOOK.len() { return false }
+    let name=BOOK[tok.to_u64()].name.to_u64()
+    if spent[name]<3 { spent[name]+=1 }
+    true
+}
+
+priv fn prior_candidates(h:History,cards:[u16],count:u64,mut rng:SearchRng,mut out:[u16]) ->u64 {
+    if h.reveals.to_u64()>h.revealed.len() { return 0 }
+    prior_pool(h.revealed[..h.reveals.to_u64()],cards,count,mut rng,mut out)
+}
+
+priv fn prior_pool(seen:[u16],cards:[u16],count:u64,mut rng:SearchRng,mut out:[u16]) ->u64 {
+    if cards.is_empty() || cards.len()>12288 || cards.len()>out.len() || count>out.len() { return 0 }
+    let spent:[u8;4096]=[0;4096]
+    for t in seen { if !prior_charge(t,mut spent) { return 0 } }
+    let left:[u16;4096]=[0;4096]
+    let support:u64=0
+    for t in cards {
+        if t==0 || t.to_u64()>=BOOK.len() { return 0 }
+        let name=BOOK[t.to_u64()].name.to_u64()
+        if left[name]==0 { support+=3-spent[name].to_u64() }
+        left[name]+=1
+    }
+    // Deliberately narrow analysis pools need not represent a constructed
+    // list. Do not spend any RNG words on unusable capacity constraints.
+    if support<count {
+        for i in 0..cards.len() { out[i]=cards[i] }
+        prior_shuffle(mut out[..cards.len()],mut rng)
+        let n=cards.len()
+        while n<count {
+            out[n]=cards[rng.below(cards.len().to_u32())]
+            n+=1
+        }
+        return n
+    }
+    // Subsample printings before shuffling. Taking the first three after
+    // shuffling would overweight names which have multiple reprints.
+    let n:u64=0
+    for t in cards {
+        let name=BOOK[t.to_u64()].name.to_u64()
+        let k=3-spent[name].to_u64()
+        let rest=left[name]
+        if k>0 && (rest.to_u64()<=k || rng.below(rest.to_u32())<k) {
+            out[n]=t
+            n+=1
+            spent[name]+=1
+        }
+        left[name]-=1
+    }
+    while n<count {
+        let available:u32=0
+        for t in cards {
+            if spent[BOOK[t.to_u64()].name.to_u64()]<3 { available+=1 }
+        }
+        if available==0 { return 0 }
+        let index=rng.below(available)
+        for t in cards {
+            let name=BOOK[t.to_u64()].name.to_u64()
+            if spent[name]==3 { continue }
+            if index==0 {
+                out[n]=t
+                n+=1
+                spent[name]+=1
+                break
+            }
+            index-=1
+        }
+    }
+    prior_shuffle(mut out[..n],mut rng)
+    n
+}
+
+@derive(Copy)
+priv struct PriorCount { token:u16, copies:u32 }
+
+@derive(Copy)
+priv struct PriorWeight { token:u16, weight:f64 }
+
+// "cards" keeps the author's print order. "pool" below is instead sorted
+// by id, matching Rust's deterministic order for class-level completion.
+priv struct PriorEntry {
+    cards:Vec<PriorCount>
+    log_prior:f64=0.0
+    filler:Vec<PriorWeight>=[]
+}
+
+priv struct PriorLibrary {
+    entries:Vec<PriorEntry>
+    alpha:f64
+    pool:Vec<PriorWeight>
+}
+
+priv fn make_library(move entries:Vec<PriorEntry>,alpha:f64) ->Option<PriorLibrary> {
+    if !std.f64.is_finite(alpha) || alpha<0.0 { return .None }
+    let copies:[f64;4096]=[0.0;4096]
+    let order:Vec<u64>=[]
+    let stamps:[u64;4096]=[0;4096]
+    for i in 0..entries.len() {
+        for c in entries[i].cards {
+            let t=c.token.to_u64()
+            if t==0 || t>=BOOK.len() || c.copies==0 || stamps[t]==i+1 { return .None }
+            stamps[t]=i+1
+            if copies[t]==0.0 { order.push(((BOOK[t].packed>>32)<<16)|t) }
+            copies[t]+=c.copies.to_f64()
+        }
+        for c in entries[i].filler { if c.token==0 || c.token.to_u64()>=BOOK.len() { return .None } }
+    }
+    order.sort()
+    let pool:Vec<PriorWeight>=[]
+    for key in order {
+        let t=key&65535
+        pool.push(PriorWeight {token:t.to_u16(),weight:copies[t]})
+    }
+    .Some(PriorLibrary {entries,alpha,pool})
+}
+
+priv fn prior_unit(mut rng:SearchRng) ->f64 {
+    (rng.next()>>11).to_f64()/9007199254740992.0
+}
+
+// Sort observations by presentation id before accumulating log likelihood.
+// At alpha=0, divide out the lowest common power of alpha first.
+priv fn prior_probabilities(h:History,lib:PriorLibrary) ->Vec<f64> {
+    let weights:Vec<f64>=[]
+    if lib.entries.is_empty() || h.reveals.to_u64()>h.revealed.len() { return weights }
+    let alpha=lib.alpha
+    let vocab=lib.pool.len().to_f64()
+    let denominator=std.f64.ln(40.0+alpha*vocab)
+    if !std.f64.is_finite(denominator) { denominator=std.f64.ln(alpha)+std.f64.ln(vocab) }
+    let seen:Vec<u64>=[]
+    let tally:[u8;4096]=[0;4096]
+    for i in 0..h.reveals.to_u64() {
+        let t=h.revealed[i].to_u64()
+        if t==0 || t>=BOOK.len() { return weights }
+        if tally[t]==0 { seen.push(((BOOK[t].packed>>32)<<16)|t) }
+        tally[t]+=1
+    }
+    seen.sort()
+    let missing:Vec<u64>=[]
+    let minimum:u64=41
+    let peak:f64=0.0
+    let counts:[u32;4096]=[0;4096]
+    for e in lib.entries {
+        let score=e.log_prior
+        let lost:u64=0
+        if !std.f64.is_finite(score) {
+            missing.push(42)
+            weights.push(0.0)
+            continue
+        }
+        for c in e.cards { counts[c.token.to_u64()]=c.copies }
+        for key in seen {
+            let t=key&65535
+            let n=counts[t].to_f64()+alpha
+            if n==0.0 { lost+=tally[t].to_u64() }
+            else { score+=tally[t].to_f64()*(std.f64.ln(n)-denominator) }
+        }
+        for c in e.cards { counts[c.token.to_u64()]=0 }
+        if lost<minimum || (lost==minimum && score>peak) { minimum=lost
+            peak=score }
+        missing.push(lost)
+        weights.push(score)
+    }
+    if minimum==41 || !std.f64.is_finite(peak) { return [] }
+    let sum:f64=0.0
+    for i in 0..weights.len() {
+        let w=if missing[i]==minimum { std.f64.exp(weights[i]-peak) } else { 0.0 }
+        weights[i]=w
+        sum+=w
+    }
+    for w in mut weights { w/=sum }
+    weights
+}
+
+priv fn select_prior(weights:[f64],mut rng:SearchRng) ->u64 {
+    let sum:f64=0.0
+    for w in weights { sum+=w }
+    if sum<=0.0 || std.f64.is_nan(sum) { return rng.below(weights.len().to_u32()) }
+    let x=prior_unit(mut rng)*sum
+    for i in 0..weights.len() {
+        x-=weights[i]
+        if x<0.0 { return i }
+    }
+    weights.len()-1
+}
+
+priv fn prior_top_up(filler:[PriorWeight],mut spent:[u8],mut rng:SearchRng,mut out:[u16]) ->u64 {
+    let n:u64=0
+    while n<out.len() {
+        let total:f64=0.0
+        let last:u16=0
+        for c in filler {
+            if c.weight>0.0 && std.f64.is_finite(c.weight) && spent[BOOK[c.token.to_u64()].name.to_u64()]<3 {
+                total+=c.weight
+                last=c.token
+            }
+        }
+        if last==0 { break }
+        let x=prior_unit(mut rng)*total
+        let selected=for c in filler {
+            if c.weight>0.0 && std.f64.is_finite(c.weight) && spent[BOOK[c.token.to_u64()].name.to_u64()]<3 {
+                x-=c.weight
+                if x<0.0 { break c.token }
+            }
+        } else { last }
+        out[n]=selected
+        spent[BOOK[selected.to_u64()].name.to_u64()]+=1
+        n+=1
+    }
+    n
+}
+
+priv fn prior_entry(h:History,e:PriorEntry,class_pool:[PriorWeight],count:u64,mut rng:SearchRng,mut out:[u16]) ->u64 {
+    if h.reveals.to_u64()>h.revealed.len() || count>out.len() { return 0 }
+    let spent:[u8;4096]=[0;4096]
+    let observed:[u8;4096]=[0;4096]
+    let excess:[u8;4096]=[0;4096]
+    for j in 0..h.reveals.to_u64() {
+        let tok=h.revealed[j]
+        if !prior_charge(tok,mut spent) { return 0 }
+        observed[tok.to_u64()]+=1
+        excess[BOOK[tok.to_u64()].name.to_u64()]+=1
+    }
+    // Match exact printings first. Only the unmatched evidence can spend
+    // an alternate printing from this library entry.
+    for c in e.cards {
+        let t=c.token.to_u64()
+        excess[BOOK[t].name.to_u64()]-=std.num.min(c.copies.to_u64(),observed[t].to_u64()).to_u8()
+    }
+    let n:u64=0
+    for c in e.cards {
+        let t=c.token.to_u64()
+        let name=BOOK[t].name.to_u64()
+        if c.copies<=observed[t].to_u32() { continue }
+        let k=c.copies.to_u64()-observed[t].to_u64()
+        let use=std.num.min(excess[name].to_u64(),k)
+        excess[name]-=use.to_u8()
+        k=std.num.min(k-use,3-spent[name].to_u64())
+        if n+k>out.len() { return 0 }
+        for _ in 0..k {
+            out[n]=c.token
+            n+=1
+            spent[name]+=1
+        }
+    }
+    if n<count { n+=prior_top_up(e.filler,mut spent,mut rng,mut out[n..count]) }
+    if n<count { n+=prior_top_up(class_pool,mut spent,mut rng,mut out[n..count]) }
+    prior_shuffle(mut out[..n],mut rng)
+    n
+}
+
+// Use the same collection fallback if the posterior has no valid entries
+// or if the selected deck and all its legal refill candidates run short.
+priv fn prior_library(h:History,lib:PriorLibrary,cards:[u16],count:u64,mut rng:SearchRng,mut out:[u16]) ->u64 {
+    let n=prior_archive(h,lib,count,mut rng,mut out)
+    if n>=count { return n }
+    prior_candidates(h,cards,count,mut rng,mut out)
+}
+
+priv fn prior_archive(h:History,lib:PriorLibrary,count:u64,mut rng:SearchRng,mut out:[u16]) ->u64 {
+    let w=prior_probabilities(h,lib)
+    if w.is_empty() { return 0 }
+    let i=select_prior(w,mut rng)
+    prior_entry(h,lib.entries[i],lib.pool,count,mut rng,mut out)
+}
+
+// Extra slots caused by public deck insertions are separate from the
+// original multiset. Their fill must not perturb any later world's RNG.
+priv fn prior_extensions(h:History,cards:[u16],n:u64,count:u64,rng:SearchRng,mut out:[u16]) ->u64 {
+    if n>=count { return n }
+    let m=h.reveals.to_u64()
+    if m>40 || n>out.len() || count>out.len() || m+n>12328 { return 0 }
+    let seen:[u16;12328]=[0;12328]
+    for j in 0..m { seen[j]=h.revealed[j] }
+    for j in 0..n { seen[m+j]=out[j] }
+    let extra:[u16;12288]=[0;12288]
+    let local=rng
+    let need=count-n
+    if prior_pool(seen[..m+n],cards,need,mut local,mut extra)<need { return 0 }
+    for j in 0..need { out[n+j]=extra[j] }
+    count
+}

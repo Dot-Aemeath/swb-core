@@ -1,0 +1,149 @@
+namespace swb
+
+test "winterfest::11141110_two_distinct_targets_precede_damage_and_draw" {
+    let g=winter_fixture(11141110,9)
+    let first=place(mut g,1,10002120)
+    place(mut g,1,10002120)
+    let last=place(mut g,1,10002120)
+    assert g.step(1) && g.request.need==2 && g.request.count==3
+    winter_pick(mut g,first)
+    assert g.request.count==2 && g.players[1].board[0].hp==10 && g.players[0].cards==0
+    assert g.request.objects[0]!=first && g.request.objects[1]!=first
+    winter_pick(mut g,last)
+    assert g.players[1].board[0].hp==1 && g.players[1].board[1].hp==10 && g.players[1].board[2].hp==1
+    assert g.players[0].cards==2 && (g.players[0].board[0].kw&4)!=0
+}
+
+test "winterfest::11141120_evolve_buffs_allied_marine_followers_only" {
+    let g=winter_fixture(11141120,4)
+    place(mut g,0,90021120)
+    place(mut g,1,90041130)
+    assert g.step(1) && g.players[0].count==4 && g.step(41)
+    for i in 2..4 { winter_body(g.players[0],i,90041130,2,4) }
+    winter_body(g.players[0],0,90021120,2,2)
+    winter_body(g.players[0],1,11141120,3,3)
+    winter_body(g.players[1],0,90041130,2,2)
+}
+
+test "winterfest::11141310_both_attack_kinds_unlock_only_at_seven_maximum" {
+    let g=winter_fixture(11141310,3)
+    g.players[0].maximum=5
+    place(mut g,1,10002120)
+    assert g.step(1)
+    winter_body(g.players[0],0,90041120,5,5)
+    winter_return(mut g)
+    assert g.players[0].maximum==6
+    assert !g.mask().contains(10) && !g.mask().contains(11)
+    winter_return(mut g)
+    assert g.players[0].maximum==7 && g.mask().contains(10) && g.mask().contains(11)
+    assert g.step(10) && g.players[1].hp==15
+}
+
+test "winterfest::11142110_fanfare_and_evolve_raise_capacity_without_refunding" {
+    for maximum in 6..11 {
+        let g=winter_fixture(11142110,6)
+        g.players[0].maximum=maximum
+        assert g.step(1) && g.players[0].maximum==std.num.min(10,maximum+1)
+        assert g.step(40) && g.players[0].maximum==std.num.min(10,maximum+2)
+        assert g.players[0].mana==0
+    }
+}
+
+test "winterfest::11142120_overflow_controls_draw_not_evolution_damage" {
+    for maximum in 6..8 {
+        let g=winter_fixture(11142120,2)
+        g.players[0].maximum=maximum
+        place(mut g,1,10002120)
+        assert g.step(1) && g.players[0].cards==maximum-6
+        assert (g.players[0].board[0].kw&4)!=0 && g.step(40) && g.step(45)
+        assert g.players[1].board[0].hp==8
+    }
+}
+
+test "winterfest::11142310_launch_deals_five_to_enemy_units_and_leader_only" {
+    let g=winter_fixture(11142310,10)
+    place(mut g,1,10002120)
+    place(mut g,1,90021110)
+    place(mut g,1,90064220)
+    assert g.step(1) && g.players[1].hp==15 && g.players[0].hp==20
+    assert g.players[1].count==2 && (g.players[1].perm[1].amulet!=0)
+    winter_body(g.players[1],0,10002120,10,5)
+    winter_body(g.players[0],0,90041120,5,5)
+}
+
+test "winterfest::11143110_overflow_summon_can_attack_the_enemy_leader" {
+    for maximum in 6..8 {
+        let g=winter_fixture(11143110,3)
+        g.players[0].maximum=maximum
+        assert g.step(1) && g.players[0].count==maximum-5
+        assert !g.mask().contains(10)
+        if maximum==7 {
+            winter_body(g.players[0],1,90001140,2,1)
+            assert g.step(16) && g.players[1].hp==18
+        }
+    }
+}
+
+test "winterfest::11143310_reduces_any_hand_card_and_floors_price_at_zero" {
+    let g=winter_fixture(11143310,3)
+    assert !g.mask().contains(1)
+    give(mut g,0,11102310)
+    give(mut g,0,11144110)
+    assert g.step(1) && g.request.kind==SELECT_HAND && g.request.count==2
+    let alt=g.clone()
+    assert g.step(45) && alt.step(46)
+    check_slot(g.players[0],0,11102310,0)
+    check_slot(g.players[0],1,11144110,7)
+    check_slot(alt.players[0],0,11102310,1)
+    check_slot(alt.players[0],1,11144110,5)
+    assert g.mask().contains(1) && !alt.mask().contains(1)
+}
+
+test "winterfest::11144110_deck_repricing_and_source_cost_five_are_independent" {
+    for price in 5..8 {
+        let g=winter_fixture(11144110,10)
+        let ids:[u64;5]=[11144110,11133110,11142110,11142310,11124110]
+        let expected:[u64;5]=[5,1,5,5,5]
+        g.players[0].left=5
+        for i in 0..5 { g.deck[i]=definition(ids[i]).packed }
+        place(mut g,1,10002120)
+        place(mut g,1,90021110)
+        if price==5 {
+            give(mut g,0,11143310)
+            assert g.step(2) && g.step(45)
+        }
+        if price==6 { price_hand(mut g,0,0,Instruction {mode:COST_SET},6) }
+        check_slot(g.players[0],0,11144110,price)
+        assert g.step(1) && g.players[0].left==5
+        for i in 0..5 { assert (g.deck[i]&127)==expected[i] && g.deck[i]>>32==ids[i] }
+        assert g.players[1].count==if price==5 { 1 } else { 2 }
+        assert g.players[1].board[0].hp==if price==5 { 5 } else { 10 }
+        assert g.players[1].hp==20
+    }
+}
+
+test "winterfest::11144120_crystal_self_destruction_costs_no_additional_mana" {
+    let g=winter_fixture(11144120,2)
+    place(mut g,1,10002120)
+    assert !g.mask().contains(1) && g.step(79)
+    assert g.players[0].mana==0 && (g.players[0].perm[0].amulet!=0)
+    assert board_price(g.players[0],0)==2 && g.step(40)
+    assert g.players[0].count==0 && g.players[0].history.lost==1
+    assert g.players[0].history.shrines[0].kind!=0 && g.step(45)
+    assert g.players[1].board[0].hp==7 && g.players[0].mana==0
+}
+
+test "winterfest::11144120_normal_play_and_evolve_summon_crystals_not_followers" {
+    for maximum in 6..8 {
+        let g=winter_fixture(11144120,4)
+        g.players[0].maximum=maximum
+        assert !g.mask().contains(79) && g.step(1)
+        assert g.players[0].count==maximum-4 && g.players[0].rally==1
+        assert g.step(40) && g.players[0].count==maximum-3 && g.players[0].rally==1
+        for i in 1..g.players[0].count {
+            assert g.players[0].board[i].id==11144120 && g.players[0].perm[i].crystal!=0
+            assert (g.players[0].perm[i].amulet!=0) && board_price(g.players[0],i)==2
+        }
+        assert g.step(41) && g.players[0].history.lost==1 && g.request.count==0
+    }
+}

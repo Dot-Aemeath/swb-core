@@ -1,0 +1,2397 @@
+namespace swb
+
+// Primitive state for value evaluation. Never inspect hand identities here.
+priv fn position_value(p: Player) -> Value {
+    let row: [i64; 21] = [0; 21]
+    row[0] = p.hp.to_i64()
+    row[1] = p.cards.to_i64()
+    row[2] = p.ep.to_i64()
+    row[3] = p.sep.to_i64()
+    if p.left == 0 { row[4] = if (p.won_empty!=0) { 1 } else { -1 } }
+    row[5] = p.count.to_i64()
+    for i in 0..p.count {
+        let k = 6 + 3 * i
+        let a = p.perm[i]
+        if (a.amulet!=0) {
+            row[k + 2] = 512
+            continue
+        }
+        let u = p.board[i]
+        let flags = (unit_keywords(p, i).to_u64() & (511 ^ 80)) | (u.kw & 80)
+        if a.ban == 255 || a.ban_leader == 255 ||
+            ((a.silenced==0) && (definition(u.id).traits & PASS_CANNOT_ATTACK) != 0) { flags = flags | 1024 }
+        if (a.ignore_ward!=0) || ((a.silenced==0) && (definition(u.id).traits & PASS_IGNORES_WARD) != 0) {
+            flags = flags | 2048
+        }
+        row[k] = u.attack.to_i64()
+        row[k + 1] = u.hp.to_i64()
+        row[k + 2] = flags.to_i64()
+    }
+    side(row)
+}
+
+priv fn leaf(g: Battle, seat: u64) -> f32 {
+    if g.winner == seat { return 1000.0 }
+    if g.winner != 2 { return -1000.0 }
+    let p = position_value(g.players[seat])
+    let q = position_value(g.players[1 - seat])
+    let v = p.score - q.score
+    if threatens(q, p) { v -= 25.0 }
+    if threatens(p, q) { v += 25.0 }
+    v
+}
+
+// Project the decision owner's information before assigning any random cards.
+// Continuations and references are part of the position. Omitting the effect
+// stack would let an answer to this choice reach an unrelated instruction.
+priv fn projected_hand(h: CardState, shown: bool) -> CardState {
+    let visible = CardState { entity: h.entity, cost: h.public_cost, public_cost: h.public_cost,
+        copy_kind: h.copy_kind, copy_group: h.copy_group, anonymous_width: h.anonymous_width, known_copy: h.known_copy,
+        folded: h.folded, folded_timed: h.folded_timed, known_more: h.known_more,
+        deck_step: h.deck_step, copy_filter: h.copy_filter, copy_history: h.copy_history, copy_link: h.copy_link,
+        known_less: h.known_less, timed_more: h.timed_more, timed_less: h.timed_less, tutor_source: h.tutor_source,
+        baseline: h.known_more.to_i16() - h.known_less.to_i16() + h.folded }
+    if h.timed_more + h.timed_less != 0 || h.folded_timed != 0 || (shown && h.reset_at != 0) {
+        visible.reset_at = h.reset_at
+    }
+    if shown || (h.copy_kind != 0 && h.copy_group == 0) {
+        visible.public_boost = h.public_boost
+    }
+    if shown || h.copy_kind != 0 { visible.public_evo = h.public_evo }
+    if shown {
+        visible.origin = if h.origin == 5 { 4 } else if h.origin == 6 { 0 } else { h.origin }
+        visible.fusion = h.fusion
+        visible.fused_at = h.fused_at
+        visible.atk = h.public_atk
+        visible.hp = h.public_hp
+        visible.flags = h.public_flags
+        visible.ability = h.public_ability
+        visible.public_ability = h.public_ability
+        visible.random_public = h.random_public
+        visible.public_atk = h.public_atk
+        visible.public_hp = h.public_hp
+        visible.public_flags = h.public_flags
+        visible.display = h.display
+    } else {
+        visible.origin = if h.origin == 4 || h.origin == 5 { 4 } else { 0 }
+    }
+    visible
+}
+
+priv fn install_sample(mut p: Player, i: u64, word: u64) {
+    let h = p.held[i]
+    p.hand[i] = add_stats_to_card(word, h.atk.to_i64(), h.hp.to_i64())
+    if h.folded != 0 || h.folded_timed != 0 { p.held[i].cost += h.folded + h.folded_timed }
+    let rate = spellboost_rate(word >> 32)
+    p.spells[i] = if (p.shown[i]!=0) || rate != 0 { h.public_boost } else { 0 }
+    p.boosts[i] = h.public_evo
+    refresh_price(mut p, i)
+    if hand_listener(word >> 32) { p.hand_watch += 1 }
+}
+
+priv fn restore_boost_stats(mut p: Player, slot: u64, count: u64) {
+    if count == 0 { return }
+    let id = p.hand[slot] >> 32
+    let info = definition(id)
+    if info.category != CARD_FOLLOWER { return }
+    let r = info.reactions.to_u64()
+    let add_atk: i64 = 0
+    let add_hp: i64 = 0
+    while r != 0 {
+        let rx = REACTIONS[r]
+        if rx.zone == ZONE_HAND && rx.event == EV_SPELLBOOSTED && rx.relation == 1 &&
+            rx.owner == 1 && rx.turn == 3 && rx.condition == 0 && rx.filter == 0 &&
+            rx.once == 0 && rx.period == 0 && rx.limit == 0 {
+            let pc = rx.body.to_u64()
+            while pc != 0 {
+                let op = PROGRAM[pc]
+                if op.kind == OP_BUFF_HAND_CARD && op.target == T_SELF && op.condition == 0 &&
+                    op.duration == 0 && op.amount_expr == 0 && op.extra_expr == 0 {
+                    add_atk += count.to_i64() * op.amount.to_i64()
+                    add_hp += count.to_i64() * op.extra.to_i64()
+                }
+                pc = if op.more != 0 { pc + 1 } else { 0 }
+            }
+        }
+        r = if rx.more != 0 { r + 1 } else { 0 }
+    }
+    if add_atk != 0 || add_hp != 0 {
+        p.held[slot].atk += add_atk.to_i16()
+        p.held[slot].hp += add_hp.to_i16()
+        p.hand[slot] = add_stats_to_card(p.hand[slot], add_atk, add_hp)
+    }
+}
+
+priv fn public_notice(g: Battle, e: Notice, opp: u64) -> Notice {
+    let n = e
+    if area(n.source) == REF_HAND && owner_of(n.source) == opp {
+        let j = hand_slot(g, n.source)
+        if j < 9 && (g.players[opp].shown[j]==0) {
+            n.cid = 0
+            n.kw = 0
+            n.cost = 0
+            n.category = 0
+        }
+    }
+    n
+}
+
+priv fn project_resolution(root: Battle, mut g: Battle, opp: u64) {
+    g.request = root.request
+    g.strike = root.strike
+    g.deferred = root.deferred.clone()
+    g.played = root.played
+    g.flow = root.flow.clone()
+    for i in g.flow.read..g.flow.written {
+        g.flow.emitted[i & 63] = public_notice(root, g.flow.emitted[i & 63], opp)
+    }
+    for i in 0..g.flow.dispatch { g.flow.events[i] = public_notice(root, g.flow.events[i], opp) }
+    for i in 0..g.flow.stored { g.flow.waiting[i] = public_notice(root, g.flow.waiting[i], opp) }
+    // A future private hand listener must be sampled from the redraw. Its
+    // original card id or body cannot be an input to a planning decision.
+    for i in 0..g.flow.top {
+        let f = g.flow.stack[i]
+        if area(f.source) == REF_HAND && owner_of(f.source) == opp {
+            let j = hand_slot(root, f.source)
+            if j < 9 && (root.players[opp].shown[j]==0) {
+                g.flow.stack[i] = Frame { tag: JOB_SETTLE }
+                if f.tag == JOB_PROGRAM && g.flow.running != 0 { g.flow.running -= 1 }
+            }
+        }
+        if area(f.event) == REF_HAND && owner_of(f.event) == opp {
+            let j = hand_slot(root, f.event)
+            if j < 9 && (root.players[opp].shown[j]==0) {
+                g.flow.stack[i].event_id = 0
+                g.flow.stack[i].event_cost = 0
+            }
+        }
+    }
+    for i in 0..g.flow.bound {
+        let b = g.flow.bindings[i]
+        if area(b.subject) == REF_HAND && owner_of(b.subject) == opp {
+            let j = hand_slot(root, b.subject)
+            if j < 9 && (root.players[opp].shown[j]==0) {
+                g.flow.bindings[i] = Binding { key: b.key, kind: b.kind, scope: b.scope, subject: b.subject }
+            }
+        }
+    }
+}
+
+priv fn projection(root: Battle) -> Battle { projection_for(root, decide(root)) }
+
+priv fn projection_for(root: Battle, me: u64) -> Battle {
+    assert me < 2
+    let opp = 1 - me
+    let g = Battle { players: [Player {}, Player {}], first: root.first, alternate_start: root.alternate_start,
+        turn: root.turn, entities: root.entities, deck: [0; 80], phase: root.phase, winner: root.winner }
+    if root.request.count != 0 {
+        if root.request.seat.to_u64() == me { project_resolution(root, mut g, opp) }
+        else {
+            // A non-decider can see a pending choice and the acting seat.
+            // Its menu, selected cards and continuation are private.
+            g.request = Request { kind: 0, count: 1, seat: root.request.seat }
+            g.strike = root.strike
+        }
+    }
+    g.spell_power = root.spell_power
+    copy_player_search(root.players[me], mut g.players[me])
+    if g.players[me].copy_pool.used != 0 { g.players[me].copy_pool = CopyPool {} }
+    let p: view Player = root.players[opp]
+    let visible = Player { class_id: p.class_id, hp: p.hp, max_hp: p.max_hp, barrier: p.barrier, damage_bonus: p.damage_bonus,
+        damage_reduction: p.damage_reduction, hurt: p.hurt, prevented: p.prevented, protected_until: p.protected_until,
+        won_empty: p.won_empty, cards: p.cards, count: p.count, left: p.left, mana: p.mana, maximum: p.maximum, ep: p.ep, sep: p.sep,
+        evolved: p.evolved, bonus: p.bonus, pending: p.pending, paid: p.paid, turns: p.turns, uses: p.uses, super_used: p.super_used,
+        board: p.board, perm: p.perm, listeners: p.listeners, leader: p.leader, nleader: p.nleader, emblems: p.emblems,
+        activities: p.activities, attacks: p.attacks, destroyed: p.destroyed, played: p.played, bonus_shadows: p.bonus_shadows,
+        used_shadows: p.used_shadows, evolved_count: p.evolved_count, face: p.face, last_face: p.last_face, face_count: p.face_count,
+        previous_face: p.previous_face, rally: p.rally, uncertain_lo: p.uncertain_lo, uncertain_hi: p.uncertain_hi }
+    // Redact private provenance on opposing board units so perspective switches
+    // during rollouts or replies never leak concealed transforms or token origins.
+    for i in 0..visible.count {
+        if (visible.board[i].concealed!=0) {
+            if visible.board[i].id < 90000000 { visible.board[i].generated = 0 }
+            visible.board[i].concealed = 0
+            visible.perm[i].transformed = 0
+        }
+        visible.board[i].source_token = 0
+    }
+    copy_history_search(p.history, mut visible.history, p.activities)
+    if p.copy_pool.used != 0 { visible.copy_pool = copy_groups(p, 0) }
+    visible.history.exile = [0; 16]
+    let ngy = std.num.min(p.history.gy, 256)
+    for j in 0..ngy {
+        let item = p.history.cemetery[j]
+        let why = item.flags & 15
+        if why == 8 || why == 9 {
+            visible.history.cemetery[j] = LedgerEntry { flags: why, entity: item.entity, source: item.source }
+            if p.history.gy <= 32 || j + 32 >= p.history.gy {
+                visible.history.graves[j & 31] = why.to_u32() << 16
+            }
+        } else {
+            let concealed = (item.kind & 1) != 0
+            let new_kind: u8 = if concealed { 0 } else { item.kind & 2 }
+            let info = item.flags.to_u64()
+            if concealed && (info & 16) == 0 { info = info & 223 }
+            if item.token != 0 {
+                let tc = BOOK[item.token.to_u64()]
+                if tc.collectible != 0 { info = info & 239 }
+                if (tc.packed >> 32) >= 90000000 { info = info | 16 | 32 }
+            }
+            visible.history.cemetery[j].flags = byte(info)
+            visible.history.cemetery[j].kind = new_kind
+            if p.history.gy <= 32 || j + 32 >= p.history.gy {
+                let g_tok = visible.history.graves[j & 31].to_u64() & 65535
+                visible.history.graves[j & 31] = (g_tok | (info << 16) | (new_kind.to_u64() << 24)).to_u32()
+            }
+        }
+    }
+    let ndead = std.num.min(p.history.dead, 256)
+    for j in 0..ndead {
+        let item = visible.history.casualties[j]
+        let info = item.flags.to_u64()
+        let concealed = (info & 64) != 0
+        info = info & 63
+        if concealed && (info & 16) == 0 { info = info & 31 }
+        if item.token != 0 && (BOOK[item.token.to_u64()].packed >> 32) >= 90000000 {
+            info = info | 16 | 32
+        }
+        visible.history.casualties[j].flags = byte(info)
+        if p.history.dead <= 8 || j + 8 >= p.history.dead {
+            let d_old = visible.history.deaths[j & 7].to_u64()
+            visible.history.deaths[j & 7] = ((d_old & 0xff00ffff) | (info << 16)).to_u32()
+        }
+    }
+    let nlost = std.num.min(p.history.lost, 64)
+    for j in 0..nlost {
+        let item = visible.history.shrines[j]
+        let info = item.flags.to_u64()
+        let concealed = (info & 128) != 0
+        info = info & 127
+        if item.token != 0 {
+            let cid = BOOK[item.token.to_u64()].packed >> 32
+            if cid < 90000000 { info = info & 95 }
+            else { info = info | 32 | 64 }
+        }
+        if concealed && (info & 32) == 0 { info = info & 63 }
+        visible.history.shrines[j].flags = byte(info)
+    }
+    let order = public_order(p)
+    for i in 0..p.cards {
+        let j = order[i].to_u64()
+        visible.shown[i] = p.shown[j]
+        visible.held[i] = hand_evidence(p, j)
+        if visible.held[i].copy_kind != 0 { visible.has_copies = 1 }
+        if (p.shown[j]!=0) {
+            let card = definition(p.hand[j] >> 32).packed
+            install_sample(mut visible, i, card)
+            let orig = p.held[j].origin
+            let is_tok = (card >> 32) >= 90000000
+            visible.created[i] = bit8(if orig == 6 { is_tok }
+                else if orig == 8 { false }
+                else if orig == 1 || orig == 3 || orig == 4 || orig == 5 || orig == 7 { true }
+                else { (p.created[j]!=0) || is_tok })
+        }
+    }
+    g.players[opp] = visible.clone()
+    g.grants = root.grants.clone()
+    g.materials = root.materials.clone()
+    for j in 0..g.materials.size {
+        let m = g.materials.rows[j]
+        if m.seat.to_u64() == opp && (m.known==0) {
+            g.materials.rows[j].token = 0
+            g.materials.rows[j].inherited = 0
+        }
+    }
+    // The viewer knows a multiset of entries, including effects carried
+    // through the deck. Sort by every decision-relevant field before drawing.
+    canonical_pile(root, mut g, me)
+    g
+}
+
+priv fn price_key(d: DeckPrice, boost: u8) -> u64 {
+    fields(biased(d.baseline), d.below_zero.to_u64(), d.reset_at.to_u64(), d.modified.to_u64() | (boost.to_u64() << 8))
+}
+
+priv fn canonical_pile(root: Battle, mut g: Battle, s: u64) {
+    let p: view Player = root.players[s]
+    g.players[s].spill = [0; 88]
+    g.players[s].deck_prices = [DeckPrice {}; 128]
+    g.players[s].boosts_deck = [0; 128]
+    for i in 0..p.left {
+        let word = deck_at(root, s, i)
+        let key = price_key(p.deck_prices[i], p.boosts_deck[i])
+        let k = i
+        while k > 0 {
+            let prev = deck_at(g, s, k - 1)
+            if prev < word || (prev == word && price_key(g.players[s].deck_prices[k - 1], g.players[s].boosts_deck[k - 1]) <= key) { break }
+            deck_set(mut g, s, k, prev)
+            g.players[s].deck_prices[k] = g.players[s].deck_prices[k - 1]
+            g.players[s].boosts_deck[k] = g.players[s].boosts_deck[k - 1]
+            k -= 1
+        }
+        deck_set(mut g, s, k, word)
+        g.players[s].boosts_deck[k] = p.boosts_deck[i]
+        g.players[s].deck_prices[k] = p.deck_prices[i]
+    }
+}
+
+priv fn permute_pile(mut g: Battle, s: u64, mut rng: SearchRng) {
+    let n = g.players[s].left
+    while n > 1 {
+        let j = rng.below(n.to_u32())
+        n -= 1
+        let swap = deck_at(g, s, j)
+        let word = deck_at(g, s, n)
+        let price = g.players[s].deck_prices[j]
+        let boost = g.players[s].boosts_deck[j]
+        deck_set(mut g, s, j, word)
+        deck_set(mut g, s, n, swap)
+        g.players[s].deck_prices[j] = g.players[s].deck_prices[n]
+        g.players[s].boosts_deck[j] = g.players[s].boosts_deck[n]
+        g.players[s].deck_prices[n] = price
+        g.players[s].boosts_deck[n] = boost
+    }
+}
+
+// --- Packed Belief Wire Format ---
+// belief_u64[0] = mode:
+//   0 = DefaultClassPool (public; empty remainder)
+//   1 = CustomPool (public): [n_classes, (class_id, n_cards, card_id...)...]
+//   2 = ArchPosterior (public): [n_classes, (class_id, alpha_f64_idx, n_allowed, allowed_id...,
+//         n_entries, (log_prior_f64_idx, n_cards, (card_id, copies)..., n_filler, (card_id, weight_f64_idx)...)...)...]
+//   3 = Oracle (diagnostic only; rejected by public entry points)
+//   4 = Cheat (diagnostic only; rejected by public entry points)
+priv const BELIEF_DEFAULT: u64 = 0
+priv const BELIEF_POOL: u64 = 1
+priv const BELIEF_ARCH: u64 = 2
+priv const BELIEF_ORACLE: u64 = 3
+priv const BELIEF_CHEAT: u64 = 4
+
+priv struct ClassBelief {
+    has_pool: bool = false
+    pool: Vec<u16> = []
+    has_arch: bool = false
+    arch: PriorLibrary = PriorLibrary { entries: [], alpha: 0.05, pool: [] }
+    has_allowed: bool = false
+    allowed: Vec<u16> = []
+}
+
+priv struct ParsedBelief {
+    mode: u64 = 0
+    classes: Vec<ClassBelief> = []
+}
+
+priv fn parse_belief(words: [u64], floats: [f64], allow_privileged: bool) -> Option<ParsedBelief> {
+    let classes: Vec<ClassBelief> = []
+    for _ in 0..8 { classes.push(ClassBelief {}) }
+    if words.is_empty() { return .Some(ParsedBelief { mode: BELIEF_DEFAULT, classes }) }
+    let mode = words[0]
+    if mode == BELIEF_DEFAULT {
+        return if words.len() == 1 { .Some(ParsedBelief { mode, classes }) } else { .None }
+    }
+    if mode == BELIEF_ORACLE || mode == BELIEF_CHEAT {
+        if !allow_privileged || words.len() != 1 { return .None }
+        return .Some(ParsedBelief { mode, classes })
+    }
+    if mode == BELIEF_POOL {
+        if words.len() < 2 { return .None }
+        let nc = words[1]
+        let pos: u64 = 2
+        for _ in 0..nc {
+            if pos + 2 > words.len() { return .None }
+            let cid = words[pos]
+            let n = words[pos + 1]
+            pos += 2
+            if cid > 7 || pos + n > words.len() || n > 12288 { return .None }
+            let cards: Vec<u16> = []
+            for j in 0..n {
+                let tok = book_index(words[pos + j])
+                if tok == 0 { return .None }
+                cards.push(tok.to_u16())
+            }
+            pos += n
+            classes[cid].has_pool = true
+            classes[cid].pool = cards
+        }
+        if pos != words.len() { return .None }
+        return .Some(ParsedBelief { mode, classes })
+    }
+    if mode == BELIEF_ARCH {
+        if words.len() < 2 { return .None }
+        let nc = words[1]
+        let pos: u64 = 2
+        let fpos: u64 = 0
+        for _ in 0..nc {
+            if pos + 3 > words.len() || fpos >= floats.len() { return .None }
+            let cid = words[pos]
+            let n_entries = words[pos + 1]
+            let n_allowed = words[pos + 2]
+            pos += 3
+            let alpha = floats[fpos]
+            fpos += 1
+            if cid > 7 || !std.f64.is_finite(alpha) || alpha < 0.0 || pos + n_allowed > words.len() { return .None }
+            let allowed: Vec<u16> = []
+            for j in 0..n_allowed {
+                let tok = book_index(words[pos + j])
+                if tok == 0 { return .None }
+                let info = BOOK[tok]
+                if info.collectible == 0 || (info.leader != 0 && info.leader.to_u64() != cid) { return .None }
+                allowed.push(tok.to_u16())
+            }
+            pos += n_allowed
+            let entries: Vec<PriorEntry> = []
+            for _ in 0..n_entries {
+                if pos + 2 > words.len() || fpos >= floats.len() { return .None }
+                let n_cards = words[pos]
+                let n_filler = words[pos + 1]
+                pos += 2
+                if pos + n_cards + n_filler > words.len() || fpos + 1 + n_filler > floats.len() { return .None }
+                let log_prior = floats[fpos]
+                fpos += 1
+                if !std.f64.is_finite(log_prior) { return .None }
+                let counts: [u32; 4096] = [0; 4096]
+                let seen_keys: Vec<u64> = []
+                for j in 0..n_cards {
+                    let tok = book_index(words[pos + j])
+                    if tok == 0 { return .None }
+                    if counts[tok] == 0 { seen_keys.push(((BOOK[tok].packed >> 32) << 16) | tok) }
+                    counts[tok] += 1
+                }
+                pos += n_cards
+                seen_keys.sort()
+                let cards: Vec<PriorCount> = []
+                for key in seen_keys {
+                    let t = key & 65535
+                    cards.push(PriorCount { token: t.to_u16(), copies: counts[t] })
+                }
+                let filler: Vec<PriorWeight> = []
+                for j in 0..n_filler {
+                    let tok = book_index(words[pos + j])
+                    let wt = floats[fpos + j]
+                    if tok == 0 || !std.f64.is_finite(wt) || wt < 0.0 { return .None }
+                    filler.push(PriorWeight { token: tok.to_u16(), weight: wt })
+                }
+                pos += n_filler
+                fpos += n_filler
+                entries.push(PriorEntry { cards, log_prior, filler })
+            }
+            let .Some(lib) = make_library(move entries, alpha) else { return .None }
+            classes[cid].has_arch = true
+            classes[cid].arch = lib
+            if n_allowed > 0 {
+                classes[cid].has_allowed = true
+                classes[cid].allowed = allowed
+            }
+        }
+        if pos != words.len() || fpos != floats.len() { return .None }
+        return .Some(ParsedBelief { mode, classes })
+    }
+    .None
+}
+
+// Interleave known & hidden subsequences inside uncertain_lo..uncertain_hi
+// without consulting real hand slots. Fused known cards are randomly placed
+// among known cards first, matching Rust redraw.rs:sample_hand_positions.
+priv fn sample_hand_positions(mut p: Player, mut rng: SearchRng) -> bool {
+    let lo = p.uncertain_lo
+    let hi = p.uncertain_hi
+    if hi == 0 || hi <= lo + 1 { return true }
+    if lo > hi || hi > p.cards { return false }
+    let span = hi - lo
+    let known: [u64; 9] = [0; 9]
+    let hidden: [u64; 9] = [0; 9]
+    let nk: u64 = 0
+    let nh: u64 = 0
+    for i in lo..hi {
+        if (p.shown[i]!=0) {
+            known[nk] = i
+            nk += 1
+        } else {
+            hidden[nh] = i
+            nh += 1
+        }
+    }
+    // Fused known slots carry no position relative to earlier known slots.
+    let first_fused: u64 = 0
+    while first_fused < nk && p.held[known[first_fused]].fusion == 0 { first_fused += 1 }
+    for i in first_fused..nk {
+        let j = rng.below((i + 1).to_u32())
+        let tmp = known[i]
+        let k = i
+        while k > j {
+            known[k] = known[k - 1]
+            k -= 1
+        }
+        known[j] = tmp
+    }
+    let old_hand = p.hand
+    let old_held = p.held
+    let old_shown = p.shown
+    let old_created = p.created
+    let old_spells = p.spells
+    let old_boosts = p.boosts
+    let ki: u64 = 0
+    let hi_idx: u64 = 0
+    for pos in 0..span {
+        let rem_k = nk - ki
+        let rem_h = nh - hi_idx
+        let src: u64 = 0
+        if rng.below((rem_k + rem_h).to_u32()) < rem_k {
+            src = known[ki]
+            ki += 1
+        } else {
+            src = hidden[hi_idx]
+            hi_idx += 1
+        }
+        let dst = lo + pos
+        p.hand[dst] = old_hand[src]
+        p.held[dst] = old_held[src]
+        p.shown[dst] = old_shown[src]
+        p.created[dst] = old_created[src]
+        p.spells[dst] = old_spells[src]
+        p.boosts[dst] = old_boosts[src]
+    }
+    true
+}
+
+// Relocate an anonymous private transform across unassigned hidden slots,
+// preserving slot entity IDs (matches Rust redraw.rs:place_anonymous_transform).
+priv fn place_anonymous_transform(mut p: Player, mut rng: SearchRng) {
+    let idx: u64 = 9
+    for i in 0..p.cards {
+        if (p.shown[i]==0) && p.held[i].anonymous_width != 0 {
+            idx = i
+            break
+        }
+    }
+    if idx == 9 { return }
+    let width = p.held[idx].anonymous_width.to_u64()
+    let avail: [u64; 9] = [0; 9]
+    let na: u64 = 0
+    let seen_hidden: u64 = 0
+    for j in 0..p.cards {
+        if (p.shown[j]!=0) { continue }
+        if seen_hidden >= width { break }
+        seen_hidden += 1
+        let h = p.held[j]
+        if j == idx || (h.copy_kind == 0 && h.known_copy == 0 && h.copy_history == 0 &&
+            h.public_cost == 0 && h.deck_step == 0) {
+            avail[na] = j
+            na += 1
+        }
+    }
+    if na <= 1 { return }
+    let target = avail[rng.below(na.to_u32())]
+    if target == idx { return }
+    let ea = p.held[idx].entity
+    let eb = p.held[target].entity
+    let tmp = p.held[idx]
+    p.held[idx] = p.held[target]
+    p.held[target] = tmp
+    p.held[idx].entity = ea
+    p.held[target].entity = eb
+}
+
+// Joint public evidence satisfaction: bipartite augmenting-path matching
+// over public tutors (with distinct-name groups) and hidden fusion materials.
+@derive(Copy)
+priv struct EvidenceReq {
+    slot: u64 = 0
+    kind: u8 = 0      // 1 = material filter, 2 = tutor
+    filter: u16 = 0   // material filter index
+    tutor_idx: u8 = 0 // index in opp.history.tutors
+    group: u8 = 0     // non-zero distinct-name group
+}
+
+priv fn req_accepts(h: History, r: EvidenceReq, tok: u16) -> bool {
+    if tok == 0 || tok.to_u64() >= BOOK.len() { return false }
+    let word = BOOK[tok.to_u64()].packed
+    if r.kind == 1 {
+        return r.filter == 0 || match_entry(r.filter, word)
+    }
+    tutor_match(h.tutors[r.tutor_idx.to_u64()], word)
+}
+
+priv fn fit_place(
+    need: u64,
+    h: History,
+    original: [u16],
+    reqs: [EvidenceReq],
+    mut slots: [u16],
+    mut visited: [bool],
+) -> bool {
+    let req = reqs[need]
+    for i in 0..original.len() {
+        if visited[i] || !req_accepts(h, req, original[i]) { continue }
+        if req.group != 0 {
+            let name = BOOK[original[i].to_u64()].name
+            let clash = for j in 0..original.len() {
+                if slots[j] != 0 {
+                    let k = slots[j].to_u64() - 1
+                    if reqs[k].group == req.group && BOOK[original[j].to_u64()].name == name {
+                        break true
+                    }
+                }
+            } else { false }
+            if clash { continue }
+        }
+        visited[i] = true
+        let prev = slots[i]
+        slots[i] = (need + 1).to_u16()
+        if prev == 0 || fit_place(prev.to_u64() - 1, h, original, reqs, mut slots, mut visited) {
+            return true
+        }
+        slots[i] = prev
+    }
+    false
+}
+
+priv fn fit_public_evidence(
+    h: History,
+    class_id: u64,
+    has_allowed: bool,
+    allowed: [u16],
+    mut pool: [u16],
+    reqs: [EvidenceReq],
+    mut rng: SearchRng,
+) {
+    if reqs.is_empty() || pool.is_empty() { return }
+    let all_ok = true
+    for k in 0..reqs.len() {
+        let r = reqs[k]
+        if r.slot >= pool.len() || !req_accepts(h, r, pool[r.slot]) {
+            all_ok = false
+            break
+        }
+        if r.group != 0 {
+            let name = BOOK[pool[r.slot].to_u64()].name
+            for p in 0..k {
+                if reqs[p].group == r.group && BOOK[pool[reqs[p].slot].to_u64()].name == name {
+                    all_ok = false
+                    break
+                }
+            }
+            if !all_ok { break }
+        }
+    }
+    if all_ok { return }
+    let m = pool.len()
+    let original: Vec<u16> = Vec.with_capacity(m)
+    for i in 0..m { original.push(pool[i]) }
+    let slots: Vec<u16> = Vec.with_capacity(m)
+    let reserved: Vec<bool> = Vec.with_capacity(m)
+    for _ in 0..m {
+        slots.push(0)
+        reserved.push(false)
+    }
+    let missing: Vec<u64> = []
+    for k in 0..reqs.len() {
+        if reqs[k].slot < m { reserved[reqs[k].slot] = true }
+        let visited: Vec<bool> = Vec.with_capacity(m)
+        for _ in 0..m { visited.push(false) }
+        if !fit_place(k, h, original, reqs, mut slots, mut visited) {
+            missing.push(k)
+        }
+    }
+    if !missing.is_empty() {
+        let spent: [u8; 4096] = [0; 4096]
+        for j in 0..h.reveals.to_u64() { prior_charge(h.revealed[j], mut spent) }
+        for i in 0..m {
+            if slots[i] != 0 { prior_charge(original[i], mut spent) }
+        }
+        let filled_k: Vec<u64> = []
+        let filled_tok: Vec<u16> = []
+        for mi in 0..missing.len() {
+            let k = missing[mi]
+            let r = reqs[k]
+            let choices: Vec<u16> = []
+            if has_allowed {
+                for t in allowed {
+                    if req_accepts(h, r, t) { choices.push(t) }
+                }
+            } else {
+                let any_collectible = false
+                let any_class = false
+                for t in 1..BOOK.len() {
+                    if !req_accepts(h, r, t.to_u16()) { continue }
+                    let info = BOOK[t]
+                    if info.collectible != 0 {
+                        any_collectible = true
+                        if info.leader == 0 || info.leader.to_u64() == class_id { any_class = true }
+                    }
+                }
+                for t in 1..BOOK.len() {
+                    if !req_accepts(h, r, t.to_u16()) { continue }
+                    let info = BOOK[t]
+                    if any_class {
+                        if info.collectible == 0 || (info.leader != 0 && info.leader.to_u64() != class_id) { continue }
+                    } else if any_collectible && info.collectible == 0 { continue }
+                    choices.push(t.to_u16())
+                }
+            }
+            let filtered: Vec<u16> = []
+            for t in choices {
+                let name = BOOK[t.to_u64()].name
+                let clash = false
+                if r.group != 0 {
+                    for j in 0..m {
+                        if slots[j] != 0 && reqs[slots[j].to_u64() - 1].group == r.group &&
+                            BOOK[original[j].to_u64()].name == name { clash = true
+                            break }
+                    }
+                    for j in 0..filled_k.len() {
+                        if reqs[filled_k[j]].group == r.group && BOOK[filled_tok[j].to_u64()].name == name {
+                            clash = true
+                            break
+                        }
+                    }
+                }
+                if !clash { filtered.push(t) }
+            }
+            let avail: Vec<u16> = []
+            for t in filtered {
+                if spent[BOOK[t.to_u64()].name.to_u64()] < 3 { avail.push(t) }
+            }
+            let pick_from = if !avail.is_empty() { avail } else if !has_allowed { filtered } else { [] }
+            if !pick_from.is_empty() {
+                let chosen = pick_from[rng.below(pick_from.len().to_u32())]
+                pool[r.slot] = chosen
+                prior_charge(chosen, mut spent)
+                filled_k.push(k)
+                filled_tok.push(chosen)
+            } else if r.slot < m {
+                reserved[r.slot] = false
+            }
+        }
+    }
+    let free: u64 = 0
+    for i in 0..m {
+        if slots[i] != 0 {
+            let k = slots[i].to_u64() - 1
+            pool[reqs[k].slot] = original[i]
+        } else {
+            while free < m && reserved[free] { free += 1 }
+            if free < m {
+                pool[free] = original[i]
+                free += 1
+            }
+        }
+    }
+}
+
+// Preview an entry through public deck changes from `from..until`, checking
+// per-step unique-name constraints `(step, name)` (Rust deck.rs:apply).
+priv fn preview_deck_slot(
+    h: History,
+    tok: u16,
+    from: u64,
+    until: u64,
+    removed: bool,
+    unique_steps: [u64],
+    unique_names: [u16],
+    mut passed_steps: Vec<u64>,
+    mut passed_names: Vec<u16>,
+) -> u64 {
+    let card = BOOK[tok.to_u64()].packed
+    let cost = (card & 127).to_i64()
+    for i in from..until {
+        let c = h.changes[i]
+        if c.kind == OP_CHANGE_DECK_COST || c.kind == OP_BUFF_DECK_CARDS {
+            if !public_deck_filter(c, definition(card >> 32).packed) { continue }
+            if c.kind == OP_CHANGE_DECK_COST {
+                cost = apply_price(cost, c.amount.to_i64(), c.mode)
+                card = card - (card & 127) + std.num.min(natural(cost), 127)
+            } else {
+                card = add_stats_to_card(card, c.amount.to_i64(), c.extra.to_i64())
+            }
+        } else if c.kind == OP_TRANSFORM_DECK_CARDS && public_deck_filter(c, card) {
+            card = BOOK[c.first.to_u64()].packed
+            cost = (card & 127).to_i64()
+        } else if c.kind == OP_BANISH_DECK_FILTERED && public_deck_filter(c, card) {
+            return 0
+        } else if c.kind == DECK_EXHAUSTED && public_deck_filter(c, card) {
+            let exception = for j in c.first.to_u64()..(c.first.to_u64() + c.count.to_u64()) {
+                if BOOK[h.return_names[j].to_u64()].name == definition(card >> 32).name {
+                    break true
+                }
+            } else { false }
+            if !exception { return 0 }
+        } else if c.kind == OP_BANISH_DECK_DUPLICATES {
+            let nm = definition(card >> 32).name
+            let dup = for ui in 0..unique_steps.len() {
+                if unique_steps[ui] == i && unique_names[ui] == nm { break true }
+            } else { false }
+            if dup { return 0 }
+            passed_steps.push(i)
+            passed_names.push(nm)
+        }
+    }
+    if removed && until < h.nchanges.to_u64() {
+        let c = h.changes[until]
+        if c.kind == OP_BANISH_DECK_FILTERED && !public_deck_filter(c, card) { return 0 }
+        if c.kind == OP_BANISH_DECK_DUPLICATES {
+            let nm = definition(card >> 32).name
+            let has = for ui in 0..unique_steps.len() {
+                if unique_steps[ui] == until && unique_names[ui] == nm { break true }
+            } else { false }
+            if !has { return 0 }
+        }
+    }
+    card
+}
+
+priv fn req_accepts_word(h: History, r: EvidenceReq, word: u64) -> bool {
+    if word == 0 { return false }
+    if r.kind == 1 {
+        return r.filter == 0 || match_entry(r.filter, word)
+    }
+    tutor_match(h.tutors[r.tutor_idx.to_u64()], word)
+}
+
+// Replay publicly announced deck changes (replacements, insertions, deck
+// cost/stat mods, transforms, filtered banishes, unique-name purges, reveals)
+// on the sampled pool without ever reading the real hidden deck (Rust deck.rs).
+priv fn replay_public_deck_changes(
+    p: Player,
+    hidden_deck: [u64],
+    deck_at: u64,
+    total_count: u64,
+    priv_banish: u64,
+    reqs: [EvidenceReq],
+    has_allowed: bool,
+    allowed: [u16],
+    mut pool: [u16],
+    n_pool: u64,
+    mut words_out: [u64],
+    mut prices_out: [DeckPrice],
+    mut deal_initial: Vec<u16>,
+    mut deal_unused: Vec<u16>,
+    mut rng: SearchRng,
+) {
+    let h: view History = p.history
+    let nops = h.nchanges.to_u64()
+    for i in 0..total_count {
+        words_out[i] = BOOK[pool[i].to_u64()].packed
+    }
+    if nops == 0 { return }
+    let slot_idx: Vec<u64> = []
+    let slot_from: Vec<u64> = []
+    let slot_until: Vec<u64> = []
+    let slot_removed: Vec<bool> = []
+    let slot_ins: Vec<u16> = []
+    for k in 0..hidden_deck.len() {
+        let step = p.held[hidden_deck[k]].deck_step.to_u64()
+        if step > 0 && step <= nops {
+            slot_idx.push(k)
+            slot_from.push(0)
+            slot_until.push(step)
+            slot_removed.push(false)
+            slot_ins.push(0)
+        }
+    }
+    for j in 0..p.left {
+        slot_idx.push(deck_at + j)
+        slot_from.push(0)
+        slot_until.push(nops)
+        slot_removed.push(false)
+        slot_ins.push(0)
+    }
+    let bi = total_count - priv_banish
+    for end in 0..nops {
+        let c = h.changes[end]
+        if c.kind == OP_BANISH_DECK_DUPLICATES || c.kind == OP_BANISH_DECK_FILTERED {
+            let take = std.num.min(c.count.to_u64(), total_count - bi)
+            for _ in 0..take {
+                slot_idx.push(bi)
+                slot_from.push(0)
+                slot_until.push(end)
+                slot_removed.push(true)
+                slot_ins.push(0)
+                bi += 1
+            }
+        }
+    }
+
+    // Identify tutor slots that cannot be satisfied by any class/allowed collectible.
+    let forced: Vec<u64> = []
+    for ri in 0..reqs.len() {
+        let r = reqs[ri]
+        if r.kind != 2 { continue }
+        let possible = false
+        if has_allowed {
+            for t in allowed {
+                let info = BOOK[t.to_u64()]
+                if info.collectible != 0 && (info.leader == 0 || info.leader.to_u64() == p.class_id) &&
+                    tutor_match(h.tutors[r.tutor_idx.to_u64()], info.packed) {
+                    possible = true
+                    break
+                }
+            }
+        } else {
+            for t in 1..BOOK.len() {
+                let info = BOOK[t]
+                if info.collectible != 0 && (info.leader == 0 || info.leader.to_u64() == p.class_id) &&
+                    tutor_match(h.tutors[r.tutor_idx.to_u64()], info.packed) {
+                    possible = true
+                    break
+                }
+            }
+        }
+        if !possible { forced.push(r.slot) }
+    }
+
+    // Rewind whole-deck replacements and unspent insertions.
+    let known_steps: Vec<u64> = []
+    let known_names: Vec<u16> = []
+    let op_i = nops
+    while op_i > 0 {
+        op_i -= 1
+        let c = h.changes[op_i]
+        if c.kind == OP_REPLACE_DECK {
+            for s in 0..slot_idx.len() {
+                if slot_from[s] == 0 && slot_until[s] > op_i { slot_from[s] = op_i + 1 }
+            }
+        } else if c.kind == OP_ADD_CARD_TO_DECK && c.amount == 0 {
+            let avail: Vec<u64> = []
+            for s in 0..slot_idx.len() {
+                if slot_from[s] == 0 && slot_until[s] > op_i { avail.push(s) }
+            }
+            if avail.is_empty() { continue }
+            let missing = rng.below((c.count.to_u64() + 1).to_u32()) >= avail.len()
+            if c.mode == 0 && c.first == 0 {
+                if !missing {
+                    let pick = avail[rng.below(avail.len().to_u32())]
+                    slot_from[pick] = op_i + 1
+                }
+                continue
+            }
+            let cands: Vec<u16> = []
+            if c.mode == 0 {
+                if c.first != 0 { cands.push(c.first) }
+            } else if c.mode == 2 {
+                for j in c.first.to_u64()..(c.first.to_u64() + c.extra.to_u64()) {
+                    if h.return_names[j] != 0 { cands.push(h.return_names[j]) }
+                }
+            } else if c.mode == 1 {
+                for j in 0..std.num.min(c.first.to_u64(), 256) {
+                    let t = h.casualties[j].token
+                    if t != 0 && match_entry(c.filter, BOOK[t.to_u64()].packed) { cands.push(t) }
+                }
+            }
+            let valid_s: Vec<u64> = []
+            let valid_tok: Vec<u16> = []
+            let any_forced = false
+            for ai in 0..avail.len() {
+                let s = avail[ai]
+                let idx = slot_idx[s]
+                let is_forced = for f in forced { if f == idx { break true } } else { false }
+                for ci in 0..cands.len() {
+                    let tok = cands[ci]
+                    let ps: Vec<u64> = []
+                    let pn: Vec<u16> = []
+                    let applied = preview_deck_slot(h, tok, op_i + 1, slot_until[s], slot_removed[s],
+                        known_steps, known_names, mut ps, mut pn)
+                    if applied == 0 { continue }
+                    let req_ok = for ri in 0..reqs.len() {
+                        if reqs[ri].slot == idx && !req_accepts_word(h, reqs[ri], applied) {
+                            break false
+                        }
+                    } else { true }
+                    if !req_ok { continue }
+                    valid_s.push(s)
+                    valid_tok.push(tok)
+                    if is_forced { any_forced = true }
+                }
+            }
+            if any_forced {
+                let fs: Vec<u64> = []
+                let ft: Vec<u16> = []
+                for vi in 0..valid_s.len() {
+                    let idx = slot_idx[valid_s[vi]]
+                    let is_f = for f in forced { if f == idx { break true } } else { false }
+                    if is_f {
+                        fs.push(valid_s[vi])
+                        ft.push(valid_tok[vi])
+                    }
+                }
+                valid_s = fs
+                valid_tok = ft
+            } else if missing {
+                continue
+            }
+            if !valid_s.is_empty() {
+                let pick = rng.below(valid_s.len().to_u32())
+                let s = valid_s[pick]
+                let tok = valid_tok[pick]
+                slot_from[s] = op_i + 1
+                slot_ins[s] = tok
+                let add_s: Vec<u64> = []
+                let add_n: Vec<u16> = []
+                let _w = preview_deck_slot(h, tok, op_i + 1, slot_until[s], slot_removed[s],
+                    known_steps, known_names, mut add_s, mut add_n)
+                for pi in 0..add_s.len() {
+                    known_steps.push(add_s[pi])
+                    known_names.push(add_n[pi])
+                }
+            }
+        }
+    }
+
+    // Build non-reserved originals pool and NameCapacity after reveals + fixed slots.
+    let reserved: Vec<bool> = Vec.with_capacity(total_count)
+    for _ in 0..total_count { reserved.push(true) }
+    for s in 0..slot_idx.len() {
+        if slot_idx[s] < total_count { reserved[slot_idx[s]] = false }
+    }
+    let spent: [u8; 4096] = [0; 4096]
+    for j in 0..h.reveals.to_u64() { prior_charge(h.revealed[j], mut spent) }
+    let originals: Vec<u16> = []
+    for k in 0..n_pool {
+        if k < total_count && reserved[k] {
+            prior_charge(pool[k], mut spent)
+        } else {
+            originals.push(pool[k])
+        }
+    }
+
+    // Prepare replacement pools per OP_REPLACE_DECK.
+    let rep_pools: Vec<Vec<u16>> = []
+    for i in 0..nops {
+        let rpool: Vec<u16> = []
+        let c = h.changes[i]
+        if c.kind == OP_REPLACE_DECK {
+            for j in c.first.to_u64()..(c.first.to_u64() + c.count.to_u64()) {
+                rpool.push(VALUES[j])
+            }
+            prior_shuffle(mut rpool, mut rng)
+        }
+        rep_pools.push(rpool)
+    }
+
+    // Process DECK_REVEAL entries before sampling slots (Rust deck.rs:247-263).
+    let unique_steps: Vec<u64> = []
+    let unique_names: Vec<u16> = []
+    for op in 0..nops {
+        let c = h.changes[op]
+        if c.kind != DECK_REVEAL { continue }
+        let tok = c.first
+        if tok == 0 || tok.to_u64() >= BOOK.len() { continue }
+        let through = std.num.min(c.count.to_u64(), nops)
+        let i = through
+        while i > 0 {
+            i -= 1
+            let prev = h.changes[i]
+            if prev.kind == OP_REPLACE_DECK {
+                for ri in 0..rep_pools[i].len() {
+                    if rep_pools[i][ri] == tok {
+                        let last = rep_pools[i].len() - 1
+                        for sh in ri..last { rep_pools[i][sh] = rep_pools[i][sh + 1] }
+                        let _ = rep_pools[i].pop() ?? 0
+                        break
+                    }
+                }
+                break
+            } else if prev.kind == OP_BANISH_DECK_DUPLICATES {
+                unique_steps.push(i)
+                unique_names.push(BOOK[tok.to_u64()].name)
+            } else if prev.kind == OP_TRANSFORM_DECK_CARDS && prev.first == tok {
+                break
+            } else if prev.kind == OP_ADD_CARD_TO_DECK &&
+                ((prev.mode == 0 && prev.first == 0) || public_insertion(h, prev, tok.to_u64())) {
+                break
+            }
+        }
+    }
+
+    // Sort slot indices: surviving/banish-filtered before unique-removed,
+    // insertions first, constrained slots first, latest `until` first.
+    let order: Vec<u64> = Vec.with_capacity(slot_idx.len())
+    for s in 0..slot_idx.len() { order.push(s) }
+    for i in 1..order.len() {
+        let cur = order[i]
+        let cur_extra = slot_removed[cur] && slot_until[cur] < nops &&
+            h.changes[slot_until[cur]].kind == OP_BANISH_DECK_DUPLICATES
+        let cur_no_ins = slot_ins[cur] == 0
+        let cur_no_req = for ri in 0..reqs.len() { if reqs[ri].slot == slot_idx[cur] { break false } } else { true }
+        let cur_u = slot_until[cur]
+        let k = i
+        while k > 0 {
+            let p_s = order[k - 1]
+            let p_extra = slot_removed[p_s] && slot_until[p_s] < nops &&
+                h.changes[slot_until[p_s]].kind == OP_BANISH_DECK_DUPLICATES
+            let p_no_ins = slot_ins[p_s] == 0
+            let p_no_req = for ri in 0..reqs.len() { if reqs[ri].slot == slot_idx[p_s] { break false } } else { true }
+            let p_u = slot_until[p_s]
+            let swap = if p_extra != cur_extra { p_extra }
+                else if p_no_ins != cur_no_ins { p_no_ins }
+                else if p_no_req != cur_no_req { p_no_req }
+                else { p_u < cur_u }
+            if !swap { break }
+            order[k] = p_s
+            k -= 1
+        }
+        order[k] = cur
+    }
+
+    deal_initial.clear()
+    for i in 0..total_count { deal_initial.push(pool[i]) }
+
+    for oi in 0..order.len() {
+        let s = order[oi]
+        let idx = slot_idx[s]
+        let from = slot_from[s]
+        let until = slot_until[s]
+        let removed = slot_removed[s]
+        let replaced = from > 0 && h.changes[from - 1].kind == OP_REPLACE_DECK
+        let from_initial = !replaced && slot_ins[s] == 0
+        if !from_initial && idx < deal_initial.len() { deal_initial[idx] = 0 }
+
+        let req_i = reqs.len()
+        for ri in 0..reqs.len() {
+            if reqs[ri].slot == idx { req_i = ri
+                break }
+        }
+
+        let chosen_base: u16 = 0
+        let applied: u64 = 0
+        let pass_s: Vec<u64> = []
+        let pass_n: Vec<u16> = []
+
+        if slot_ins[s] != 0 {
+            let cand = slot_ins[s]
+            let ps: Vec<u64> = []
+            let pn: Vec<u16> = []
+            let w = preview_deck_slot(h, cand, from, until, removed, unique_steps, unique_names, mut ps, mut pn)
+            let ok = w != 0
+            if ok && req_i < reqs.len() {
+                let r = reqs[req_i]
+                if !req_accepts_word(h, r, w) { ok = false }
+                else if r.group != 0 {
+                    let nm = definition(w >> 32).name
+                    for ri in 0..reqs.len() {
+                        if reqs[ri].slot != idx && reqs[ri].group == r.group &&
+                            BOOK[pool[reqs[ri].slot].to_u64()].name == nm { ok = false
+                            break }
+                    }
+                }
+            }
+            if ok {
+                chosen_base = cand
+                applied = w
+                pass_s = ps
+                pass_n = pn
+            }
+        } else if replaced {
+            let ri_pool = from - 1
+            for ci in 0..rep_pools[ri_pool].len() {
+                let cand = rep_pools[ri_pool][ci]
+                let ps: Vec<u64> = []
+                let pn: Vec<u16> = []
+                let w = preview_deck_slot(h, cand, from, until, removed, unique_steps, unique_names, mut ps, mut pn)
+                if w == 0 { continue }
+                let ok = true
+                if req_i < reqs.len() {
+                    let r = reqs[req_i]
+                    if !req_accepts_word(h, r, w) { ok = false }
+                    else if r.group != 0 {
+                        let nm = definition(w >> 32).name
+                        for ri in 0..reqs.len() {
+                            if reqs[ri].slot != idx && reqs[ri].group == r.group &&
+                                BOOK[pool[reqs[ri].slot].to_u64()].name == nm { ok = false
+                                break }
+                        }
+                    }
+                }
+                if ok {
+                    chosen_base = cand
+                    applied = w
+                    pass_s = ps
+                    pass_n = pn
+                    let last = rep_pools[ri_pool].len() - 1
+                    for sh in ci..last { rep_pools[ri_pool][sh] = rep_pools[ri_pool][sh + 1] }
+                    let _ = rep_pools[ri_pool].pop() ?? 0
+                    break
+                }
+            }
+        } else {
+            for ci in 0..originals.len() {
+                let cand = originals[ci]
+                let ps: Vec<u64> = []
+                let pn: Vec<u16> = []
+                let w = preview_deck_slot(h, cand, from, until, removed, unique_steps, unique_names, mut ps, mut pn)
+                if w == 0 { continue }
+                let ok = true
+                if req_i < reqs.len() {
+                    let r = reqs[req_i]
+                    if !req_accepts_word(h, r, w) { ok = false }
+                    else if r.group != 0 {
+                        let nm = definition(w >> 32).name
+                        for ri in 0..reqs.len() {
+                            if reqs[ri].slot != idx && reqs[ri].group == r.group &&
+                                BOOK[pool[reqs[ri].slot].to_u64()].name == nm { ok = false
+                                break }
+                        }
+                    }
+                }
+                if ok {
+                    chosen_base = cand
+                    applied = w
+                    pass_s = ps
+                    pass_n = pn
+                    let last = originals.len() - 1
+                    for sh in ci..last { originals[sh] = originals[sh + 1] }
+                    let _ = originals.pop() ?? 0
+                    break
+                }
+            }
+            if applied == 0 {
+                let cands: Vec<u16> = []
+                if has_allowed {
+                    for t in allowed {
+                        if spent[BOOK[t.to_u64()].name.to_u64()] < 3 { cands.push(t) }
+                    }
+                } else {
+                    for t in 1..BOOK.len() {
+                        let info = BOOK[t]
+                        if info.collectible != 0 && (info.leader == 0 || info.leader.to_u64() == p.class_id) &&
+                            spent[info.name.to_u64()] < 3 {
+                            cands.push(t.to_u16())
+                        }
+                    }
+                }
+                prior_shuffle(mut cands, mut rng)
+                for cand in cands {
+                    let ps: Vec<u64> = []
+                    let pn: Vec<u16> = []
+                    let w = preview_deck_slot(h, cand, from, until, removed, unique_steps, unique_names, mut ps, mut pn)
+                    if w == 0 { continue }
+                    let ok = true
+                    if req_i < reqs.len() {
+                        let r = reqs[req_i]
+                        if !req_accepts_word(h, r, w) { ok = false }
+                        else if r.group != 0 {
+                            let nm = definition(w >> 32).name
+                            for ri in 0..reqs.len() {
+                                if reqs[ri].slot != idx && reqs[ri].group == r.group &&
+                                    BOOK[pool[reqs[ri].slot].to_u64()].name == nm { ok = false
+                                    break }
+                            }
+                        }
+                    }
+                    if ok {
+                        chosen_base = cand
+                        applied = w
+                        pass_s = ps
+                        pass_n = pn
+                        break
+                    }
+                }
+            }
+        }
+        if applied != 0 {
+            if from_initial {
+                prior_charge(chosen_base, mut spent)
+                if idx < deal_initial.len() { deal_initial[idx] = chosen_base }
+            }
+            for pi in 0..pass_s.len() {
+                unique_steps.push(pass_s[pi])
+                unique_names.push(pass_n[pi])
+            }
+            pool[idx] = book_index(applied >> 32).to_u16()
+            if !removed {
+                words_out[idx] = applied
+                let base = BOOK[pool[idx].to_u64()].packed
+                let delta = (applied & 127).to_i64() - (base & 127).to_i64()
+                if delta != 0 {
+                    prices_out[idx] = DeckPrice { baseline: delta.to_i16(), modified: 1 }
+                }
+            }
+        }
+    }
+    deal_unused.clear()
+    for t in originals { deal_unused.push(t) }
+}
+
+priv fn sample_private_token(belief: ParsedBelief, class_id: u64, mut rng: SearchRng) -> u16 {
+    if belief.mode == BELIEF_POOL && class_id < 8 && belief.classes[class_id].has_pool &&
+        !belief.classes[class_id].pool.is_empty() {
+        let p = belief.classes[class_id].pool
+        return p[rng.below(p.len().to_u32())]
+    }
+    if belief.mode == BELIEF_ARCH && class_id < 8 && belief.classes[class_id].has_arch &&
+        !belief.classes[class_id].arch.pool.is_empty() {
+        let pool = belief.classes[class_id].arch.pool
+        let total: f64 = 0.0
+        for item in pool { total += item.weight }
+        if total > 0.0 {
+            let x = prior_unit(mut rng) * total
+            for item in pool {
+                x -= item.weight
+                if x < 0.0 { return item.token }
+            }
+            return pool[pool.len() - 1].token
+        }
+    }
+    let cards: [u16; 12288] = [0; 12288]
+    let empty: [u64; 1] = [0; 1]
+    let n = prior_collection(class_id, empty[0..0], mut cards)
+    if n == 0 { return 1 }
+    cards[rng.below(n.to_u32())]
+}
+
+// Reserve one distinct physical index per recorded CopyPool exit mask.
+priv fn reserve_copy_exits(
+    order: [u64],
+    exits_lo: [u64],
+    exits_hi: [u64],
+    depth: u64,
+    mut used: [bool],
+) -> bool {
+    if depth == exits_lo.len() { return true }
+    let lo = exits_lo[depth]
+    let hi = exits_hi[depth]
+    for i in 0..order.len() {
+        if used[i] { continue }
+        let idx = order[i]
+        let ok = if idx < 64 { (lo & (1 << idx)) != 0 } else { (hi & (1 << (idx - 64))) != 0 }
+        if !ok { continue }
+        used[i] = true
+        if reserve_copy_exits(order, exits_lo, exits_hi, depth + 1, mut used) { return true }
+        used[i] = false
+    }
+    false
+}
+
+priv fn apply_copy_face(mut p: Player, slot: u64, face: CopyFace) {
+    let base = BOOK[face.token.to_u64()].packed
+    let prev = p.held[slot]
+    let st = face.state
+    st.entity = prev.entity
+    st.copy_kind = prev.copy_kind
+    st.copy_group = prev.copy_group
+    st.copy_link = prev.copy_link
+    st.public_boost = prev.public_boost
+    st.public_evo = prev.public_evo
+    st.folded = prev.folded
+    st.folded_timed = prev.folded_timed
+    st.known_more = prev.known_more
+    st.known_less = prev.known_less
+    st.timed_more = prev.timed_more
+    st.timed_less = prev.timed_less
+    st.public_cost = prev.public_cost
+    let extra_perm = prev.known_more.to_i16() - prev.known_less.to_i16()
+    let extra_timed = prev.timed_more.to_i16() - prev.timed_less.to_i16()
+    if extra_perm != 0 || extra_timed != 0 {
+        st.cost += extra_perm + extra_timed
+        if extra_timed != 0 && st.reset_at == 0 {
+            st.baseline = st.cost - extra_timed
+            st.reset_at = prev.reset_at
+        } else if extra_perm != 0 && st.reset_at != 0 {
+            st.baseline += extra_perm
+        }
+    } else if prev.reset_at != 0 && st.reset_at == 0 {
+        st.reset_at = prev.reset_at
+    }
+    p.held[slot] = st
+    p.hand[slot] = add_stats_to_card(base, st.atk.to_i64(), st.hp.to_i64())
+    let boost_rate = spellboost_rate(base >> 32)
+    p.spells[slot] = if boost_rate != 0 { byte(face.spells.to_u64() + prev.public_boost.to_u64()) } else { 0 }
+    p.boosts[slot] = byte(face.evolutions.to_u64() + prev.public_evo.to_u64())
+    refresh_price(mut p, slot)
+    if hand_listener(base >> 32) { p.hand_watch += 1 }
+}
+
+// Sample all private copy hand slots (CopyPool groups, known board copies,
+// destroyed-follower copies, independent copies, and Pass-2 leftmost peer links).
+priv fn sample_private_copies(mut g: Battle, me: u64, belief: ParsedBelief, mut rng: SearchRng) {
+    let opp = 1 - me
+    let done_group: [bool; 10] = [false; 10]
+    let slot_has_face: [bool; 9] = [false; 9]
+    let slot_faces: [CopyFace; 9] = [CopyFace {}; 9]
+    let hist_done: [bool; 9] = [false; 9]
+    // Pass 1: all non-peer private copies (CopyPool groups BEFORE copy_history).
+    for i in 0..g.players[opp].cards {
+        if (g.players[opp].shown[i]!=0) { continue }
+        let h = g.players[opp].held[i]
+        if h.copy_link != 0 { continue }
+        // Known board copy token.
+        if h.known_copy != 0 && h.known_copy.to_u64() < BOOK.len() {
+            install_sample(mut g.players[opp], i, BOOK[h.known_copy.to_u64()].packed)
+            let pb = g.players[opp].held[i].public_boost
+            if pb != 0 && g.players[opp].spells[i] != 0 {
+                restore_boost_stats(mut g.players[opp], i, std.num.min(pb, g.players[opp].spells[i]).to_u64())
+            }
+            continue
+        }
+        // Enemy hand/deck CopyPool group (without replacement, reserving exits).
+        let k = h.copy_group.to_u64()
+        if k > 0 && k < 10 && !done_group[k] && g.players[opp].copy_pool.count[k] != 0 &&
+            (g.players[opp].copy_pool.incomplete & copy_bit(k)) == 0 {
+            done_group[k] = true
+            let pool = g.players[opp].copy_pool
+            let count = pool.count[k].to_u64()
+            let faces: Vec<CopyFace> = Vec.with_capacity(count)
+            let at = pool.begin[k].to_u64()
+            for _ in 0..count { faces.push(unpack_face(pool, mut at)) }
+            let order: Vec<u64> = Vec.with_capacity(count)
+            for idx in 0..count { order.push(idx) }
+            let n = order.len()
+            while n > 1 {
+                let j = rng.below(n.to_u32())
+                n -= 1
+                let tmp = order[n]
+                order[n] = order[j]
+                order[j] = tmp
+            }
+            let exits_lo: Vec<u64> = []
+            let exits_hi: Vec<u64> = []
+            for ei in 0..pool.exits.to_u64() {
+                if pool.group[ei].to_u64() == k {
+                    exits_lo.push(pool.left[ei])
+                    exits_hi.push(pool.right[ei])
+                }
+            }
+            let reserved: Vec<bool> = Vec.with_capacity(count)
+            for _ in 0..count { reserved.push(false) }
+            if !exits_lo.is_empty() {
+                let _ok = reserve_copy_exits(order, exits_lo, exits_hi, 0, mut reserved)
+            }
+            let cursor: u64 = 0
+            for slot in 0..g.players[opp].cards {
+                if g.players[opp].held[slot].copy_link != 0 || (g.players[opp].shown[slot]!=0) || g.players[opp].held[slot].copy_group.to_u64() != k { continue }
+                while cursor < count && reserved[cursor] { cursor += 1 }
+                if cursor < count {
+                    let chosen_face = faces[order[cursor]]
+                    slot_has_face[slot] = true
+                    slot_faces[slot] = chosen_face
+                    apply_copy_face(mut g.players[opp], slot, chosen_face)
+                    cursor += 1
+                } else {
+                    let fallback = sample_private_token(belief, g.players[me].class_id, mut rng)
+                    install_sample(mut g.players[opp], slot, BOOK[fallback.to_u64()].packed)
+                    let pb = g.players[opp].held[slot].public_boost
+                    if pb != 0 && g.players[opp].spells[slot] != 0 {
+                        restore_boost_stats(mut g.players[opp], slot, std.num.min(pb, g.players[opp].spells[slot]).to_u64())
+                    }
+                }
+            }
+            continue
+        }
+        // Destroyed-follower copy from public casualty history (distinct names per batch).
+        if h.copy_history != 0 && !hist_done[i] {
+            let cands: Vec<u16> = []
+            let lim = std.num.min(h.copy_history.to_u64(), 256)
+            for j in 0..lim {
+                let tok = g.players[opp].history.casualties[j].token
+                if tok != 0 && (h.copy_filter == 0 || match_entry(h.copy_filter, BOOK[tok.to_u64()].packed)) {
+                    let nm = BOOK[tok.to_u64()].name
+                    let dup = for t in cands { if BOOK[t.to_u64()].name == nm { break true } } else { false }
+                    if !dup { cands.push(tok) }
+                }
+            }
+            if !cands.is_empty() {
+                prior_shuffle(mut cands, mut rng)
+                let ci: u64 = 0
+                for slot in i..g.players[opp].cards {
+                    if (g.players[opp].shown[slot]!=0) || hist_done[slot] { continue }
+                    let sh = g.players[opp].held[slot]
+                    if sh.copy_link == 0 && sh.copy_history == h.copy_history && sh.copy_filter == h.copy_filter && sh.copy_group == h.copy_group {
+                        hist_done[slot] = true
+                        let tok = if ci < cands.len() { cands[ci] } else { cands[rng.below(cands.len().to_u32())] }
+                        ci += 1
+                        install_sample(mut g.players[opp], slot, BOOK[tok.to_u64()].packed)
+                        let pb = g.players[opp].held[slot].public_boost
+                        if pb != 0 && g.players[opp].spells[slot] != 0 {
+                            restore_boost_stats(mut g.players[opp], slot, std.num.min(pb, g.players[opp].spells[slot]).to_u64())
+                        }
+                    }
+                }
+                continue
+            }
+        }
+        // Any remaining private copy slot (ungrouped or incomplete copy_pool).
+        if h.copy_kind != 0 && g.players[opp].hand[i] == 0 {
+            let src_class = if h.copy_kind == 1 || h.copy_kind == 2 { g.players[me].class_id } else { g.players[opp].class_id }
+            let tok = sample_private_token(belief, src_class, mut rng)
+            install_sample(mut g.players[opp], i, BOOK[tok.to_u64()].packed)
+            let pb = g.players[opp].held[i].public_boost
+            if pb != 0 && g.players[opp].spells[i] != 0 {
+                restore_boost_stats(mut g.players[opp], i, std.num.min(pb, g.players[opp].spells[i]).to_u64())
+            }
+        }
+    }
+    // Pass 2: resolve leftmost peer links, including peers with inherited copy kinds, after all sources are installed.
+    for i in 0..g.players[opp].cards {
+        if (g.players[opp].shown[i]!=0) { continue }
+        let h = g.players[opp].held[i]
+        if h.copy_kind != 4 && h.copy_link == 0 { continue }
+        if h.copy_link != 0 {
+            let peer = h.copy_link.to_u64() - 1
+            if peer < g.players[opp].cards && g.players[opp].hand[peer] != 0 {
+                if slot_has_face[peer] {
+                    apply_copy_face(mut g.players[opp], i, slot_faces[peer])
+                } else {
+                    let word = definition(g.players[opp].hand[peer] >> 32).packed
+                    install_sample(mut g.players[opp], i, word)
+                    let pb = g.players[opp].held[i].public_boost
+                    if pb != 0 && g.players[opp].spells[i] != 0 {
+                        restore_boost_stats(mut g.players[opp], i, std.num.min(pb, g.players[opp].spells[i]).to_u64())
+                    }
+                }
+                continue
+            }
+        }
+        if g.players[opp].hand[i] == 0 {
+            let tok = sample_private_token(belief, g.players[opp].class_id, mut rng)
+            install_sample(mut g.players[opp], i, BOOK[tok.to_u64()].packed)
+            let pb = g.players[opp].held[i].public_boost
+            if pb != 0 && g.players[opp].spells[i] != 0 {
+                restore_boost_stats(mut g.players[opp], i, std.num.min(pb, g.players[opp].spells[i]).to_u64())
+            }
+        }
+    }
+}
+
+priv fn fit_fusion_stage(
+    mut g: Battle,
+    head: u16,
+    parent_tok: u16,
+    rule: FusionInfo,
+    expected_tok: u64,
+    hidden_rows: [u64],
+    domain: [u16],
+    depth: u64,
+) -> bool {
+    if depth == hidden_rows.len() {
+        let chk = fusion_result(g, head, parent_tok, rule)
+        let got = if chk.card != 0 { chk.card.to_u64() } else { parent_tok.to_u64() }
+        return got == expected_tok
+    }
+    let ri = hidden_rows[depth]
+    let saved = g.materials.rows[ri].token
+    for t in domain {
+        g.materials.rows[ri].token = t
+        if fit_fusion_stage(mut g, head, parent_tok, rule, expected_tok, hidden_rows, domain, depth + 1) {
+            return true
+        }
+    }
+    g.materials.rows[ri].token = saved
+    false
+}
+
+// Condition hidden fusion materials on visible transforming fusion outcomes
+// across all stages of a fusion chain (matches Rust determinize/fusion.rs).
+priv fn condition_fusion_forms(mut g: Battle, opp: u64, mut rng: SearchRng) {
+    for seat in 0..2 {
+        let ncards = g.players[seat].cards
+        let ncount = g.players[seat].count
+        for kind in 0..2 {
+            let lim = if kind == 0 { ncards } else { ncount }
+            for i in 0..lim {
+                if kind == 0 && seat == opp && (g.players[seat].shown[i]==0) { continue }
+                let head = if kind == 0 { g.players[seat].held[i].fusion } else { g.players[seat].perm[i].fusion }
+                if head == 0 { continue }
+                let shown_tok = if kind == 0 { book_index(g.players[seat].hand[i] >> 32) }
+                    else { book_index(g.players[seat].board[i].id) }
+                // Walk chain newest -> oldest, reverse to oldest -> newest.
+                let rev: Vec<u64> = []
+                let cur = head.to_u64()
+                while cur != 0 && cur <= g.materials.size && rev.len() < 128 {
+                    rev.push(cur - 1)
+                    cur = g.materials.rows[cur - 1].prev.to_u64()
+                }
+                let chain: Vec<u64> = Vec.with_capacity(rev.len())
+                for k in 0..rev.len() { chain.push(rev[rev.len() - 1 - k]) }
+                let pos: u64 = 0
+                while pos < chain.len() {
+                    let parent_tok = g.materials.rows[chain[pos]].parent
+                    let end = pos + 1
+                    while end < chain.len() && g.materials.rows[chain[end]].parent == parent_tok { end += 1 }
+                    let target_tok = if end < chain.len() {
+                        g.materials.rows[chain[end]].parent.to_u64()
+                    } else { shown_tok }
+                    let f_idx = if parent_tok != 0 && parent_tok.to_u64() < BOOK.len() {
+                        BOOK[parent_tok.to_u64()].fusion.to_u64()
+                    } else { 0 }
+                    if f_idx != 0 && FUSIONS[f_idx].size != 0 {
+                        let rule = FUSIONS[f_idx]
+                        let valid_target = target_tok == parent_tok.to_u64()
+                        if !valid_target {
+                            for ti in 0..rule.size.to_u64() {
+                                if TRANSFORMS[rule.first.to_u64() + ti].card.to_u64() == target_tok {
+                                    valid_target = true
+                                    break
+                                }
+                            }
+                        }
+                        if valid_target {
+                            let res = fusion_result(g, head, parent_tok, rule)
+                            let got = if res.card != 0 { res.card.to_u64() } else { parent_tok.to_u64() }
+                            if got != target_tok {
+                                let hidden_rows: Vec<u64> = []
+                                for bi in pos..end {
+                                    let r_idx = chain[bi]
+                                    let m = g.materials.rows[r_idx]
+                                    if m.seat.to_u64() == opp && (m.known==0) { hidden_rows.push(r_idx) }
+                                }
+                                if !hidden_rows.is_empty() {
+                                    let domain: Vec<u16> = []
+                                    for t in 1..BOOK.len() {
+                                        if match_entry(rule.filter, BOOK[t].packed) { domain.push(t.to_u16()) }
+                                    }
+                                    if !domain.is_empty() {
+                                        prior_shuffle(mut domain, mut rng)
+                                        if hidden_rows.len() <= 3 && domain.len() <= 16 {
+                                            let _ = fit_fusion_stage(mut g, head, parent_tok, rule, target_tok, hidden_rows, domain, 0)
+                                        } else {
+                                            for _ in 0..128 {
+                                                for ri in hidden_rows {
+                                                    g.materials.rows[ri].token = domain[rng.below(domain.len().to_u32())]
+                                                }
+                                                let chk = fusion_result(g, head, parent_tok, rule)
+                                                let g2 = if chk.card != 0 { chk.card.to_u64() } else { parent_tok.to_u64() }
+                                                if g2 == target_tok { break }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pos = end
+                }
+            }
+        }
+    }
+}
+
+// Reserve original slots from public evidence before starting the redraw.
+// Copies, burns and hidden insertions cannot reveal an original identity.
+priv fn sample_world(mut g: Battle, history: History, pool: [u64], mut rng: SearchRng, viewer: u64 = 2) -> bool {
+    let me = if viewer == 2 { decide(g) } else { viewer }
+    if me > 1 { return false }
+    let cards: [u16; 12288] = [0; 12288]
+    let n = prior_collection(g.players[1 - me].class_id, pool, mut cards)
+    sample_prior_world(mut g, history, cards[..n], mut rng, me)
+}
+
+priv fn sample_prior_world(mut g: Battle, history: History, cards: [u16], mut rng: SearchRng, me: u64) -> bool {
+    if cards.is_empty() || history.reveals > 40 || me > 1 { return false }
+    let opp = 1 - me
+    if !sample_known_effects(mut g.players[opp], mut rng) { return false }
+    let count = g.players[opp].left
+    for i in 0..g.players[opp].cards { if (g.players[opp].shown[i]==0) { count += 1 } }
+    let demand = std.num.min(count, 40 - history.reveals.to_u64())
+    let ids: [u16; 12288] = [0; 12288]
+    let n = prior_candidates(history, cards, demand, mut rng, mut ids)
+    if n < count { n = prior_extensions(history, cards, n, count, rng, mut ids) }
+    if n < count || n == 0 { return false }
+    install_prior(mut g, me, ids[..n], mut rng)
+}
+
+priv fn install_prior(mut g: Battle, me: u64, ids: [u16], mut rng: SearchRng) -> bool {
+    let n = ids.len()
+    let opp = 1 - me
+    let pos: u64 = 0
+    for i in 0..g.players[opp].cards {
+        if (g.players[opp].shown[i]!=0) { continue }
+        if pos >= n { return false }
+        install_sample(mut g.players[opp], i, BOOK[ids[pos].to_u64()].packed)
+        pos += 1
+    }
+    if pos + g.players[opp].left > n { return false }
+    for j in 0..g.players[opp].left { deck_set(mut g, opp, j, BOOK[ids[pos + j].to_u64()].packed) }
+    for j in 0..g.materials.size {
+        if g.materials.rows[j].token == 0 { g.materials.rows[j].token = ids[rng.below(n.to_u32())] }
+    }
+    for j in 0..std.num.min(g.players[opp].history.gy, 256) {
+        if g.players[opp].history.cemetery[j].token != 0 { continue }
+        g.players[opp].history.cemetery[j].token = ids[rng.below(n.to_u32())]
+    }
+    permute_pile(mut g, me, mut rng)
+    build_bag(mut g, opp)
+    true
+}
+
+priv fn sort_tokens_by_card_id(mut xs: Vec<u16>) {
+    for i in 1..xs.len() {
+        let cur = xs[i]
+        let cid = BOOK[cur.to_u64()].packed >> 32
+        let k = i
+        while k > 0 && (BOOK[xs[k - 1].to_u64()].packed >> 32) > cid {
+            xs[k] = xs[k - 1]
+            k -= 1
+        }
+        xs[k] = cur
+    }
+}
+
+priv fn constructed_initial(
+    p: Player,
+    belief: ParsedBelief,
+    fallback_cards: [u16],
+    hand: u64,
+    count: u64,
+    pool: [u16],
+    n_pool: u64,
+    deal_initial: [u16],
+    deal_unused: [u16],
+    rng: SearchRng,
+    mut out_deck: [u64],
+) {
+    let h: view History = p.history
+    let list: Vec<u16> = []
+    for j in 0..h.reveals.to_u64() {
+        if h.revealed[j] != 0 { list.push(h.revealed[j]) }
+    }
+    if list.len() > 40 || h.nchanges != 0 {
+        sort_tokens_by_card_id(mut list)
+    }
+    if deal_initial.is_empty() {
+        for i in hand..count { list.push(pool[i]) }
+        for i in 0..hand { list.push(pool[i]) }
+    } else {
+        for i in hand..deal_initial.len() {
+            if deal_initial[i] != 0 { list.push(deal_initial[i]) }
+        }
+        for i in 0..hand {
+            if i < deal_initial.len() && deal_initial[i] != 0 { list.push(deal_initial[i]) }
+        }
+    }
+    if h.initial == 41 && (list.len() != 40 || h.nchanges != 0) {
+        let narrow = false
+        if belief.mode == BELIEF_POOL && p.class_id < 8 && belief.classes[p.class_id].has_pool {
+            let cp = belief.classes[p.class_id].pool
+            if !cp.is_empty() {
+                let seen_nm: [bool; 4096] = [false; 4096]
+                let distinct: u64 = 0
+                for t in cp {
+                    let nm = BOOK[t.to_u64()].name.to_u64()
+                    if !seen_nm[nm] {
+                        seen_nm[nm] = true
+                        distinct += 1
+                    }
+                }
+                if distinct * 3 < 40 { narrow = true }
+            }
+        }
+        let spent: [u8; 4096] = [0; 4096]
+        let kept: Vec<u16> = []
+        for t in list {
+            if kept.len() >= 40 { break }
+            let info = BOOK[t.to_u64()]
+            if !narrow {
+                if info.collectible == 0 || (info.leader != 0 && info.leader.to_u64() != p.class_id) { continue }
+                if spent[info.name.to_u64()] >= 3 { continue }
+            }
+            if spent[info.name.to_u64()] < 3 { spent[info.name.to_u64()] += 1 }
+            kept.push(t)
+        }
+        if kept.len() < 40 {
+            if h.nchanges == 0 {
+                for i in count..n_pool {
+                    if kept.len() >= 40 { break }
+                    let t = pool[i]
+                    let info = BOOK[t.to_u64()]
+                    if !narrow {
+                        if info.collectible == 0 || (info.leader != 0 && info.leader.to_u64() != p.class_id) { continue }
+                        if spent[info.name.to_u64()] >= 3 { continue }
+                    }
+                    if spent[info.name.to_u64()] < 3 { spent[info.name.to_u64()] += 1 }
+                    kept.push(t)
+                }
+            } else {
+                for t in deal_unused {
+                    if kept.len() >= 40 { break }
+                    let info = BOOK[t.to_u64()]
+                    if !narrow {
+                        if info.collectible == 0 || (info.leader != 0 && info.leader.to_u64() != p.class_id) { continue }
+                        if spent[info.name.to_u64()] >= 3 { continue }
+                    }
+                    if spent[info.name.to_u64()] < 3 { spent[info.name.to_u64()] += 1 }
+                    kept.push(t)
+                }
+            }
+        }
+        if kept.len() < 40 {
+            let fill: Vec<u16> = Vec.with_capacity(fallback_cards.len())
+            for t in fallback_cards { fill.push(t) }
+            let r_copy = SearchRng { state: rng.state }
+            prior_shuffle(mut fill, mut r_copy)
+            for t in fill {
+                if kept.len() >= 40 { break }
+                let info = BOOK[t.to_u64()]
+                if !narrow {
+                    if info.collectible == 0 || (info.leader != 0 && info.leader.to_u64() != p.class_id) { continue }
+                    if spent[info.name.to_u64()] >= 3 { continue }
+                }
+                if spent[info.name.to_u64()] < 3 { spent[info.name.to_u64()] += 1 }
+                kept.push(t)
+            }
+        }
+        list = kept
+    }
+    sort_tokens_by_card_id(mut list)
+    for i in 0..40 {
+        out_deck[i] = if i < list.len() { BOOK[list[i].to_u64()].packed } else { 0 }
+    }
+}
+
+// Full strictly-public-info-only determinization supporting Default, Pool,
+// and ArchPosterior beliefs (plus gated diagnostic Oracle/Cheat).
+priv fn determinize_battle(
+    root: Battle,
+    viewer: u64,
+    belief: ParsedBelief,
+    mut rng: SearchRng,
+    allow_privileged: bool,
+    mut out: Battle,
+) -> bool {
+    let dummy: [u64; 40] = [0; 40]
+    determinize_battle_with_deck(root, viewer, belief, mut rng, allow_privileged, mut out, false, mut dummy)
+}
+
+priv fn determinize_battle_with_deck(
+    root: Battle,
+    viewer: u64,
+    belief: ParsedBelief,
+    mut rng: SearchRng,
+    allow_privileged: bool,
+    mut out: Battle,
+    write_deck: bool,
+    mut out_opp_deck: [u64],
+) -> bool {
+    if viewer > 1 || !valid_visible_fusions(root, viewer) { return false }
+    let opp = 1 - viewer
+    if belief.mode == BELIEF_CHEAT {
+        if !allow_privileged { return false }
+        copy_battle_search(root, mut out, true)
+        return true
+    }
+    if belief.mode == BELIEF_ORACLE {
+        if !allow_privileged { return false }
+        copy_battle_search(root, mut out, true)
+        // Resample opponent's true remaining multiset (hidden hand + deck)
+        // and shuffle viewer's own deck.
+        let bag: Vec<u64> = []
+        for i in 0..out.players[opp].cards {
+            if (out.players[opp].shown[i]==0) && (out.players[opp].created[i]==0) {
+                bag.push(definition(out.players[opp].hand[i] >> 32).packed)
+            }
+        }
+        for j in 0..out.players[opp].left { bag.push(deck_at(out, opp, j)) }
+        let n = bag.len()
+        while n > 1 {
+            let j = rng.below(n.to_u32())
+            n -= 1
+            let tmp = bag[n]
+            bag[n] = bag[j]
+            bag[j] = tmp
+        }
+        let pos: u64 = 0
+        for i in 0..out.players[opp].cards {
+            if (out.players[opp].shown[i]==0) && (out.players[opp].created[i]==0) {
+                install_sample(mut out.players[opp], i, bag[pos])
+                pos += 1
+            }
+        }
+        for j in 0..out.players[opp].left {
+            deck_set(mut out, opp, j, bag[pos])
+            pos += 1
+        }
+        permute_pile(mut out, viewer, mut rng)
+        build_bag(mut out, opp)
+        out.random = SeedTable.new().seed(rng.next())
+        out.seeded = 1
+        return true
+    }
+    // Public determinization: project strictly viewer-visible state first!
+    let base = projection_for(root, viewer)
+    copy_battle_search(base, mut out, false)
+    let opp_class = out.players[opp].class_id
+    if opp_class > 7 { return false }
+    if !sample_hand_positions(mut out.players[opp], mut rng) { return false }
+    place_anonymous_transform(mut out.players[opp], mut rng)
+    if !sample_known_effects(mut out.players[opp], mut rng) { return false }
+
+    // Partition hidden hand slots into deck-drawn vs private copies.
+    let hidden_deck: Vec<u64> = []
+    for i in 0..out.players[opp].cards {
+        if (out.players[opp].shown[i]!=0) { continue }
+        let h = out.players[opp].held[i]
+        if h.copy_kind == 0 && h.known_copy == 0 && h.copy_history == 0 {
+            hidden_deck.push(i)
+        }
+    }
+    // Partition hidden fusion materials into deck-origin vs token-only/private.
+    let hidden_mats: Vec<u64> = []
+    let private_mats: Vec<u64> = []
+    let cb = belief.classes[opp_class].clone()
+    for j in 0..out.materials.size {
+        let m = out.materials.rows[j]
+        if m.seat.to_u64() != opp || (m.known!=0) || m.token != 0 { continue }
+        let f_idx = if m.parent != 0 && m.parent.to_u64() < BOOK.len() {
+            BOOK[m.parent.to_u64()].fusion.to_u64()
+        } else { 0 }
+        let flt = if f_idx != 0 { FUSIONS[f_idx].filter } else { 0 }
+        if m.choices_len!=0 { private_mats.push(j)
+            continue }
+        let in_deck = true
+        if flt != 0 {
+            in_deck = false
+            if cb.has_allowed {
+                for t in cb.allowed {
+                    if match_entry(flt, BOOK[t.to_u64()].packed) { in_deck = true
+                        break }
+                }
+            } else {
+                for t in 1..BOOK.len() {
+                    let info = BOOK[t]
+                    if info.collectible != 0 && (info.leader == 0 || info.leader.to_u64() == opp_class) &&
+                        match_entry(flt, info.packed) {
+                        in_deck = true
+                        break
+                    }
+                }
+            }
+        }
+        if in_deck { hidden_mats.push(j) } else { private_mats.push(j) }
+    }
+    // Partition concealed graveyard burns: why==8 overdraw (deck), why==9 generated.
+    let overdraws: Vec<u64> = []
+    let gen_burns: Vec<u64> = []
+    for j in 0..std.num.min(out.players[opp].history.gy, 256) {
+        let item = out.players[opp].history.cemetery[j]
+        if item.token != 0 { continue }
+        let why = item.flags & 15
+        if why == 8 { overdraws.push(j) }
+        else if why == 9 { gen_burns.push(j) }
+    }
+    let vis_exile = std.num.min(out.players[opp].history.exile_count, out.players[opp].history.banished)
+    let priv_banish = out.players[opp].history.banished - vis_exile
+    let deck_at = hidden_deck.len()
+    let mats_at = deck_at + out.players[opp].left
+    let burns_at = mats_at + hidden_mats.len()
+    let banish_at = burns_at + overdraws.len()
+    let total_count = banish_at + priv_banish
+
+    // Build class fallback collection (respecting Arch allowed_ids if present).
+    let fallback_cards: [u16; 12288] = [0; 12288]
+    let fallback_n: u64 = 0
+    if cb.has_allowed {
+        for t in cb.allowed {
+            if fallback_n + 3 <= 12288 {
+                for _ in 0..3 {
+                    fallback_cards[fallback_n] = t
+                    fallback_n += 1
+                }
+            }
+        }
+    } else {
+        let empty: [u64; 1] = [0; 1]
+        fallback_n = prior_collection(opp_class, empty[0..0], mut fallback_cards)
+    }
+    if fallback_n == 0 { return false }
+
+    // Sample prior multiset for total_count deck-origin slots.
+    let h_opp = out.players[opp].history.clone()
+    if h_opp.reveals > 40 { return false }
+    let demand = std.num.min(total_count, 40 - h_opp.reveals.to_u64())
+    let sampled_ids: [u16; 12288] = [0; 12288]
+    let n_sampled: u64 = 0
+    if total_count > 0 {
+        if belief.mode == BELIEF_ARCH && cb.has_arch {
+            n_sampled = prior_library(h_opp, cb.arch, fallback_cards[..fallback_n], demand, mut rng, mut sampled_ids)
+        } else if belief.mode == BELIEF_POOL && cb.has_pool && !cb.pool.is_empty() {
+            n_sampled = prior_candidates(h_opp, cb.pool, demand, mut rng, mut sampled_ids)
+        } else {
+            n_sampled = prior_candidates(h_opp, fallback_cards[..fallback_n], demand, mut rng, mut sampled_ids)
+        }
+        if n_sampled < total_count {
+            n_sampled = prior_extensions(h_opp, fallback_cards[..fallback_n], n_sampled, total_count, rng, mut sampled_ids)
+        }
+        if n_sampled < total_count { return false }
+    }
+
+    // Build joint public evidence requirements (materials + public tutors).
+    let reqs: Vec<EvidenceReq> = []
+    for k in 0..hidden_mats.len() {
+        let m = out.materials.rows[hidden_mats[k]]
+        let f_idx = if m.parent != 0 && m.parent.to_u64() < BOOK.len() {
+            BOOK[m.parent.to_u64()].fusion.to_u64()
+        } else { 0 }
+        let flt = if f_idx != 0 { FUSIONS[f_idx].filter } else { 0 }
+        reqs.push(EvidenceReq { slot: mats_at + k, kind: 1, filter: flt })
+    }
+    if !hidden_deck.is_empty() && h_opp.tutor_count > 0 {
+        let positions: Vec<u64> = []
+        for k in 0..hidden_deck.len() { positions.push(k) }
+        let pn = positions.len()
+        while pn > 1 {
+            let j = rng.below(pn.to_u32())
+            pn -= 1
+            let tmp = positions[pn]
+            positions[pn] = positions[j]
+            positions[j] = tmp
+        }
+        let tutor_used: [bool; 16] = [false; 16]
+        let pos_used: [bool; 9] = [false; 9]
+        // First bind tutor_source-anchored slots (e.g., cost-discounted tutor draws).
+        for pi in 0..positions.len() {
+            let k = positions[pi]
+            let ch = out.players[opp].held[hidden_deck[k]]
+            if ch.tutor_source == 0 || (ch.public_cost == 0 && ch.deck_step == 0) { continue }
+            let ti = h_opp.tutor_count
+            while ti > 0 {
+                ti -= 1
+                if tutor_used[ti] { continue }
+                let t = h_opp.tutors[ti]
+                if t.source == ch.tutor_source && t.step == ch.deck_step {
+                    tutor_used[ti] = true
+                    pos_used[k] = true
+                    reqs.push(EvidenceReq { slot: k, kind: 2, tutor_idx: byte(ti), group: t.group })
+                    break
+                }
+            }
+        }
+        // Then bind remaining tutors respecting deck_step.
+        let ti = h_opp.tutor_count
+        while ti > 0 {
+            ti -= 1
+            if tutor_used[ti] { continue }
+            let t = h_opp.tutors[ti]
+            let chosen: u64 = 9
+            for pi in 0..positions.len() {
+                let k = positions[pi]
+                if !pos_used[k] && out.players[opp].held[hidden_deck[k]].deck_step == t.step {
+                    chosen = k
+                    break
+                }
+            }
+            if chosen == 9 {
+                for pi in 0..positions.len() {
+                    let k = positions[pi]
+                    if !pos_used[k] && out.players[opp].held[hidden_deck[k]].deck_step == 0 {
+                        chosen = k
+                        break
+                    }
+                }
+            }
+            if chosen < 9 {
+                tutor_used[ti] = true
+                pos_used[chosen] = true
+                reqs.push(EvidenceReq { slot: chosen, kind: 2, tutor_idx: byte(ti), group: t.group })
+            }
+        }
+    }
+
+    // Fit non-altered evidence requirements onto sampled pool.
+    if !reqs.is_empty() && total_count > 0 {
+        let fixed_reqs: Vec<EvidenceReq> = []
+        for r in reqs {
+            if r.slot >= deck_at || out.players[opp].held[hidden_deck[r.slot]].deck_step == 0 {
+                fixed_reqs.push(r)
+            }
+        }
+        if !fixed_reqs.is_empty() {
+            fit_public_evidence(h_opp, opp_class, cb.has_allowed, cb.allowed, mut sampled_ids[..n_sampled], fixed_reqs, mut rng)
+        }
+    }
+
+    // Replay public deck changes (transforms, cost/stat mods, replacements, purges).
+    let deck_words: Vec<u64> = Vec.with_capacity(total_count)
+    let deck_prices: Vec<DeckPrice> = Vec.with_capacity(total_count)
+    for _ in 0..total_count {
+        deck_words.push(0)
+        deck_prices.push(DeckPrice {})
+    }
+    let deal_initial: Vec<u16> = []
+    let deal_unused: Vec<u16> = []
+    if total_count > 0 {
+        replay_public_deck_changes(
+            out.players[opp],
+            hidden_deck,
+            deck_at,
+            total_count,
+            priv_banish,
+            reqs,
+            cb.has_allowed,
+            cb.allowed,
+            mut sampled_ids[..n_sampled],
+            n_sampled,
+            mut deck_words,
+            mut deck_prices,
+            mut deal_initial,
+            mut deal_unused,
+            mut rng,
+        )
+    }
+    if write_deck {
+        constructed_initial(
+            out.players[opp],
+            belief,
+            fallback_cards[..fallback_n],
+            hidden_deck.len(),
+            total_count,
+            sampled_ids[..n_sampled],
+            n_sampled,
+            deal_initial,
+            deal_unused,
+            rng,
+            mut out_opp_deck,
+        )
+    }
+
+    // Install deck-drawn hidden hand slots + remaining deck + materials + burns + banishes.
+    for k in 0..hidden_deck.len() {
+        let slot = hidden_deck[k]
+        let word = deck_words[k]
+        let dp = deck_prices[k]
+        if dp.modified != 0 {
+            out.players[opp].held[slot].cost += dp.baseline
+            out.players[opp].held[slot].baseline += dp.baseline
+        }
+        install_sample(mut out.players[opp], slot, word)
+    }
+    for j in 0..out.players[opp].left {
+        deck_set(mut out, opp, j, deck_words[deck_at + j])
+        out.players[opp].deck_prices[j] = deck_prices[deck_at + j]
+        out.players[opp].boosts_deck[j] = 0
+    }
+    for k in 0..hidden_mats.len() {
+        out.materials.rows[hidden_mats[k]].token = sampled_ids[mats_at + k]
+    }
+    for j in private_mats {
+        let m = out.materials.rows[j]
+        let f_idx = if m.parent != 0 && m.parent.to_u64() < BOOK.len() {
+            BOOK[m.parent.to_u64()].fusion.to_u64()
+        } else { 0 }
+        let flt = if f_idx != 0 { FUSIONS[f_idx].filter } else { 0 }
+        let choices: Vec<u16> = []
+        if m.choices_len!=0 {
+            for k in 0..m.choices_len.to_u64() {
+                let t=out.materials.choices[m.choices_at.to_u64()+k]
+                if flt==0 || match_entry(flt,BOOK[t.to_u64()].packed) { choices.push(t) }
+            }
+            for k in 0..j {
+                let prior=out.materials.rows[k]
+                if prior.seat!=m.seat { continue }
+                if prior.sequence==m.sequence {
+                    choices=[prior.token]
+                    break
+                }
+                if m.batch==0 || prior.batch!=m.batch { continue }
+                for idx in 0..choices.len() {
+                    if choices[idx]==prior.token {
+                        choices[idx]=choices[choices.len()-1]
+                        let _removed=choices.pop() ?? 0
+                        break
+                    }
+                }
+            }
+            if choices.is_empty() { return false }
+        } else if flt != 0 {
+            for t in 1..BOOK.len() {
+                if match_entry(flt, BOOK[t].packed) { choices.push(t.to_u16()) }
+            }
+        }
+        out.materials.rows[j].token = if !choices.is_empty() {
+            choices[rng.below(choices.len().to_u32())]
+        } else {
+            sample_private_token(belief, opp_class, mut rng)
+        }
+    }
+    for k in 0..overdraws.len() {
+        out.players[opp].history.cemetery[overdraws[k]].token = sampled_ids[burns_at + k]
+    }
+    for j in gen_burns {
+        out.players[opp].history.cemetery[j].token = sample_private_token(belief, opp_class, mut rng)
+    }
+    // Keep the observation ring in sync with the sampled ledger. Only
+    // the owner sees the replacement identity, both seats see the cause.
+    let gy = out.players[opp].history.gy
+    for offset in 0..std.num.min(gy, 32) {
+        let j = (gy - 1 - offset) & 255
+        let item = out.players[opp].history.cemetery[j]
+        let cause = item.flags & 15
+        if (cause == 8 || cause == 9) && item.token != 0 {
+            let card = BOOK[item.token.to_u64()]
+            let id = card.packed >> 32
+            let flags = cause.to_u64() | origin_bits(id, cause == 9) | (card.category.to_u64() << 6)
+            out.players[opp].history.cemetery[j].flags = byte(flags)
+            out.players[opp].history.graves[j & 31] = packed(id, flags, 0)
+        }
+    }
+    for k in 0..std.num.min(priv_banish, 16) {
+        out.players[opp].history.exile[k] = sampled_ids[banish_at + k]
+    }
+
+    // Install private copy slots (after deck slots so leftmost peer links resolve).
+    sample_private_copies(mut out, viewer, belief, mut rng)
+    // Condition hidden fusion materials on visible transforming fusion results.
+    condition_fusion_forms(mut out, opp, mut rng)
+    // Permute viewer's own deck and reseed match RNG from search stream.
+    permute_pile(mut out, viewer, mut rng)
+    build_bag(mut out, opp)
+    out.random = SeedTable.new().seed(rng.next())
+    out.seeded = 1
+    true
+}
+
+// Public determinization C ABI entry point.
+// allow_privileged must be 0 for public inference; 1 enables Oracle/Cheat diagnostics.
+@export("swb_determinize")
+pub fn determinize_lane(
+    ls: [Lane],
+    viewer: u64,
+    belief_u64: [u64],
+    belief_f64: [f64],
+    seed: u64,
+    allow_privileged: u64,
+    mut out_lanes: [Lane],
+) -> u32 {
+    sample_lane(ls, viewer, belief_u64, belief_f64, seed, allow_privileged, mut out_lanes)
+}
+
+priv fn sample_lane(
+    ls: [Lane],
+    viewer: u64,
+    belief_u64: [u64],
+    belief_f64: [f64],
+    seed: u64,
+    allow_privileged: u64,
+    mut out_lanes: [Lane],
+) -> u32 {
+    if ls.len() != 1 || out_lanes.len() != 1 || viewer > 1 || ls[0].state.phase != 2 { return 0 }
+    let .Some(belief) = parse_belief(belief_u64, belief_f64, allow_privileged != 0) else { return 0 }
+    let .Some(sample) = sample_parsed_lane(ls[0], viewer, belief, seed, allow_privileged != 0) else { return 0 }
+    out_lanes[0] = sample
+    1
+}
+
+priv fn sample_parsed_lane(lane: Lane, viewer: u64, belief: ParsedBelief, seed: u64, allow_privileged: bool) -> Option<Lane> {
+    let rng = SearchRng.new(seed)
+    let world = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+    let opp = 1 - viewer
+    let opp_deck: [u64; 40] = [0; 40]
+    let is_public = belief.mode != BELIEF_CHEAT && belief.mode != BELIEF_ORACLE
+    if !determinize_battle_with_deck(lane.state, viewer, belief, mut rng, allow_privileged, mut world, is_public, mut opp_deck) { return .None }
+    let decks = lane.decks
+    if is_public {
+        for i in 0..40 { decks[40 * opp + i] = opp_deck[i] }
+    }
+    .Some(Lane {
+        state: world,
+        decks,
+        seed,
+        first_pick: lane.first_pick,
+        starting: lane.starting,
+        steps: lane.steps,
+        max_agent_steps: lane.max_agent_steps,
+        max_game_turns: lane.max_game_turns,
+        episodes: lane.episodes,
+    })
+}
+
+// Each candidate starts from the same world and the same rollout RNG stream.
+// Flattened scores are indexed by [world, action]. No illegal action is scored.
+priv fn score_world(table: SeedTable, g: Battle, seed: u64, horizon: u64, mut seeded: Battle, mut child: Battle, mut scores: [f32]) {
+    let mask = g.mask()
+    let me = decide(g)
+    copy_battle_search(g, mut seeded, false)
+    seeded.random = table.seed(seed)
+    seeded.seeded = 1
+    for a in 0..112 {
+        if !mask.contains(a) { continue }
+        let rng = SearchRng.new(seed)
+        copy_battle_search(seeded, mut child, true)
+        apply_legal(mut child, a)
+        for _ in 0..96 {
+            if child.winner != 2 || child.turn >= g.turn + horizon { break }
+            let next = pick_rollout(child.mask(), mut rng)
+            apply_legal(mut child, next)
+        }
+        scores[a] = leaf(child, me)
+    }
+}
+
+@export("swb_plan")
+pub fn plan(ls: [Lane], pool: [u64], seed: u64, horizon: u64, mut scores: [f32]) -> u32 {
+    if ls.len() != 1 || ls[0].state.phase != 2 || ls[0].state.winner != 2 { return 0 }
+    if pool.len() == 0 || pool.len() > 4096 || scores.len() % 112 != 0 || scores.len() == 0 ||
+        scores.len() > 112 * 1024 || horizon == 0 || horizon > 12 { return 0 }
+    let base = projection(ls[0].state)
+    let me = decide(base)
+    let opp = 1 - me
+    let cards: [u16; 12288] = [0; 12288]
+    let size = prior_collection(base.players[opp].class_id, pool, mut cards)
+    if size == 0 { return 0 }
+    let rng = SearchRng.new(seed)
+    let table = SeedTable.new()
+    let world = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+    let seeded = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+    let child = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+    for w in 0..scores.len() / 112 {
+        copy_battle_search(base, mut world, false)
+        if !sample_prior_world(mut world, ls[0].state.players[opp].history, cards[..size], mut rng, me) { return 0 }
+        score_world(table, world, rng.next(), horizon, mut seeded, mut child, mut scores[w * 112..w * 112 + 112])
+    }
+    1
+}
+
+// Differential test entry for hypothetical worlds generated by an independent
+// public sampler. Row layout is both deck prefixes, opposing hand, rollout seed.
+@export("swb_fixed_worlds")
+pub fn fixed_worlds(ls: [Lane], rows: [u64], horizon: u64, mut scores: [f32]) -> u32 {
+    if ls.len() != 1 || ls[0].state.phase != 2 || ls[0].state.winner != 2 { return 0 }
+    if rows.len() % 90 != 0 || scores.len() != rows.len() / 90 * 112 || horizon == 0 || horizon > 12 { return 0 }
+    let base = projection(ls[0].state)
+    let me = decide(base)
+    let opp = 1 - me
+    if base.players[0].left > 40 || base.players[1].left > 40 { return 0 }
+    let table = SeedTable.new()
+    let world = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+    let seeded = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+    let child = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+    for w in 0..rows.len() / 90 {
+        copy_battle_search(base, mut world, false)
+        let off = w * 90
+        // Match viewer's deck prices/boosts to the provided deck permutation.
+        let used_me: [bool; 40] = [false; 40]
+        for j in 0..world.players[me].left {
+            let cid = rows[off + 40 * me + j]
+            let c = card_data(cid)
+            if c == 0 { return 0 }
+            let matched = for k in 0..base.players[me].left {
+                if !used_me[k] && (base.deck[40 * me + k] >> 32) == cid {
+                    used_me[k] = true
+                    world.deck[40 * me + j] = base.deck[40 * me + k]
+                    world.players[me].deck_prices[j] = base.players[me].deck_prices[k]
+                    world.players[me].boosts_deck[j] = base.players[me].boosts_deck[k]
+                    break true
+                }
+            } else { false }
+            if !matched {
+                world.deck[40 * me + j] = c
+                world.players[me].deck_prices[j] = DeckPrice {}
+                world.players[me].boosts_deck[j] = 0
+            }
+        }
+        for j in 0..world.players[opp].left {
+            let c = card_data(rows[off + 40 * opp + j])
+            if c == 0 { return 0 }
+            world.deck[40 * opp + j] = c
+            world.players[opp].deck_prices[j] = DeckPrice {}
+            world.players[opp].boosts_deck[j] = 0
+        }
+        for j in 0..world.players[opp].cards {
+            let c = card_data(rows[off + 80 + j])
+            if c == 0 { return 0 }
+            if (world.players[opp].shown[j]==0) { install_sample(mut world.players[opp], j, c) }
+        }
+        build_bag(mut world, 0)
+        build_bag(mut world, 1)
+        score_world(table, world, rows[off + 89], horizon, mut seeded, mut child, mut scores[w * 112..w * 112 + 112])
+    }
+    1
+}

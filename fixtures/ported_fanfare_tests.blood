@@ -1,0 +1,40 @@
+namespace swb
+
+test "play_trigger_ordering::lethal_spell_ends_game_before_play_listener" {
+    let g=port_lethal(67)
+    port_synthetic_crest(mut g,TEST_AUDIT_CARD_DRAW)
+    g.players[1].hp=3
+    let hand=g.players[0].cards
+    port_cast(mut g,10473310)
+    assert g.winner==0 && g.players[0].cards==hand
+}
+
+test "play_trigger_ordering::lethal_then_skipped_ops_ends_game_before_play_listener" {
+    for hp in 3..5 {
+        let g=port_lethal(68)
+        port_synthetic_crest(mut g,TEST_AUDIT_CARD_DRAW)
+        g.players[1].hp=hp
+        let hand=g.players[0].cards
+        g.played=captured(g,EV_CARD_PLAYED,0,0,10473310)
+        stage(mut g,Frame {tag:JOB_PLAYED,id:10473310,seat:0,data:CARD_SPELL})
+        submit(mut g,Frame {seat:0,id:10473310,trigger:TR_PLAY,pc:TEST_AUDIT_SKIPPED,data:CARD_SPELL})
+        drive(mut g)
+        assert g.players[1].hp==hp-3
+        if hp==3 { assert g.winner==0 && g.players[0].cards==hand }
+        else { assert g.winner==2 && g.players[0].cards==hand+1 }
+    }
+}
+
+test "play_trigger_ordering::deferred_clue_merge_survives_pending_target_choice_and_clone" {
+    let g=port_lethal(76)
+    port_cast(mut g,PORT_CLUE)
+    let target=port_token(mut g,1,10001130)
+    submit(mut g,Frame {seat:0,id:PORT_CLUE.to_u32(),trigger:TR_PLAY,pc:TEST_AUDIT_CLUE})
+    drive(mut g)
+    assert g.request.count!=0 && g.players[0].count==2
+    let copy=g.clone()
+    assert copy.step(45)
+    assert copy.players[1].board[locate(copy,target)].hp==2
+    assert copy.players[0].count==1 && copy.players[0].perm[0].clues==2 && copy.flow.top==0
+    assert g.players[0].count==2 && g.request.count!=0
+}

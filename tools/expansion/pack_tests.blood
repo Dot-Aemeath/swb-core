@@ -1,0 +1,211 @@
+namespace swb
+
+// Release-only scenarios. Source references and cross-language checks are in
+// tools/expansion/README.md. Use normal action IDs for plays and decisions.
+priv fn winter_fixture(id:u64,pp:u64) ->Battle {
+    let g=scenario(20261224,pp)
+    let info=definition(id)
+    assert book_index(id)>982 && info.collectible!=0
+    g.players[0].class_id=if info.leader==0 { 6 } else { info.leader.to_u64() }
+    give(mut g,0,id)
+    g.tape.enabled=1
+    g
+}
+
+priv fn winter_pick(mut g:Battle,obj:u32) {
+    assert g.request.count!=0
+    for i in 0..g.request.count {
+        if g.request.objects[i]==obj {
+            assert g.step(45+i)
+            return
+        }
+    }
+    assert false
+}
+
+priv fn winter_return(mut g:Battle) {
+    assert g.request.count==0 && g.active()==0 && g.step(0)
+    assert g.request.count==0 && g.active()==1 && g.step(0)
+    assert g.request.count==0 && g.active()==0
+}
+
+priv fn winter_die(mut g:Battle,s:u64,i:u64) {
+    assert i<g.players[s].count
+    mark_dead(mut g,s,i,4)
+    finish_damage(mut g)
+    drive(mut g)
+}
+
+priv fn winter_body(p:Player,i:u64,id:u64,attack:u64,hp:u64) {
+    assert i<p.count && (p.perm[i].amulet==0)
+    let u=p.board[i]
+    assert u.id==id && u.attack==attack && u.hp==hp
+}
+
+priv fn winter_crest(p:Player,id:u64) ->LeaderObject {
+    for i in 0..p.nleader {
+        let a=p.leader[i]
+        if a.cid.to_u64()==id && a.faith==0 { return a }
+    }
+    assert false
+    LeaderObject {}
+}
+
+test "winterfest::10361120_only_the_first_increase_on_each_own_turn_heals" {
+    let g=scenario(15,5)
+    g.players[0].hp=10
+    place(mut g,0,10361120)
+    place(mut g,0,10361120)
+    modify_stats(mut g,0,0,1,1,0)
+    drive(mut g)
+    assert g.players[0].hp==11
+    modify_stats(mut g,0,0,1,0,0)
+    modify_stats(mut g,0,1,0,1,0)
+    drive(mut g)
+    assert g.players[0].hp==12
+    assert g.step(0) && g.active()==1
+    modify_stats(mut g,0,0,0,1,0)
+    drive(mut g)
+    assert g.players[0].hp==12
+    assert g.step(0) && g.active()==0
+    assert g.step(40) && g.players[0].hp==13
+    modify_stats(mut g,0,0,0,1,0)
+    drive(mut g)
+    assert g.players[0].hp==13
+}
+
+test "winterfest::11101110_last_words_draw_only_a_two_cost_follower" {
+    let g=winter_fixture(11101110,3)
+    g.players[0].left=3
+    g.deck[0]=definition(11101110).packed
+    g.deck[1]=definition(11121110).packed
+    g.deck[2]=definition(11103310).packed
+    assert g.step(1) && g.players[0].cards==0
+    winter_die(mut g,0,0)
+    assert g.players[0].left==2 && g.players[0].cards==1
+    check_slot(g.players[0],0,11121110,2)
+}
+
+test "winterfest::11101310_requires_a_hand_follower_and_keeps_the_buff_on_play" {
+    let g=winter_fixture(11101310,2)
+    give(mut g,0,11102310)
+    assert !g.mask().contains(1)
+    give(mut g,0,90001110)
+    assert g.step(1) && g.request.kind==SELECT_HAND && g.request.count==1
+    assert g.step(45) && g.step(2)
+    winter_body(g.players[0],0,90001110,1,4)
+    assert g.players[0].board[0].max_hp==4
+}
+
+test "winterfest::11102110_two_reindeer_and_one_other_barrier" {
+    let g=winter_fixture(11102110,6)
+    assert g.step(1) && g.players[0].count==3
+    for i in 1..3 { winter_body(g.players[0],i,11161120,2,4) }
+    assert g.step(40) && g.request.count==2
+    let obj=at_board(g,0,2)
+    winter_pick(mut g,obj)
+    assert (g.players[0].board[0].kw&64)==0 && (g.players[0].board[1].kw&64)==0
+    assert (g.players[0].board[2].kw&64)==64
+}
+
+test "winterfest::11102310_enemy_follower_or_leader_share_the_same_prompt" {
+    let g=winter_fixture(11102310,1)
+    let foe=place(mut g,1,90021120)
+    assert g.step(1) && g.request.count==2
+    let alt=g.clone()
+    winter_pick(mut g,foe)
+    winter_pick(mut alt,object(REF_LEADER,1,0))
+    assert g.players[1].hp==20 && g.players[1].board[0].hp==1
+    assert alt.players[1].hp==19 && alt.players[1].board[0].hp==2
+}
+
+// The official 11103110 FAQ explicitly excludes Enhance from the replay.
+test "winterfest::11103110_fanfare_replay_does_not_repeat_enhance" {
+    for pp in 3..6 {
+        let g=winter_fixture(11103110,pp)
+        place(mut g,1,10002120)
+        use_card(mut g,11103110,pp==5)
+        assert g.step(45) && g.players[1].board[0].hp==7
+        let expected:u64=if pp==5 { 2 } else { 1 }
+        assert g.players[0].count==expected
+        if pp==5 { winter_body(g.players[0],1,11101110,2,2) }
+        assert g.step(40) && g.step(45) && g.players[1].board[0].hp==4
+        assert g.players[0].count==expected
+    }
+}
+
+test "winterfest::11103310_choose_snowmen_or_first_attack_per_turn" {
+    let g=winter_fixture(11103310,2)
+    g.players[0].hp=10
+    place(mut g,0,90021110)
+    place(mut g,0,90021110)
+    assert g.step(1) && g.request.kind==SELECT_MODE && g.request.count==2
+    let other=g.clone()
+    assert g.step(45) && g.players[0].count==4 && g.players[0].emblems==0
+    for i in 2..4 { winter_body(g.players[0],i,90001120,1,1) }
+    assert other.step(46) && other.players[0].count==2
+    assert winter_crest(other.players[0],11103310).countdown==5
+    assert other.step(10) && other.step(16) && other.players[0].hp==11
+    winter_return(mut other)
+    assert winter_crest(other.players[0],11103310).countdown==4
+    assert other.step(10) && other.players[0].hp==12
+}
+
+test "winterfest::11104110_neutral_threshold_spans_hand_and_deck_not_board" {
+    for held in 0..2 {
+        let g=winter_fixture(11104110,5)
+        for i in 0..11 { g.deck[i]=definition(90001110).packed }
+        if held==1 { give(mut g,0,90001110) }
+        place(mut g,0,90001110)
+        place(mut g,1,10002120)
+        assert g.step(1) && g.step(45)
+        winter_body(g.players[1],0,90001120,1,1)
+        assert g.step(41) && g.players[0].ep==1 && g.players[0].emblems==held
+        winter_body(g.players[0],1,11104110,5,6)
+        if held==1 {
+            winter_return(mut g)
+            assert g.step(40) && g.players[0].ep==1
+            winter_body(g.players[0],0,90001110,4,5)
+            winter_body(g.players[0],1,11104110,6,7)
+            place(mut g,0,90001110)
+            advance_follower(mut g,0,2,false,false)
+            drive(mut g)
+            assert g.players[0].ep==1 && g.players[0].board[0].attack==4
+        }
+    }
+}
+
+test "winterfest::11104120_three_steps_ignore_spells_and_stop_after_the_third" {
+    let g=winter_fixture(11104120,10)
+    give(mut g,0,11102310)
+    for _ in 0..4 { give(mut g,0,90021110) }
+    assert g.step(1) && (g.players[0].board[0].kw&70)==0
+    assert g.step(1) && g.step(45) && g.players[1].hp==19
+    assert g.step(1) && g.players[0].board[1].kw==2
+    assert g.step(1) && g.players[0].board[2].kw==68
+    assert g.step(1)
+    winter_body(g.players[0],3,90021110,4,4)
+    assert g.step(1)
+    winter_body(g.players[0],4,90021110,1,1)
+    assert g.players[0].board[4].kw==0 && g.players[0].perm[0].progress==3
+}
+
+test "winterfest::90001120_90001130_90001140_token_stats_and_action_masks" {
+    let g=scenario(3,4)
+    let ids:[u64;3]=[90001120,90001130,90001140]
+    for id in ids {
+        let c=definition(id)
+        assert c.tribe==22 && c.collectible==0 && c.leader==0
+        give(mut g,0,id)
+        assert g.step(1)
+    }
+    winter_body(g.players[0],0,90001120,1,1)
+    winter_body(g.players[0],1,90001130,1,3)
+    winter_body(g.players[0],2,90001140,2,1)
+    assert g.players[0].mana==0
+    assert !g.mask().contains(10) && !g.mask().contains(16) && g.step(22)
+    assert g.players[1].hp==18
+    place(mut g,1,90021120)
+    assert g.step(0) && !g.mask().contains(10)
+    assert !g.mask().contains(11) && g.mask().contains(12) && !g.mask().contains(13)
+}

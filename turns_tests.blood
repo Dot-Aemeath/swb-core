@@ -1,0 +1,15 @@
+namespace swb
+
+test "lib::engine::turns::tests::handoff_refuses_to_change_the_context_of_a_queued_event" {
+    for owner in 0..2 {
+        let g=duel(owner,10002120,false)
+        g.players[owner].played=3
+        let ev=captured(g,EV_TURN_ENDED,owner,0,0)
+        deliver(mut g,ev)
+        assert !handoff(mut g,owner)
+        assert g.active()==owner && g.turn==1 && g.players[owner].played==3 && g.flow.written==1
+        drive(mut g)
+        assert handoff(mut g,owner)
+        assert g.active()==1-owner && g.turn==2
+    }
+}

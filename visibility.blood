@@ -1,0 +1,277 @@
+namespace swb
+
+// A play reveals an identity but not the hand position. Keep the uncertain
+// interval in coordinates after the exit; never check the hidden cards' ids.
+priv fn forget_ambiguous(mut p:Player,tok:u64) {
+    if tok==0 { p.history.ndiscounts=0 }
+    let first:u64=9
+    let last:u64=0
+    let common=tok!=0
+    for j in 0..p.cards {
+        if (p.shown[j]!=0) || (tok!=0 && !could_match(p,j,tok)) { continue }
+        let h=p.held[j]
+        if first==9 {
+            first=j
+            if h.known_more==0 && h.known_less==0 && h.timed_more==0 && h.timed_less==0 { common=false }
+        }
+        last=j
+    }
+    if last<=first { return }
+    let base=p.held[first]
+    if common {
+        for j in first+1..=last {
+            let h=p.held[j]
+            if (p.shown[j]==0) && (h.known_more!=base.known_more || h.known_less!=base.known_less ||
+                h.timed_more!=base.timed_more || h.timed_less!=base.timed_less || h.tutor_source!=base.tutor_source) {
+                common=false
+                break
+            }
+        }
+    }
+    let shared=if tok!=0 { base.deck_step } else { 0 }
+    if shared!=0 {
+        for j in first+1..=last {
+            if (p.shown[j]==0) && p.held[j].deck_step!=shared { shared=0
+                break }
+        }
+    }
+    for j in first..=last {
+        if (p.shown[j]!=0) { continue }
+        if tok!=0 { retain_copy_price(mut p.history,p.held[j]) }
+        if !common { forget_runtime(mut p.held[j]) }
+        p.held[j].copy_kind=0
+        p.held[j].copy_group=0
+        p.held[j].copy_link=0
+        p.held[j].anonymous_width=0
+        p.held[j].known_copy=0
+        p.held[j].copy_history=0
+        p.held[j].copy_filter=0
+        p.held[j].deck_step=shared
+    }
+}
+
+priv fn reveal_exit(mut p:Player,i:u64,paid:u8) {
+    let tok=token(p.hand[i]>>32)
+    let known=p.shown[i]
+    if (p.has_copies!=0) {
+        if keep_grant_or_copy(mut p,i,tok) {
+            compact_hand(mut p,i)
+            return
+        }
+        record_copy_exit(mut p,i,tok,paid)
+    }
+    if (known==0) {
+        for j in 0..p.cards {
+            if (p.shown[j]!=0) && (p.hand[j]>>32)==(p.hand[i]>>32) { known=1
+                break }
+        }
+    }
+    if (p.shown[i]==0) && (p.history.fusion_links!=0) {
+        let drop=p.history.tutor_count!=0
+        if !drop {
+            for j in 0..p.cards {
+                if (p.shown[j]!=0) { continue }
+                let h=p.held[j]
+                if h.deck_step!=0 || h.copy_kind!=0 || h.known_copy!=0 || h.copy_history!=0 {
+                    drop=true
+                    break
+                }
+            }
+        }
+        if drop { p.history.fusion_links=0 }
+    }
+    conceal_exit(mut p,i)
+    if (p.shown[i]==0) && !only_copy_group(p,i) { forget_ambiguous(mut p,tok) }
+    let discounted=(p.shown[i]==0) && spend_copy_price(mut p,i,tok,paid)
+    if (known==0) && !discounted && p.held[i].copy_kind==0 && p.held[i].copy_history==0 && p.held[i].known_copy==0 {
+        public_deck_reveal(mut p,tok,p.held[i].deck_step)
+        retire_tutors(mut p.history,tok,paid,0)
+    }
+    compact_hand(mut p,i)
+}
+
+priv fn private_exit(mut p:Player,index:u64,material:u16) {
+    if material==0 {
+        p.uncertain_lo=0
+        p.uncertain_hi=0
+        for j in 0..p.cards { p.shown[j]=0 }
+    }
+    if (p.shown[index]==0) {
+        p.history.fusion_links=0
+        forget_ambiguous(mut p,0)
+        retire_tutors(mut p.history,0,255,material)
+    }
+    compact_hand(mut p,index)
+}
+
+priv fn conceal_exit(mut p: Player, index: u64) {
+    let lo: u64=9
+    let hi: u64=0
+    let first: u64=9
+    let last: u64=0
+    let crossed: u64=9
+    for i in 0..p.cards {
+        if (p.shown[i]!=0) {
+            if (p.hand[i]>>32)!=(p.hand[index]>>32) { continue }
+            first=std.num.min(first,i)
+            last=i
+        } else if !could_match(p,i,token(p.hand[index]>>32)) { continue }
+        lo=std.num.min(lo,i)
+        hi=i
+    }
+    let l=p.uncertain_lo
+    let r=p.uncertain_hi
+    if r>0 {
+        if hi<l {
+            l-=1
+            r-=1
+        } else if lo<r {
+            l=std.num.min(l,lo)
+            r=std.num.max(r-1,hi)
+        }
+    }
+    if hi>lo {
+        for i in lo..=hi {
+            if (p.shown[i]!=0) { crossed=i }
+        }
+    }
+    if crossed<9 {
+        if r==0 { l=lo }
+        l=std.num.min(lo,l)
+        r=std.num.max(hi,r)
+        if first<9 {
+            let same=true
+            let identical=true
+            if last>first {
+                let base=p.held[first]
+                for j in first..=last {
+                    if (p.shown[j]==0) { continue }
+                    let h=p.held[j]
+                    if (p.hand[j]>>32)!=(p.hand[index]>>32) || h.fusion!=0 || h.fused_at!=base.fused_at ||
+                        !same_public_origin(p,j,first) { same=false }
+                    if !same_hand_runtime(base,h) { identical=false }
+                }
+            }
+            if same {
+                let spent=if (p.shown[index]!=0) { index } else { first }
+                p.shown[spent]=0
+                forget_runtime(mut p.held[spent])
+                if !identical {
+                    for j in first..=last { if (p.shown[j]!=0) { forget_runtime(mut p.held[j]) } }
+                }
+            } else {
+                p.history.fusion_links=0
+                for j in first..=last {
+                    if (p.shown[j]!=0) && (p.hand[j]>>32)==(p.hand[index]>>32) { p.shown[j]=0
+                        forget_runtime(mut p.held[j]) }
+                }
+            }
+        }
+    }
+    let known: u64=0
+    for j in l..r {
+        if (p.shown[if j<index { j } else { j+1 }]!=0) { known+=1 }
+    }
+    p.uncertain_lo=0
+    p.uncertain_hi=0
+    if known>0 && l+known<r {
+        p.uncertain_lo=l
+        p.uncertain_hi=r
+    }
+}
+
+// A play reveals the definition but does not identify which physical copy
+// was played. Keep the owner's transformation visible only to its owner.
+priv fn private_origin(p:Player,i:u64) ->bool {
+    let h=p.held[i]
+    if h.origin>=4 { return h.origin==5 || (p.shown[i]==0) }
+    if h.origin==1 || h.origin==3 { return false }
+    if (p.created[i]==0) || p.hand[i]>>32>=90000000 { return false }
+    if h.origin==2 { return true }
+    let tok=token(p.hand[i]>>32)
+    for j in 0..p.cards {
+        if (p.shown[j]==0) && could_match(p,j,tok) { return true }
+    }
+    false
+}
+
+priv fn set_origin(mut g:Battle,obj:u32,origin:u8,concealed:bool) {
+    if origin<4 && !concealed { return }
+    let i=locate(g,obj)
+    if i==5 { return }
+    let s=owner_of(obj)
+    g.players[s].board[i].concealed=bit8(concealed)
+    g.players[s].perm[i].transformed=bit8(origin>=4)
+}
+
+// A disclosed discount can outlive the position of the copied card. It is
+// credit for one possible exit, independent of the unseen source identity.
+priv fn retain_copy_price(mut h:History,c:CardState) {
+    if c.copy_kind!=1 || c.anonymous_width!=0 || c.copy_link!=0 || h.ndiscounts>=9 { return }
+    if c.known_more!=0 || c.timed_less!=0 || c.timed_more!=0 { return }
+    let value=if c.known_less!=0 { c.known_less } else { byte(natural(-c.folded.to_i64())) }
+    if value==0 { return }
+    h.discounts[h.ndiscounts.to_u64()]=value
+    h.ndiscounts+=1
+}
+
+priv fn spend_copy_price(mut p:Player,i:u64,tok:u64,paid:u8) ->bool {
+    if p.history.ndiscounts==0 { return false }
+    let other:u64=0
+    for j in 0..p.cards { if i!=j && (p.shown[j]==0) { other+=1 } }
+    let cost=BOOK[tok].packed&127
+    let slot=p.held[i]
+    let possible=paid.to_u64()<cost && slot.copy_kind==0 && slot.copy_history==0 && slot.known_copy==0
+    let hit=false
+    let n:u64=0
+    for j in 0..p.history.ndiscounts.to_u64() {
+        let credit=p.history.discounts[j].to_u64()
+        if possible && !hit && cost-std.num.min(cost,credit)==paid.to_u64() { hit=true
+            continue }
+        p.history.discounts[n]=byte(credit)
+        n+=1
+    }
+    p.history.ndiscounts=byte(std.num.min(n,other))
+    hit
+}
+
+priv fn plain_public_hand(h:CardState) ->bool {
+    h.known_more==0 && h.known_less==0 && h.timed_more==0 && h.timed_less==0 &&
+        h.public_atk==0 && h.public_hp==0 && h.public_ability==0 && h.public_flags==0 &&
+        h.random_public==0 && h.public_evo==0 && h.public_boost==0
+}
+
+// With a single independent copy and one face-up grant, a matching play
+// cannot identify which was used. Transfer the public candidate pool, while
+// leaving the surviving physical card and its private runtime intact.
+priv fn keep_grant_or_copy(mut p:Player,i:u64,tok:u64) ->bool {
+    if p.cards<2 || p.uncertain_hi!=0 || (p.history.fusion_links!=0) { return false }
+    let slot:u64=9
+    let grant:u64=9
+    for j in 0..p.cards {
+        if (p.shown[j]==0) {
+            if slot!=9 { return false }
+            slot=j
+        } else if token(p.hand[j]>>32)==tok {
+            if grant!=9 { return false }
+            grant=j
+        }
+    }
+    if slot==9 || grant==9 { return false }
+    let prior=p.held[slot]
+    if prior.copy_kind!=1 || prior.copy_link!=0 || prior.anonymous_width!=0 || prior.folded!=0 ||
+        prior.folded_timed!=0 || !plain_public_hand(prior) { return false }
+    let shown=p.held[grant]
+    if shown.fusion!=0 || !plain_public_hand(shown) || ((p.created[grant]==0) && p.hand[grant]>>32<90000000) { return false }
+    merge_plain_candidate(mut p,slot,tok)
+    let survivor=if slot==i { grant } else { slot }
+    p.shown[survivor]=0
+    forget_runtime(mut p.held[survivor])
+    p.held[survivor].copy_kind=prior.copy_kind
+    p.held[survivor].copy_group=prior.copy_group
+    let lo=std.num.min(grant,slot)
+    let hi=std.num.max(grant,slot)
+    if hi>lo+1 { p.uncertain_lo=lo
+        p.uncertain_hi=hi }
+    true
+}

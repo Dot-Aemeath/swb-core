@@ -1,0 +1,153 @@
+namespace swb
+
+test "winterfest::11121110_the_coin_goes_to_the_opponent_even_on_overflow" {
+    let g=winter_fixture(11121110,2)
+    let full=g.clone()
+    for _ in 0..9 { give(mut full,1,90021110) }
+    assert g.step(1) && g.players[0].cards==2 && g.players[1].cards==1
+    check_slot(g.players[0],0,90021330,1)
+    check_slot(g.players[0],1,90021340,1)
+    check_slot(g.players[1],0,90021350,0)
+    assert (g.players[1].shown[0]!=0) && (g.players[1].created[0]!=0)
+    assert full.step(1) && full.players[0].cards==2 && full.players[1].cards==9
+    assert full.players[0].history.gy==0 && full.players[1].history.gy==1
+    assert full.players[1].history.cemetery[0].token.to_u64()==book_index(90021350)
+}
+
+test "winterfest::11121120_each_player_draws_from_their_own_deck_before_healing" {
+    let g=winter_fixture(11121120,5)
+    g.deck[34]=definition(90001120).packed
+    g.deck[75]=definition(90001130).packed
+    g.players[0].hp=15
+    g.players[1].hp=19
+    assert g.step(1) && g.players[0].cards==1 && g.players[1].cards==1
+    check_slot(g.players[0],0,90001120,1)
+    check_slot(g.players[1],0,90001130,1)
+    assert g.players[0].hp==17 && g.players[1].hp==20
+    assert tape_index(g,3,true)<tape_index(g,16,false)
+}
+
+test "winterfest::11121310_draw_always_precedes_the_optional_dagger" {
+    for n in 1..3 {
+        let g=winter_fixture(11121310,n)
+        use_card(mut g,11121310,n==2)
+        assert g.players[0].left==34 && g.players[0].cards==n
+        check_slot(g.players[0],0,90021120,1)
+        if n==2 { check_slot(g.players[0],1,90021310,1) }
+    }
+}
+
+test "winterfest::11122110_enhance_changes_one_summon_to_two" {
+    for n in 2..4 {
+        let g=winter_fixture(11122110,n)
+        use_card(mut g,11122110,n==3)
+        assert g.players[0].count==n
+        for i in 1..n { winter_body(g.players[0],i,90001120,1,1) }
+    }
+}
+
+test "winterfest::11122120_each_snow_knight_evolves_and_draws_once" {
+    for n in 0..2 {
+        let g=winter_fixture(11122120,5+2*n)
+        place(mut g,1,90001120)
+        use_card(mut g,11122120,n==1)
+        assert g.players[0].count==2+n && g.players[0].cards==1+n && g.players[0].ep==2
+        assert (g.players[0].board[0].kw&8)!=0
+        for i in 1..2+n {
+            winter_body(g.players[0],i,90001130,3,5)
+            assert (g.players[0].board[i].evolved!=0)
+        }
+        assert g.players[0].evolved_count==1+n
+    }
+}
+
+test "winterfest::11122310_destruction_precedes_the_ambush_summon" {
+    let g=winter_fixture(11122310,7)
+    assert !g.mask().contains(1)
+    place(mut g,1,10002120)
+    assert g.step(1) && g.step(45)
+    assert g.players[1].count==0 && tape_index(g,20,false)<tape_index(g,9,false)
+    winter_body(g.players[0],0,10221120,4,5)
+    assert (g.players[0].board[0].kw&16)!=0
+}
+
+test "winterfest::11123110_max_enhance_replaces_the_refund_but_keeps_both_gifts" {
+    for i in 0..3 {
+        let pp:[u64;3]=[3,4,6]
+        let refund:[u64;3]=[0,1,3]
+        let g=winter_fixture(11123110,pp[i])
+        use_card(mut g,11123110,i!=0)
+        assert g.players[0].mana==refund[i] && g.players[0].cards==i
+        assert (g.players[0].board[0].kw&3)==2
+        if i>=1 { check_slot(g.players[0],0,90001130,1) }
+        if i==2 { check_slot(g.players[0],1,90001140,2) }
+    }
+}
+
+test "winterfest::11123310_highest_enhance_keeps_evolution_and_buffs_existing_snowmen" {
+    for n in 0..3 {
+        let g=winter_fixture(11123310,1+2*n)
+        place(mut g,0,90001130)
+        place(mut g,0,90021120)
+        place(mut g,1,90001130)
+        use_card(mut g,11123310,n>0)
+        let count:u64=if n==2 { 2 } else { 1 }
+        assert g.players[0].count==2+count
+        for i in 2..2+count {
+            let stats:u64=if n==2 { 4 } else if n==1 { 3 } else { 1 }
+            winter_body(g.players[0],i,90001120,stats,stats)
+            assert g.players[0].board[i].evolved==bit8((n!=0))
+        }
+        let plus=bit_if(n==2,1)
+        winter_body(g.players[0],0,90001130,1+plus,3+plus)
+        winter_body(g.players[0],1,90021120,2,2)
+        winter_body(g.players[1],0,90001130,1,3)
+    }
+}
+
+test "winterfest::11124110_ignores_ward_but_only_enhance_grants_the_strike" {
+    for n in 0..2 {
+        let g=winter_fixture(11124110,5+4*n)
+        place(mut g,1,10001130)
+        place(mut g,1,10002120)
+        use_card(mut g,11124110,n==1)
+        assert (g.players[0].board[0].kw&5)==1 && g.players[0].count==1+2*n
+        if n==1 {
+            winter_body(g.players[0],1,90001140,2,1)
+            winter_body(g.players[0],2,90001130,1,3)
+        }
+        assert g.step(40) && g.step(10) && g.players[1].hp==15
+        if n==1 {
+            assert g.players[1].count==1
+            winter_body(g.players[1],0,10002120,10,5)
+        } else {
+            assert g.players[1].count==2
+            winter_body(g.players[1],0,10001130,4,5)
+            winter_body(g.players[1],1,10002120,10,10)
+        }
+    }
+}
+
+test "winterfest::11124110_granted_strike_kills_the_declared_target_and_pays_one_bonus" {
+    let g=winter_fixture(11124110,9)
+    place(mut g,1,10001130)
+    place(mut g,1,10001130)
+    assert g.step(79) && g.step(106) && g.step(11)
+    assert g.players[1].count==0 && g.players[1].hp==19
+    assert tape_count(g,20)==2 && tape_count(g,18)==3
+    assert !g.mask().contains(10)
+}
+
+test "winterfest::11124120_damage_reads_live_countdown_including_snowman_entries" {
+    let g=winter_fixture(11124120,5)
+    place(mut g,1,10002120)
+    assert g.step(79) && winter_crest(g.players[0],11124120).countdown==3
+    assert g.step(40) && (g.players[0].board[0].kw&8)!=0
+    winter_body(g.players[0],1,90001120,1,1)
+    assert winter_crest(g.players[0],11124120).countdown==4
+    give(mut g,0,90001130)
+    assert g.step(1) && winter_crest(g.players[0],11124120).countdown==5
+    assert g.step(0) && g.players[1].board[0].hp==6
+    assert g.step(0) && winter_crest(g.players[0],11124120).countdown==4
+    assert g.step(0) && g.players[1].board[0].hp==3
+}

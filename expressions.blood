@@ -1,0 +1,246 @@
+namespace swb
+
+// Conditions may depend on a target which has not yet been chosen. Keep
+// that case distinct from a false predicate during offer and mode checks.
+priv const UNRESOLVED:i64 = -2000000000
+
+@inline
+priv fn compare_numbers(a:i64,b:i64,op:u8) -> bool {
+    match op {
+        CMP_LT => a<b,
+        CMP_LE => a<=b,
+        CMP_EQ => a==b,
+        CMP_NE => a!=b,
+        CMP_GT => a>b,
+        _ => a>=b
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn compare_target(g:Battle,f:Frame,e:Expr,obj:u32) -> i64 {
+    let k=e.kind
+    let x=e.value.to_i64()
+    if obj==0 && k!=X_TARGET_ATTACK && k!=X_TARGET_HEALTH { return UNRESOLVED }
+    let owner=owner_of(obj)
+    let j=locate(g,obj)
+    if k==X_TARGET_IS_OWN { return truth(obj!=0 && owner==f.seat.to_u64()) }
+    if j==5 && obj!=0 {
+        for i in 0..g.flow.bound {
+            let b=g.flow.bindings[i]
+            if b.subject==obj && b.scope==f.scope {
+                if k==X_TARGET_CARD_TYPE_IS { return truth(b.category==e.category) }
+                if k==X_TARGET_HEALTH { return b.life.to_i64() }
+                if k==X_TARGET_ATTACK { return b.amount.to_i64() }
+                if k==X_TARGET_HAS_LAST_WORDS { return truth((b.last!=0)) }
+                if k==X_TARGET_HAS_KEYWORD { return truth((b.kw&e.keyword)!=0) }
+            }
+        }
+    }
+    if k==X_TARGET_CARD_TYPE_IS {
+        if j<5 { return truth(board_category(g.players[owner],j)==e.category) }
+        return truth(definition(subject_id(g,obj)).category==e.category)
+    }
+    if j==5 { return 0 }
+    if k==X_TARGET_HAS_LAST_WORDS { return truth(words_present(g.players[owner],j)) }
+    if (g.players[owner].perm[j].amulet!=0) { return 0 }
+    let u=g.players[owner].board[j]
+    match k {
+        X_TARGET_ATTACK => u.attack.to_i64(),
+        X_TARGET_HEALTH => u.hp.to_i64(),
+        X_TARGET_ATTACK_AT_MOST => truth(u.attack.to_i64()<=x),
+        X_TARGET_HEALTH_AT_MOST => truth(u.hp.to_i64()<=x),
+        X_TARGET_HEALTH_AT_LEAST => truth(u.hp.to_i64()>=x),
+        X_TARGET_HAS_KEYWORD => truth((unit_keywords(g.players[owner],j)&e.keyword)!=0),
+        _ => 0
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn source_value(g:Battle,f:Frame,k:u8,x:i64,kind:u8) ->i64 {
+    let s=f.seat.to_u64()
+    let i=locate(g,f.source)
+    let a=f.attack.to_i64()
+    let h=f.health.to_i64()
+    let missing:i64=0
+    let evolved=(f.flags&1)!=0
+    let promoted=(f.flags&2)!=0
+    let cat=f.data
+    if i<5 {
+        let u=g.players[s].board[i]
+        a=u.attack.to_i64()
+        h=u.hp.to_i64()
+        missing=u.max_hp.to_i64()-h
+        evolved=(u.evolved!=0)
+        promoted=(u.super!=0)
+        cat=board_category(g.players[s],i)
+    }
+    match k {
+        X_SOURCE_ATTACK => a,
+        X_SOURCE_HEALTH => h,
+        X_SOURCE_MISSING_HEALTH => missing,
+        X_SOURCE_EVOLVED => truth(evolved),
+        X_SOURCE_SUPER_EVOLVED => truth(promoted),
+        X_SOURCE_HEALTH_AT_MOST => truth(cat==CARD_FOLLOWER && h<=x),
+        X_SOURCE_CARD_TYPE_IS => truth(cat==kind),
+        X_SOURCE_SPELLBOOST_COUNT => f.spells.to_i64(),
+        X_SOURCE_SPELLBOOST_COUNT_AT_LEAST => truth(f.spells.to_i64()>=x),
+        X_SOURCE_FUSION_COUNT_AT_LEAST => truth(f.count.to_i64()>=x),
+        X_SOURCE_FUSION_DISTINCT_NAME_COUNT => f.distinct.to_i64(),
+        X_SOURCE_COST => f.price.to_i64(),
+        X_SOURCE_COST_EQUALS => truth(f.price.to_i64()==x),
+        _ => 0
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn binding_value(g:Battle,f:Frame,e:Expr) ->i64 {
+    let n:i64=0
+    let t=Binding {}
+    for i in 0..g.flow.bound {
+        let b=g.flow.bindings[i]
+        if b.key==e.key && b.scope==f.scope && b.subject!=0 {
+            n+=1
+            t=b
+        }
+    }
+    if e.kind==X_BOUND_TARGET_COUNT { return n }
+    if n!=1 { return 0 }
+    if e.kind==X_BOUND_CARD_COST { return t.cost.to_i64() }
+    if e.kind==X_BOUND_CARD_ATTACK { return t.amount.to_i64() }
+    let i=locate(g,t.subject)
+    if i<5 { return g.players[owner_of(t.subject)].board[i].hp.to_i64() }
+    0
+}
+
+priv fn related_price(g:Battle,f:Frame) ->bool {
+    let price=f.event_cost.to_u64()
+    for s in 0..2 {
+        for j in 0..g.players[s].count {
+            if board_price(g.players[s],j)==price && at_board(g,s,j)!=f.event { return true }
+        }
+    }
+    false
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn measure(g:Battle,f:Frame,e:Expr) ->i64 {
+    let s=f.seat.to_u64()
+    let p: view Player = g.players[s]
+    let q: view Player = g.players[1-s]
+    let n=natural(e.value.to_i64())
+    let code=e.filter
+    let hp=if (f.flags&1024)!=0 { f.health.to_u64() } else { p.hp }
+    match e.kind {
+        X_CONTROLLER_BOARD_COUNT => board_count(p,code).to_i64(),
+        X_OPPONENT_BOARD_COUNT => board_count(q,code).to_i64(),
+        X_CONTROLLER_HAND_COUNT => filtered_hand(p,code).to_i64(),
+        X_CONTROLLER_HAND_COUNT_AT_LEAST => truth(filtered_hand(p,code)>=n),
+        X_CONTROLLER_HEALTH_AT_MOST => truth(hp<=n),
+        X_CONTROLLER_LEADER_DAMAGED_THIS_TURN => truth((p.hurt!=0)),
+        X_CONTROLLER_HEALTH => hp.to_i64(),
+        X_OPPONENT_HEALTH => q.hp.to_i64(),
+        X_CONTROLLER_DECK_COUNT => {
+            let count:i64=0
+            for i in 0..p.left {
+                if match_entry(code,definition(deck_at(g,s,i)>>32).packed) { count+=1 }
+            }
+            count
+        },
+        X_SOURCE_EMBLEM_COUNTDOWN => {
+            let obj=if f.emblem!=0 { f.emblem } else { f.source }
+            let j=leader_slot(g,obj)
+            if j!=12 && p.leader[j].countdown!=0 { p.leader[j].countdown.to_i64()-1 } else { 0 }
+        },
+        X_CONTROLLER_HEALTH_GREATER_THAN_OPPONENT => truth(hp>q.hp),
+        X_CONTROLLER_BOARD_HAS => truth(board_count(p,code)>=std.num.max(n,1)),
+        X_CONTROLLER_BOARD_COUNT_AT_LEAST => truth(p.count>=n),
+        X_CONTROLLER_HAND_SAME_CURRENT_COST_COUNT_AT_LEAST => truth(same_cost(p,n)),
+        X_CONTROLLER_HAND_TOP_BASE_COST_SUM_GREATER_THAN_OPPONENT => truth(high_prices(p,n)>high_prices(q,n)),
+        X_CONTROLLER_MAX_MANA_AT_LEAST => truth(p.maximum>=n),
+        X_OPPONENT_MAX_MANA_AT_LEAST => truth(q.maximum>=n),
+        X_OPPONENT_LEADER_MISSING_HEALTH => q.max_hp.to_i64()-q.hp.to_i64(),
+        X_CONTROLLER_DECK_HAS_NO_DUPLICATES => truth(unique_names(g,s)),
+        X_CONTROLLER_COOPERATION_AT_LEAST => truth((if (f.flags&4)!=0 { f.rally.to_u64() } else { p.rally })>=n),
+        X_CONTROLLER_OVERFLOW => truth(p.maximum>=7),
+        X_CONTROLLER_COMBO => p.played.to_i64(),
+        X_CONTROLLER_COMBO_AT_LEAST => truth(p.played>=n),
+        X_CONTROLLER_FOLLOWER_ATTACKS_THIS_TURN_AT_MOST => truth(p.attacks<=n),
+        X_CONTROLLER_FOLLOWER_LEADER_ATTACKS_LAST_TURN => p.previous_face.to_i64(),
+        X_CONTROLLER_EVOLUTIONS_THIS_MATCH_AT_LEAST => truth(p.evolved_count>=n),
+        X_CONTROLLER_SUPER_EVOLUTION_UNLOCKED => truth(p.turns+bit_if(s!=g.first,1)>=7),
+        X_CONTROLLER_EMBLEM_COUNT => p.emblems.to_i64(),
+        X_CONTROLLER_EARTH_SIGILS => counts_on_board(p,true).to_i64(),
+        X_CONTROLLER_CLUES => counts_on_board(p,false).to_i64(),
+        X_CONTROLLER_AMULETS_ACTIVATED_THIS_TURN => {
+            let total:i64=0
+            for i in 0..p.activities {
+                let row=p.history.actions[i].to_u64()
+                if row>>12==3 && match_entry(code,BOOK[row&4095].packed) { total+=1 }
+            }
+            total
+        },
+        X_CONTROLLER_ENTERED_FOLLOWER_COUNT => entered_count(p,code,false).to_i64(),
+        X_CONTROLLER_ENTERED_FOLLOWER_DISTINCT_COUNT => entered_count(p,code,true).to_i64(),
+        X_CONTROLLER_ENTERED_FOLLOWER_COUNT_AT_LEAST => truth(entered_count(p,code,false)>=n),
+        X_CONTROLLER_ENTERED_FOLLOWER_DISTINCT_COUNT_AT_LEAST => truth(entered_count(p,code,true)>=n),
+        X_CONTROLLER_DESTROYED_FOLLOWER_BASE_ATTACK_SUM_THIS_TURN => total_destroyed(g,s,code,true).to_i64(),
+        X_CONTROLLER_DESTROYED_FOLLOWER_BASE_HEALTH_SUM_THIS_TURN => total_destroyed(g,s,code,false).to_i64(),
+        X_CONTROLLER_PLAYED_DISTINCT_BASE_COST_COUNT => {
+            let bits=p.history.costs
+            let total:i64=0
+            while bits>0 {
+                total+=1
+                bits=bits&(bits-1)
+            }
+            total
+        },
+        X_DISTRIBUTED_VALUE => f.counter.to_i64(),
+        X_LISTENER_ACTIVATION_COUNT_EQUALS => truth(f.active.to_u64()==n),
+        X_BOARD_HAS_OTHER_CARD_WITH_EVENT_SOURCE_BASE_COST => truth(f.event_id!=0 && related_price(g,f)),
+        X_ATTACK_TARGET_EXISTS => truth(f.target!=0 && area(f.target)==REF_BOARD),
+        _ => source_value(g,f,e.kind,e.value.to_i64(),e.category)
+    }
+}
+
+@overflow(wrap)
+priv fn evaluate_node(g:Battle,f:Frame,code:u16,obj:u32) ->i64 {
+    if code==0 { return 1 }
+    let e=EXPRESSIONS[code.to_u64()]
+    let k=e.kind
+    if k==X_CONSTANT { return e.value.to_i64() }
+    if e.left!=0 {
+        let left=evaluate_node(g,f,e.left,obj)
+        if k==X_AND && left==0 { return 0 }
+        if k==X_OR && left==1 { return 1 }
+        if k==X_NEGATE { return -left }
+        if k==X_NOT { return if left==UNRESOLVED { UNRESOLVED } else { truth(left==0) } }
+        let right=evaluate_node(g,f,e.right,obj)
+        if k==X_AND && right==0 { return 0 }
+        if k==X_OR && right==1 { return 1 }
+        if left==UNRESOLVED || right==UNRESOLVED { return UNRESOLVED }
+        match k {
+            X_ADD => left+right,
+            X_SUBTRACT => std.num.max(left-right,0),
+            X_MULTIPLY => left*right,
+            X_COMPARE => truth(compare_numbers(left,right,e.op)),
+            X_AND => truth(left!=0 && right!=0),
+            X_OR => truth(left!=0 || right!=0),
+            _ => 0
+        }
+    } else if k>=X_TARGET_ATTACK && k<=X_TARGET_IS_OWN {
+        compare_target(g,f,e,obj)
+    } else if e.key!=0 {
+        binding_value(g,f,e)
+    } else {
+        measure(g,f,e)
+    }
+}
+
+@inline
+priv fn condition(g:Battle,f:Frame,code:u16,obj:u32) -> bool {
+    code==0 || evaluate_node(g,f,code,obj)==1
+}

@@ -1,0 +1,159 @@
+namespace swb
+
+// Validate lifetime and relative seat together. Permanent changes cannot
+// have a turn owner, and a timed change cannot omit its expiry boundary.
+priv fn live_expiry(duration:str,owner:Option<i64>,turn:u64) ->Option<u8> {
+    if duration=="permanent" { return if owner is .None { .Some(0) } else { .None } }
+    if duration=="while_source_in_play" && owner is .None { return .Some(0) }
+    let .Some(seat)=owner else { return .None }
+    if seat<0 || seat>1 { return .None }
+    if duration=="while_source_in_play" { return .Some(0) }
+    if duration!="until_end_of_turn" && duration!="until_end_of_opponent_turn" &&
+        duration!="until_end_of_controller_turn" && duration!="until_start_of_next_turn" &&
+        duration!="until_start_of_controller_next_turn" { return .None }
+    .Some(byte(turn+seat.to_u64()))
+}
+
+priv fn live_duration(reset:u8,turn:u64) ->str {
+    if reset==0 { "permanent" }
+    else if reset.to_u64()==turn { "until_end_of_turn" }
+    else { "until_end_of_opponent_turn" }
+}
+
+priv fn live_expiring_seat(reset:u8,turn:u64,active:u64,viewer:u64) ->Option<i64> {
+    if reset==0 { return .None }
+    .Some((active^viewer^bit_if(reset.to_u64()!=turn,1)).to_i64())
+}
+
+priv fn valid_live_delta(n:i64) ->bool { n>= -32767 && n<=32767 }
+
+priv fn live_temporary_stats(mut a:Permanent,v:LiveStats,now:bool) ->bool {
+    let atk=v.atk+(if now { a.buff_now.to_i64() } else { a.buff_later.to_i64() })
+    let hp=v.hp+(if now { a.life_now.to_i64() } else { a.life_later.to_i64() })
+    if !valid_live_delta(atk) || !valid_live_delta(hp) { return false }
+    if now { a.buff_now=atk.to_i16()
+        a.life_now=hp.to_i16() }
+    else { a.buff_later=atk.to_i16()
+        a.life_later=hp.to_i16() }
+    true
+}
+
+priv fn live_cost_mode(mode:str) ->u8 {
+    if mode=="set" { COST_SET }
+    else if mode=="add" { COST_ADD }
+    else if mode=="subtract" { COST_SUBTRACT }
+    else if mode=="halve_round_up" { COST_HALVE_ROUND_UP }
+    else { 255 }
+}
+
+priv fn recover_prices(modifiers:[WireCost],turn:u64,price:u64,mut h:CardState) ->bool {
+    let base=price.to_i64()
+    let current=base
+    let fixed=base
+    for m in modifiers {
+        let .Some(reset)=live_expiry(m.duration,m.expires_for_player,turn) else { return false }
+        let mode=live_cost_mode(m.value.mode)
+        let n=m.value.amount
+        if mode==255 || !valid_live_delta(n) { return false }
+        current=apply_price(current,n,mode)
+        if reset==0 { fixed=apply_price(fixed,n,mode)
+            h.flags=h.flags|4 }
+        else { h.reset_at=reset
+            h.flags=h.flags|8 }
+        if !valid_live_delta(current-base) || !valid_live_delta(fixed-base) { return false }
+    }
+    h.cost=(current-base).to_i16()
+    h.baseline=if h.reset_at!=0 { (fixed-base).to_i16() } else { 0 }
+    true
+}
+
+priv fn recover_stats(modifiers:[WireStats],turn:u64,mut h:CardState) ->bool {
+    let atk:i64=0
+    let hp:i64=0
+    for m in modifiers {
+        let .Some(reset)=live_expiry(m.duration,m.expires_for_player,turn) else { return false }
+        if !valid_live_delta(m.value.atk) || !valid_live_delta(m.value.hp) { return false }
+        atk+=m.value.atk
+        hp+=m.value.hp
+        if !valid_live_delta(atk) || !valid_live_delta(hp) { return false }
+        if reset!=0 {
+            if reset.to_u64()==turn {
+                let b=h.buff_now.to_i64()+m.value.atk
+                let l=h.life_now.to_i64()+m.value.hp
+                if !valid_live_delta(b) || !valid_live_delta(l) { return false }
+                h.buff_now=b.to_i16()
+                h.life_now=l.to_i16()
+            } else {
+                let b=h.buff_later.to_i64()+m.value.atk
+                let l=h.life_later.to_i64()+m.value.hp
+                if !valid_live_delta(b) || !valid_live_delta(l) { return false }
+                h.buff_later=b.to_i16()
+                h.life_later=l.to_i16()
+            }
+        }
+    }
+    h.atk=atk.to_i16()
+    h.hp=hp.to_i16()
+    true
+}
+
+priv fn wire_price(mut entries:Vec<WireCost>,delta:i64,reset:u8,g:Battle,viewer:u64) {
+    if delta==0 { return }
+    let value=LiveCost {mode:if delta<0 { "subtract" } else { "add" },amount:if delta<0 { -delta } else { delta }}
+    entries.push(WireCost {value,duration:live_duration(reset,g.turn),
+        expires_for_player:live_expiring_seat(reset,g.turn,g.active(),viewer)})
+}
+
+priv fn wire_prices(cost:i16,base:i16,reset:u8,g:Battle,viewer:u64) ->Vec<WireCost> {
+    let entries:Vec<WireCost>=[]
+    let fixed=if reset==0 { cost.to_i64() } else { base.to_i64() }
+    wire_price(mut entries,fixed,0,g,viewer)
+    wire_price(mut entries,cost.to_i64()-fixed,reset,g,viewer)
+    entries
+}
+
+priv fn wire_stats(atk:i16,hp:i16) ->Vec<WireStats> {
+    let entries:Vec<WireStats>=[]
+    if atk!=0 || hp!=0 {
+        let value=LiveStats {atk:atk.to_i64(),hp:hp.to_i64()}
+        entries.push(WireStats {value,duration:"permanent"})
+    }
+    entries
+}
+
+priv fn wire_hand_stats(h:CardState,g:Battle,viewer:u64) ->Vec<WireStats> {
+    let entries:Vec<WireStats>=[]
+    let fixed_atk=h.atk.to_i64()-h.buff_now.to_i64()-h.buff_later.to_i64()
+    let fixed_hp=h.hp.to_i64()-h.life_now.to_i64()-h.life_later.to_i64()
+    if fixed_atk!=0 || fixed_hp!=0 {
+        entries.push(WireStats {value:LiveStats {atk:fixed_atk,hp:fixed_hp},duration:"permanent"})
+    }
+    if h.buff_now!=0 || h.life_now!=0 {
+        entries.push(WireStats {value:LiveStats {atk:h.buff_now.to_i64(),hp:h.life_now.to_i64()},
+            duration:"until_end_of_turn",
+            expires_for_player:live_expiring_seat(byte(g.turn),g.turn,g.active(),viewer)})
+    }
+    if h.buff_later!=0 || h.life_later!=0 {
+        entries.push(WireStats {value:LiveStats {atk:h.buff_later.to_i64(),hp:h.life_later.to_i64()},
+            duration:"until_end_of_opponent_turn",
+            expires_for_player:live_expiring_seat(byte(g.turn+1),g.turn,g.active(),viewer)})
+    }
+    entries
+}
+
+priv fn known_prices(rows:[WireCost],turn:u64,base_price:u64,mut h:CardState,own:bool) ->bool {
+    let k=CardState {}
+    if !recover_prices(rows,turn,base_price,mut k) { return false }
+    if !own {
+        h.cost=k.cost
+        h.baseline=k.baseline
+        h.reset_at=k.reset_at
+        h.flags=h.flags|k.flags
+    }
+    for row in rows {
+        let op=Instruction {mode:live_cost_mode(row.value.mode),duration:byte(bit_if(row.duration!="permanent",1))}
+        note_price(mut h,op,row.value.amount,base_price)
+    }
+    h.public_cost=k.cost
+    true
+}

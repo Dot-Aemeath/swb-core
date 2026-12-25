@@ -1,0 +1,4 @@
+namespace swb
+
+@inline
+priv fn bit8(b:bool) ->u8 { if b { 1 } else { 0 } }

@@ -1,0 +1,1994 @@
+namespace swb
+
+// Ported core mechanics parity tests across 13 Rust suites:
+// dynamic_amounts, spellboost_timing (missing 10), rally_fanfare_self,
+// draw_interactions, hand_copy_and_zones, exact_copies, leader_max_health,
+// follower_suppression (missing 3), random_target_sets, kururu_health_decrease,
+// command_entry, faith_games, nested_faith.
+
+priv const PCM_FILLER:u64=10001110
+priv const PCM_MAMMOTH:u64=10002120
+priv const PCM_OVER_DIMENSION:u64=10134310
+priv const PCM_BLAZE_DESTROYER:u64=10032120
+priv const PCM_STORM_BLAST:u64=10131320
+priv const PCM_SLAVE_CALL:u64=10731310
+priv const PCM_TETRA_LATICA:u64=10834110
+priv const PCM_RUNEBLADE:u64=10131110
+priv const PCM_WAMDUS:u64=10434110
+priv const PCM_HOMEWORK:u64=10133310
+priv const PCM_GROWN:u64=90033310
+
+priv const PCM_SILENT_GILDARIA:u64=10224110
+priv const PCM_ATTUNE_GILDARIA:u64=10724110
+priv const PCM_BUNNY_BARON:u64=10824110
+
+priv const PCM_IMARI:u64=10574120
+priv const PCM_CHARGE:u64=10171320
+priv const PCM_AETHER:u64=10264110
+priv const PCM_CUTTHROAT:u64=10974110
+priv const PCM_BANE:u64=10071130
+priv const PCM_HYPHAE:u64=11014120
+priv const PCM_TRAPPER:u64=10711120
+
+priv const PCM_SAVIOR_SPELL:u64=10802310
+priv const PCM_SKY_AXE:u64=90074320
+priv const PCM_FUSER:u64=10933110
+priv const PCM_KEEP:u64=10031110
+priv const PCM_WARD_FOLLOWER:u64=10001120
+
+priv const PCM_MARLON:u64=10811110
+priv const PCM_AXIA:u64=10374110
+
+priv const PCM_KURURU:u64=10314110
+priv const PCM_GILNELISE:u64=10304120
+priv const PCM_FAIRY:u64=90011110
+priv const PCM_TRIDENT:u64=10763210
+
+priv fn pcm_clear_hand(mut g:Battle,s:u64) {
+    g.players[s].cards=0
+    g.players[s].hand_watch=0
+    for i in 0..9 {
+        g.players[s].hand[i]=0
+        g.players[s].held[i]=CardState {}
+        g.players[s].shown[i]=0
+        g.players[s].created[i]=0
+        g.players[s].boosts[i]=0
+        g.players[s].spells[i]=0
+    }
+}
+
+priv fn pcm_dyn_game(me:u64,hand:[u64]) ->Battle {
+    let cards:[u64;80]=[definition(PCM_FILLER).packed;80]
+    let .Some(o)=deal_first(SeedTable.new(),cards,23,me) else {
+        assert false
+        return scenario(23,10)
+    }
+    let g=from_exchange(o)
+    let cls:u64=if hand.len()==0 { 4 } else { std.num.max(definition(hand[0]).leader.to_u64(),1) }
+    g.players[me].class_id=cls
+    g.players[1-me].class_id=6
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    pcm_clear_hand(mut g,me)
+    g.players[me].mana=10
+    g.players[me].maximum=10
+    for id in hand { give(mut g,me,id) }
+    g
+}
+
+priv fn pcm_dyn_follower(mut g:Battle,owner:u64,id:u64) ->u32 {
+    let obj=summon_via(mut g,owner,definition(id).packed,0,false,0)
+    assert obj!=0
+    drive(mut g)
+    obj
+}
+
+priv fn pcm_crystallize_mode(id:u64) ->u64 {
+    let j=definition(id).modes.to_u64()
+    while j!=0 {
+        let f=FORMS[j]
+        if f.kind==MODE_CRYSTALLIZE { return j }
+        if f.more==0 { break }
+        j+=1
+    }
+    0
+}
+
+priv fn pcm_dyn_amulet(mut g:Battle,owner:u64,id:u64) {
+    let mode:u64=if id==10661110 { pcm_crystallize_mode(id) } else { 0 }
+    let obj=enter_card(mut g,owner,definition(id).packed,mode,false,false,0)
+    assert obj!=0
+    let j=locate(g,obj)
+    if id==90001210 { g.players[owner].perm[j].clues=3 }
+    if id==90031210 { g.players[owner].perm[j].earth=3 }
+}
+
+priv fn pcm_has_evolved(p:Player,id:u64) ->bool {
+    for i in 0..p.count {
+        if (p.perm[i].amulet==0) && p.board[i].id==id && (p.board[i].evolved!=0) { return true }
+    }
+    false
+}
+
+priv fn pcm_has_emblem(p:Player,source_id:u64) ->bool {
+    let code=port_emblem_code(source_id)
+    for i in 0..p.nleader {
+        if p.leader[i].faith==0 && p.leader[i].definition==code { return true }
+    }
+    false
+}
+
+priv fn pcm_find_option(g:Battle,obj:u32) ->u64 {
+    for i in 0..g.request.count {
+        if g.request.objects[i]==obj { return 45+i }
+    }
+    112
+}
+
+priv fn pcm_mode_action(g:Battle,s:u64,slot:u64,mode_kind:u8,cost:u8) ->u64 {
+    let offers=play_choices(g,s,slot)
+    for k in 0..offers.count.to_u64() {
+        let m=offers.special[k]
+        if m!=FORM_FUSION && FORMS[m.to_u64()].kind==mode_kind && FORMS[m.to_u64()].cost==cost {
+            return 79+3*slot+k
+        }
+    }
+    112
+}
+
+// =========================================================================
+// 1. dynamic_amounts (10 tests)
+// =========================================================================
+
+test "dynamic_amounts::solar_roar_counts_only_followers_on_both_sides" {
+    let my_amulets:[u64;3]=[0,10002210,90001210]
+    let enemy_amulets:[u64;3]=[0,10002210,10661110]
+    for me in 0..2 {
+        for my_a in my_amulets {
+            for en_a in enemy_amulets {
+                let g=pcm_dyn_game(me,[10542310])
+                if my_a!=0 { pcm_dyn_amulet(mut g,me,my_a) }
+                let a=pcm_dyn_follower(mut g,me,10001130)
+                let b=pcm_dyn_follower(mut g,1-me,10001130)
+                if en_a!=0 { pcm_dyn_amulet(mut g,1-me,en_a) }
+                assert g.step(1)
+                let ia=locate(g,a)
+                let ib=locate(g,b)
+                assert ia<5 && g.players[me].board[ia].hp==3
+                assert ib<5 && g.players[1-me].board[ib].hp==3
+            }
+        }
+    }
+}
+
+test "dynamic_amounts::an_amulet_cannot_turn_solar_roar_into_a_kill" {
+    for me in 0..2 {
+        let g=pcm_dyn_game(me,[10542310])
+        pcm_dyn_amulet(mut g,me,10002210)
+        let id=pcm_dyn_follower(mut g,1-me,PCM_FILLER)
+        assert g.step(1)
+        assert g.players[0].history.dead==0 && g.players[1].history.dead==0
+        let j=locate(g,id)
+        assert j<5 && g.players[1-me].board[j].hp==1
+    }
+}
+
+test "dynamic_amounts::selecting_an_ally_and_destroying_it_are_distinct_conditions" {
+    let ids:[u64;5]=[10372110,10372110,10372210,10653110,10753110]
+    let acts:[u64;5]=[1,40,1,1,106]
+    for me in 0..2 {
+        for c in 0..5 {
+            let id=ids[c]
+            let action=acts[c]
+            for st in 0..4 {
+                // st: 0=empty, 1=normal, 2=immune, 3=super
+                if st==3 && action!=1 { continue }
+                let g=pcm_dyn_game(me,[id])
+                g.players[me].turns=9
+                let target=pcm_dyn_follower(mut g,1-me,10001130)
+                let selected=st!=0
+                let immune:u64=if definition(id).leader==5 { 10654110 } else { 10374110 }
+                let ally:u32=if selected {
+                    pcm_dyn_follower(mut g,me,if st==2 { immune } else { PCM_FILLER })
+                } else { 0 }
+                if st==3 { assert g.step(106) }
+                if action==1 {
+                    assert g.step(1)
+                } else {
+                    pcm_dyn_follower(mut g,me,id)
+                    assert g.step(action+bit_if(selected,1))
+                }
+                if g.request.count!=0 {
+                    assert selected
+                    assert g.step(45)
+                }
+                if selected {
+                    assert (locate(g,ally)==5)==(st==1)
+                }
+                let followup=if id==10372110 {
+                    let ti=locate(g,target)
+                    ti<5 && g.players[1-me].board[ti].hp==3
+                } else if id==10372210 {
+                    g.players[me].cards==2
+                } else if id==10653110 {
+                    let a=pcm_has_evolved(g.players[me],id)
+                    let b=pcm_has_evolved(g.players[me],90051120)
+                    assert a==b
+                    a
+                } else {
+                    locate(g,target)==5
+                }
+                assert followup==selected
+            }
+        }
+    }
+}
+
+test "dynamic_amounts::successful_destructions_exclude_a_protected_amulet" {
+    for me in 0..2 {
+        for n in 0..=3 {
+            let g=pcm_dyn_game(me,[10163110])
+            pcm_dyn_amulet(mut g,me,90031210)
+            for _ in 0..n { pcm_dyn_amulet(mut g,me,10002210) }
+            let id=pcm_dyn_follower(mut g,1-me,PCM_MAMMOTH)
+            assert g.step(1)
+            assert g.players[0].history.lost+g.players[1].history.lost==n
+            assert counts_on_board(g.players[me],true)==3
+            assert g.players[1-me].board[locate(g,id)].hp==10-n
+            assert g.players[1-me].hp==20-n
+        }
+    }
+}
+
+test "dynamic_amounts::clues_are_counted_before_banishment_and_earth_sigils_stay_separate" {
+    for me in 0..2 {
+        for clue in 0..2 {
+            let g=pcm_dyn_game(me,[11053310])
+            if clue!=0 { pcm_dyn_amulet(mut g,me,90001210) }
+            pcm_dyn_amulet(mut g,me,90031210)
+            let id=pcm_dyn_follower(mut g,1-me,PCM_MAMMOTH)
+            assert g.step(1)
+            assert g.players[1-me].board[locate(g,id)].hp==if clue!=0 { 7 } else { 10 }
+            assert counts_on_board(g.players[me],false)==0 && counts_on_board(g.players[me],true)==3
+        }
+    }
+}
+
+test "dynamic_amounts::the_selected_wards_health_is_read_after_its_buff" {
+    for me in 0..2 {
+        for hp in 1..=3 {
+            let g=pcm_dyn_game(me,[10262310])
+            let ward=pcm_dyn_follower(mut g,me,90031120)
+            g.players[me].board[locate(g,ward)].hp=hp
+            let enemy=pcm_dyn_follower(mut g,1-me,PCM_MAMMOTH)
+            assert g.step(1) && g.step(45)
+            assert g.players[me].board[locate(g,ward)].hp==hp+1
+            assert g.players[1-me].board[locate(g,enemy)].hp==10-(hp+1)
+        }
+    }
+}
+
+test "dynamic_amounts::a_discarded_cards_current_cost_is_available_even_after_it_leaves" {
+    let costs:[u64;4]=[0,1,3,7]
+    for me in 0..2 {
+        for cost in costs {
+            let g=pcm_dyn_game(me,[10144110,PCM_FILLER])
+            price_hand(mut g,me,1,Instruction {kind:OP_CHANGE_COST,mode:COST_SET},cost.to_i64())
+            let enemy=pcm_dyn_follower(mut g,1-me,PCM_MAMMOTH)
+            assert g.step(1) && g.step(45)
+            assert g.players[me].cards==0
+            assert g.players[1-me].board[locate(g,enemy)].hp==10-cost
+        }
+    }
+}
+
+test "dynamic_amounts::a_selected_artifact_uses_hand_attack_including_modifiers" {
+    for me in 0..2 {
+        let g=pcm_dyn_game(me,[10473110,90072110])
+        let ref1=hand_ref(g.players[me],me,1)
+        assert hand_effect(mut g,Frame {seat:byte(me)},Instruction {kind:OP_BUFF_HAND_CARD},ref1,2,1)
+        drive(mut g)
+        let enemy=pcm_dyn_follower(mut g,1-me,PCM_MAMMOTH)
+        assert g.step(1) && g.step(45)
+        assert g.players[me].cards==1
+        assert g.players[1-me].board[locate(g,enemy)].hp==3
+    }
+}
+
+test "dynamic_amounts::counting_discards_excludes_deck_banishments_and_non_clue_cards" {
+    for me in 0..2 {
+        for n in 0..=3 {
+            let g=pcm_dyn_game(me,[11044110,10002210,PCM_FILLER])
+            for _ in 0..n { give(mut g,me,90001210) }
+            let id=pcm_dyn_follower(mut g,1-me,PCM_MAMMOTH)
+            let j=locate(g,id)
+            g.players[1-me].board[j].max_hp=30
+            g.players[1-me].board[j].raw_max=30
+            g.players[1-me].board[j].hp=30
+            assert g.step(1)
+            assert g.players[me].left==0
+            assert g.players[me].cards==2
+            assert g.players[1-me].board[locate(g,id)].hp==30-8*n
+        }
+    }
+}
+
+test "dynamic_amounts::actual_defense_restored_sets_the_leaders_healing_at_turn_end" {
+    for me in 0..2 {
+        for missing in 0..=4 {
+            let empty:[u64;1]=[0]
+            let g=pcm_dyn_game(me,empty[0..0])
+            let id=pcm_dyn_follower(mut g,me,10342110)
+            g.players[me].board[locate(g,id)].hp-=missing
+            g.players[me].hp=10
+            assert g.step(0)
+            assert g.players[me].board[locate(g,id)].hp==5
+            assert g.players[me].hp==10+missing
+        }
+    }
+}
+
+// =========================================================================
+// 2. spellboost_timing (10 missing tests)
+// =========================================================================
+
+priv fn pcm_sb_game() ->Battle {
+    let cards:[u64;80]=[definition(PCM_FILLER).packed;80]
+    let .Some(o)=deal_first(SeedTable.new(),cards,11,0) else {
+        assert false
+        return scenario(11,10)
+    }
+    let g=from_exchange(o)
+    g.players[0].class_id=3
+    g.players[1].class_id=3
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    pcm_clear_hand(mut g,0)
+    g.players[0].mana=10
+    g.players[0].maximum=10
+    g
+}
+
+priv fn pcm_sb_put_hand(mut g:Battle,id:u64,sb:u8) ->u32 {
+    let slot=give(mut g,0,id)
+    g.players[0].spells[slot]=sb
+    refresh_price(mut g.players[0],slot)
+    g.players[0].held[slot].entity
+}
+
+priv fn pcm_sb_set_deck(mut g:Battle,ids:[u64]) {
+    g.players[0].left=ids.len()
+    for i in 0..ids.len() {
+        deck_set(mut g,0,i,definition(ids[i]).packed)
+        g.players[0].boosts_deck[i]=0
+        g.players[0].deck_prices[i]=DeckPrice {}
+    }
+    build_bag(mut g,0)
+}
+
+priv fn pcm_sb_play(mut g:Battle,entity:u32) {
+    let slot:u64=9
+    for i in 0..g.players[0].cards {
+        if g.players[0].held[i].entity==entity { slot=i
+            break }
+    }
+    assert slot<9
+    assert g.step(1+slot)
+    assert g.request.count==0
+}
+
+priv fn pcm_sb_check_growth(g:Battle,id:u64,count:u64) {
+    let j=hand_card(g.players[0],id)
+    assert j<9
+    assert g.players[0].spells[j].to_u64()==count
+    let h=g.players[0].hand[j]
+    let base=definition(id).packed
+    assert ((h>>14)&127)==((base>>14)&127)+count
+    assert ((h>>7)&127)==((base>>7)&127)+count
+}
+
+priv fn pcm_sb_single_count(g:Battle,id:u64,want:u64) {
+    let found:u64=0
+    for i in 0..g.players[0].cards {
+        if g.players[0].hand[i]>>32==id {
+            assert g.players[0].spells[i].to_u64()==want
+            found+=1
+        }
+    }
+    assert found==1
+}
+
+test "spellboost_timing::only_intrinsic_spellboost_cards_count_casts_and_explicit_boosts" {
+    let sources:[u64;3]=[10031310,10832310,10134120]
+    let counts:[u64;3]=[1,2,3]
+    let hand_ids:[u64;7]=[PCM_FILLER,10131310,10931120,90031310,PCM_BLAZE_DESTROYER,PCM_RUNEBLADE,PCM_STORM_BLAST]
+    for k in 0..3 {
+        let g=pcm_sb_game()
+        for cid in hand_ids { pcm_sb_put_hand(mut g,cid,0) }
+        let spell=pcm_sb_put_hand(mut g,sources[k],0)
+        g.players[0].shown[0]=1
+        pcm_sb_play(mut g,spell)
+        for i in 0..4 {
+            assert g.players[0].spells[i]==0 && g.players[0].held[i].public_boost==0
+        }
+        pcm_sb_check_growth(g,PCM_RUNEBLADE,counts[k])
+        assert (g.players[0].hand[4]&127)==10-counts[k]
+        pcm_sb_single_count(g,PCM_STORM_BLAST,counts[k])
+    }
+}
+
+test "spellboost_timing::a_transformed_homework_stops_taking_the_rest_of_the_boosts" {
+    let g=pcm_sb_game()
+    pcm_sb_put_hand(mut g,PCM_HOMEWORK,4)
+    pcm_sb_put_hand(mut g,PCM_RUNEBLADE,0)
+    let anne=pcm_sb_put_hand(mut g,10134120,0)
+    pcm_sb_play(mut g,anne)
+    pcm_sb_single_count(g,PCM_GROWN,0)
+    pcm_sb_check_growth(g,PCM_RUNEBLADE,3)
+}
+
+test "spellboost_timing::every_boost_of_a_fanfare_triggers_hand_growth" {
+    let g=pcm_sb_game()
+    let cards:[u64;3]=[PCM_RUNEBLADE,PCM_WAMDUS,PCM_BLAZE_DESTROYER]
+    for c in cards { pcm_sb_put_hand(mut g,c,0) }
+    pcm_sb_put_hand(mut g,PCM_HOMEWORK,3)
+    let anne=pcm_sb_put_hand(mut g,10134120,0)
+    pcm_sb_play(mut g,anne)
+    pcm_sb_check_growth(g,PCM_RUNEBLADE,3)
+    pcm_sb_check_growth(g,PCM_WAMDUS,3)
+    assert (g.players[0].hand[2]&127)==7
+    assert (g.players[0].hand[3]>>32)==PCM_GROWN
+}
+
+test "spellboost_timing::four_targeted_boosts_only_grow_the_chosen_follower" {
+    let g=pcm_sb_game()
+    g.players[0].turns=8
+    pcm_sb_put_hand(mut g,PCM_RUNEBLADE,0)
+    pcm_sb_put_hand(mut g,PCM_WAMDUS,0)
+    let key=pcm_sb_put_hand(mut g,10931120,0)
+    pcm_sb_play(mut g,key)
+    assert g.step(40)
+    assert g.request.count==2
+    assert g.step(45)
+    pcm_sb_check_growth(g,PCM_RUNEBLADE,4)
+    pcm_sb_check_growth(g,PCM_WAMDUS,0)
+}
+
+test "spellboost_timing::over_dimension_held_and_fresh_growth_differs_by_one" {
+    let g=pcm_sb_game()
+    pcm_sb_set_deck(mut g,[PCM_FILLER,PCM_FILLER,PCM_FILLER,PCM_WAMDUS])
+    pcm_sb_put_hand(mut g,PCM_RUNEBLADE,0)
+    let od=pcm_sb_put_hand(mut g,PCM_OVER_DIMENSION,18)
+    pcm_sb_play(mut g,od)
+    pcm_sb_check_growth(g,PCM_RUNEBLADE,6)
+    pcm_sb_check_growth(g,PCM_WAMDUS,5)
+}
+
+test "spellboost_timing::play_boost_transforms_homework_before_it_returns_to_the_deck" {
+    let g=pcm_sb_game()
+    let d:[u64;30]=[PCM_FILLER;30]
+    pcm_sb_set_deck(mut g,d)
+    pcm_sb_put_hand(mut g,PCM_HOMEWORK,4)
+    let od=pcm_sb_put_hand(mut g,PCM_OVER_DIMENSION,18)
+    pcm_sb_play(mut g,od)
+    let has_grown=hand_card(g.players[0],PCM_GROWN)<9
+    for i in 0..g.players[0].left {
+        let id=deck_at(g,0,i)>>32
+        assert id!=PCM_HOMEWORK
+        if id==PCM_GROWN { has_grown=true }
+    }
+    assert has_grown
+}
+
+test "spellboost_timing::draw_spell_does_not_spellboost_cards_it_drew" {
+    let g=pcm_sb_game()
+    pcm_sb_set_deck(mut g,[PCM_FILLER,PCM_FILLER,PCM_FILLER,PCM_TETRA_LATICA,PCM_BLAZE_DESTROYER])
+    let held=pcm_sb_put_hand(mut g,PCM_BLAZE_DESTROYER,0)
+    let spell=pcm_sb_put_hand(mut g,PCM_SLAVE_CALL,0)
+    pcm_sb_play(mut g,spell)
+    assert g.players[0].cards==3
+    let found_held=false
+    let found_drawn=false
+    for i in 0..3 {
+        let id=g.players[0].hand[i]>>32
+        let ent=g.players[0].held[i].entity
+        if ent==held {
+            assert g.players[0].spells[i]==1 && (g.players[0].hand[i]&127)==9
+            found_held=true
+        } else if id==PCM_BLAZE_DESTROYER {
+            assert g.players[0].spells[i]==0 && (g.players[0].hand[i]&127)==10
+            found_drawn=true
+        }
+    }
+    assert found_held && found_drawn
+    pcm_sb_single_count(g,PCM_TETRA_LATICA,0)
+}
+
+test "spellboost_timing::over_dimension_fresh_deck_cards_get_text_five_only" {
+    let g=pcm_sb_game()
+    pcm_sb_set_deck(mut g,[PCM_FILLER,PCM_FILLER,PCM_FILLER,PCM_STORM_BLAST,PCM_BLAZE_DESTROYER])
+    let od=pcm_sb_put_hand(mut g,PCM_OVER_DIMENSION,18)
+    assert (g.players[0].hand[0]&127)==0
+    pcm_sb_play(mut g,od)
+    assert g.players[0].cards==5 && g.players[0].left==0
+    pcm_sb_single_count(g,PCM_BLAZE_DESTROYER,5)
+    let b=hand_card(g.players[0],PCM_BLAZE_DESTROYER)
+    assert (g.players[0].hand[b]&127)==5
+    pcm_sb_single_count(g,PCM_STORM_BLAST,5)
+}
+
+test "spellboost_timing::over_dimension_official_qa_returned_cards_keep_boosts" {
+    let g=pcm_sb_game()
+    pcm_sb_set_deck(mut g,[PCM_FILLER,PCM_FILLER,PCM_FILLER])
+    let od=pcm_sb_put_hand(mut g,PCM_OVER_DIMENSION,18)
+    pcm_sb_put_hand(mut g,PCM_BLAZE_DESTROYER,4)
+    pcm_sb_put_hand(mut g,PCM_STORM_BLAST,2)
+    pcm_sb_play(mut g,od)
+    assert g.players[0].cards==5
+    pcm_sb_single_count(g,PCM_BLAZE_DESTROYER,10)
+    let b=hand_card(g.players[0],PCM_BLAZE_DESTROYER)
+    assert (g.players[0].hand[b]&127)==0
+    pcm_sb_single_count(g,PCM_STORM_BLAST,8)
+}
+
+test "spellboost_timing::returned_hand_card_retains_spellboost_in_deck_until_later_draw" {
+    let g=pcm_sb_game()
+    let d:[u64;10]=[PCM_FILLER;10]
+    pcm_sb_set_deck(mut g,d)
+    let od=pcm_sb_put_hand(mut g,PCM_OVER_DIMENSION,18)
+    pcm_sb_put_hand(mut g,PCM_BLAZE_DESTROYER,8)
+    pcm_sb_play(mut g,od)
+    let in_hand=hand_card(g.players[0],PCM_BLAZE_DESTROYER)
+    if in_hand<9 {
+        assert g.players[0].spells[in_hand]==14 && (g.players[0].hand[in_hand]&127)==0
+    } else {
+        let pos:u64=128
+        for i in 0..g.players[0].left {
+            if deck_at(g,0,i)>>32==PCM_BLAZE_DESTROYER { pos=i
+                break }
+        }
+        assert pos<g.players[0].left
+        assert g.players[0].boosts_deck[pos]==9
+        assert (deck_at(g,0,pos)&127)==1
+        draw_at(mut g,0,pos)
+        drive(mut g)
+        let last=g.players[0].cards-1
+        assert (g.players[0].hand[last]>>32)==PCM_BLAZE_DESTROYER
+        assert g.players[0].spells[last]==9 && (g.players[0].hand[last]&127)==1
+    }
+}
+
+// =========================================================================
+// 3. rally_fanfare_self (8 tests)
+// =========================================================================
+
+priv fn pcm_rally_play(card_id:u64,rally:u64) ->(Battle,u32) {
+    let cards:[u64;80]=[definition(90021120).packed;80]
+    let .Some(o)=deal_first(SeedTable.new(),cards,11,0) else {
+        assert false
+        return (scenario(11,10),0)
+    }
+    let g=from_exchange(o)
+    g.players[0].class_id=2
+    g.players[1].class_id=2
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    g.players[0].mana=10
+    g.players[0].maximum=10
+    g.players[0].turns=10
+    g.players[0].rally=rally
+    let slot=give(mut g,0,card_id)
+    assert g.step(1+slot)
+    assert g.request.count==0
+    let obj=at_board(g,0,0)
+    (g,obj)
+}
+
+test "rally_fanfare_self::silent_gildaria_rally19_does_not_count_itself" {
+    let (g,uid)=pcm_rally_play(PCM_SILENT_GILDARIA,19)
+    let u=g.players[0].board[locate(g,uid)]
+    assert (u.evolved==0) && (u.super==0) && g.players[0].rally==20
+}
+
+test "rally_fanfare_self::silent_gildaria_rally20_super_evolves" {
+    let (g,uid)=pcm_rally_play(PCM_SILENT_GILDARIA,20)
+    let u=g.players[0].board[locate(g,uid)]
+    assert (u.evolved!=0) && (u.super!=0)
+}
+
+test "rally_fanfare_self::attunement_gildaria_rally19_does_not_count_itself" {
+    let (g,uid)=pcm_rally_play(PCM_ATTUNE_GILDARIA,19)
+    let u=g.players[0].board[locate(g,uid)]
+    assert (u.evolved==0) && g.players[0].emblems==0
+}
+
+test "rally_fanfare_self::attunement_gildaria_rally20_evolves_and_gains_emblem" {
+    let (g,uid)=pcm_rally_play(PCM_ATTUNE_GILDARIA,20)
+    let u=g.players[0].board[locate(g,uid)]
+    assert (u.evolved!=0) && g.players[0].emblems>0
+}
+
+test "rally_fanfare_self::bunny_rally18_no_face_damage" {
+    let (g,_)=pcm_rally_play(PCM_BUNNY_BARON,18)
+    assert g.players[1].hp==20 && g.players[0].rally==20 && g.players[0].count==2
+}
+
+test "rally_fanfare_self::bunny_rally19_copy_summoned_by_fanfare_does_not_count" {
+    let (g,_)=pcm_rally_play(PCM_BUNNY_BARON,19)
+    assert g.players[1].hp==20 && g.players[0].rally==21 && g.players[0].count==2
+}
+
+test "rally_fanfare_self::bunny_rally20_deals_four_damage" {
+    let (g,_)=pcm_rally_play(PCM_BUNNY_BARON,20)
+    assert g.players[1].hp==16 && g.players[0].rally==22 && g.players[0].count==2
+}
+
+test "rally_fanfare_self::rally_spell_at_exact_threshold_still_counts_everything" {
+    let cards:[u64;80]=[definition(90021120).packed;80]
+    let .Some(o)=deal_first(SeedTable.new(),cards,11,0) else { assert false
+        return }
+    let g=from_exchange(o)
+    g.players[0].class_id=2
+    g.players[1].class_id=2
+    g.players[0].mana=10
+    g.players[0].maximum=10
+    g.players[0].rally=10
+    for _ in 0..2 { place(mut g,0,90021120) }
+    let mid1=place(mut g,1,PCM_MAMMOTH)
+    let mid2=place(mut g,1,PCM_MAMMOTH)
+    let slot=give(mut g,0,10723310)
+    assert g.step(1+slot)
+    assert g.request.count>0
+    let pick=pcm_find_option(g,mid1)
+    assert pick<112 && g.step(pick)
+    assert g.request.count==0
+    assert g.players[1].board[locate(g,mid1)].hp==2
+    assert g.players[1].board[locate(g,mid2)].hp==8
+}
+
+// =========================================================================
+// 4. draw_interactions (6 tests)
+// =========================================================================
+
+priv fn pcm_draw_game(cls:u64,hand:[u64],deck:[u64],prior:[u64],mods:bool,seed:u64) ->Battle {
+    let g=scenario(seed,10)
+    g.turn=19
+    g.first=0
+    g.players[0].class_id=cls
+    g.players[0].turns=10
+    g.players[0].mana=10
+    g.players[0].maximum=10
+    g.players[0].ep=2
+    g.players[0].sep=2
+    g.players[0].left=deck.len()
+    for i in 0..deck.len() {
+        let w=definition(deck[i]).packed
+        if mods {
+            deck_set(mut g,0,i,add_stats_to_card(w,3,3))
+            g.players[0].deck_prices[i]=DeckPrice {modified:4}
+        } else {
+            deck_set(mut g,0,i,w)
+            g.players[0].deck_prices[i]=DeckPrice {}
+        }
+        g.players[0].boosts_deck[i]=0
+    }
+    build_bag(mut g,0)
+    g.players[1].class_id=2
+    g.players[1].turns=9
+    g.players[1].left=20
+    build_bag(mut g,1)
+    for id in hand { give(mut g,0,id) }
+    for id in prior {
+        let j=g.players[0].count
+        place(mut g,0,id)
+        g.players[0].board[j].attack=2
+        g.players[0].board[j].raw_attack=2
+        g.players[0].board[j].hp=2
+        g.players[0].board[j].max_hp=2
+        g.players[0].board[j].raw_max=2
+    }
+    g
+}
+
+test "draw_interactions::imari_without_a_second_card_can_still_search_for_a_spell" {
+    let empty:[u64;1]=[0]
+    for c in 0..3 {
+        let d:Vec<u64>=[]
+        if c==0 { d.push(PCM_FILLER)
+            d.push(PCM_CHARGE)
+            d.push(PCM_FILLER) }
+        else if c==1 { d.push(PCM_FILLER) }
+        let g=pcm_draw_game(7,[PCM_IMARI],d.view_of(),empty[0..0],false,1)
+        assert g.step(1)
+        let want_n:u64=if c==0 { 1 } else { 0 }
+        assert g.players[0].cards==want_n
+        if c==0 { assert (g.players[0].hand[0]>>32)==PCM_CHARGE }
+        assert g.players[0].left+want_n==d.len()
+        assert g.players[0].history.gy==0
+        assert g.players[0].count==1 && g.players[0].board[0].id==PCM_IMARI
+        assert g.players[0].board[0].attack==2 && g.players[0].board[0].hp==2
+        assert g.winner==2
+    }
+}
+
+test "draw_interactions::cutthroat_checks_the_remaining_deck_even_if_no_follower_was_drawn" {
+    let draws:[u64;6]=[1,1,0,0,0,1]
+    let crests:[bool;6]=[true,false,false,true,true,false]
+    for c in 0..6 {
+        let d:Vec<u64>=[]
+        if c==0 { d.push(PCM_BANE)
+            d.push(PCM_BANE)
+            d.push(PCM_FILLER) }
+        else if c==1 { d.push(PCM_BANE)
+            d.push(PCM_FILLER)
+            d.push(PCM_FILLER) }
+        else if c==2 { d.push(PCM_FILLER)
+            d.push(PCM_FILLER) }
+        else if c==3 { d.push(PCM_FILLER) }
+        else if c==5 { d.push(PCM_BANE)
+            d.push(PCM_BANE)
+            d.push(PCM_BANE) }
+        let inits:[u64;2]=[0,9]
+        for initial in inits {
+            let h:Vec<u64>=[]
+            for _ in 0..initial { h.push(PCM_CHARGE) }
+            let g=pcm_draw_game(7,h.view_of(),d.view_of(),[PCM_CUTTHROAT],false,2)
+            assert g.step(40)
+            let p=g.players[0]
+            assert p.left==d.len()-draws[c]
+            assert p.cards==std.num.min(initial+draws[c],9)
+            let burned=if initial+draws[c]>9 { initial+draws[c]-9 } else { 0 }
+            assert p.history.gy==burned
+            assert pcm_has_emblem(p,PCM_CUTTHROAT)==crests[c]
+            assert g.winner==2
+        }
+    }
+}
+
+test "draw_interactions::aether_summons_distinct_names_up_to_the_space_left_after_play" {
+    let deck:[u64;6]=[10863110,10863110,10361120,10962120,PCM_CHARGE,10871110]
+    for filled in 0..=4 {
+        let prior:Vec<u64>=[]
+        for _ in 0..filled { prior.push(PCM_FILLER) }
+        for seed in 0..32 {
+            let g=pcm_draw_game(6,[PCM_AETHER],deck,prior.view_of(),false,seed)
+            assert g.step(1)
+            let p=g.players[0]
+            let count=std.num.min(4-filled,3)
+            assert p.count==filled+1+count
+            assert p.left==6-count
+            for i in filled+1..p.count {
+                let id=p.board[i].id
+                assert id==10863110 || id==10962120 || id==10361120
+                for j in filled+1..i { assert p.board[j].id!=id }
+            }
+            assert p.cards==0
+        }
+    }
+}
+
+test "draw_interactions::two_draws_can_summon_two_buffed_followers_without_their_fanfares" {
+    let empty:[u64;1]=[0]
+    let g=pcm_draw_game(1,[PCM_HYPHAE],[10911110,10814110,10514120,PCM_TRAPPER],empty[0..0],true,3)
+    assert g.step(1)
+    assert g.players[0].count==3 && g.players[0].cards==0
+    assert g.players[0].board[0].id==PCM_HYPHAE && g.players[0].board[0].attack==6 && g.players[0].board[0].hp==6
+    assert g.players[0].board[1].id==PCM_TRAPPER && g.players[0].board[1].attack==4 && g.players[0].board[1].hp==4
+    assert g.players[0].board[2].id==10514120 && g.players[0].board[2].attack==5 && g.players[0].board[2].hp==5
+    assert g.step(106)
+    assert g.players[0].count==5 && g.players[0].cards==0 && g.players[0].left==0 && g.players[0].history.gy==0
+    assert g.players[0].board[0].id==PCM_HYPHAE && g.players[0].board[0].attack==9 && g.players[0].board[0].hp==9
+    assert g.players[0].board[3].id==10814110 && g.players[0].board[3].attack==7 && g.players[0].board[3].hp==9
+    assert g.players[0].board[4].id==10911110 && g.players[0].board[4].attack==4 && g.players[0].board[4].hp==4
+}
+
+test "draw_interactions::each_hyphae_iteration_can_only_summon_the_card_it_drew" {
+    let pool:[u64;3]=[PCM_FILLER,PCM_CHARGE,PCM_TRAPPER]
+    let helds:[u64;2]=[0,8]
+    for filled in 0..=4 {
+        let prior:Vec<u64>=[]
+        for _ in 0..filled { prior.push(PCM_FILLER) }
+        for first in pool {
+            for second in pool {
+                for held in helds {
+                    let opening:Vec<u64>=[]
+                    opening.push(PCM_HYPHAE)
+                    for _ in 0..held { opening.push(PCM_TRAPPER) }
+                    let g=pcm_draw_game(1,opening.view_of(),[second,first],prior.view_of(),false,1)
+                    let orig:[u32;8]=[0;8]
+                    for i in 0..held { orig[i]=g.players[0].held[i+1].entity }
+                    assert g.step(1)
+                    let expected:Vec<u64>=[]
+                    for _ in 0..held { expected.push(PCM_TRAPPER) }
+                    let units=filled+1
+                    let burned:Vec<u64>=[]
+                    let draws:[u64;2]=[first,second]
+                    for cid in draws {
+                        if expected.len()==9 { burned.push(cid) }
+                        else if cid==PCM_TRAPPER && units<5 { units+=1 }
+                        else { expected.push(cid) }
+                    }
+                    let p=g.players[0]
+                    for i in 0..held { assert p.held[i].entity==orig[i] }
+                    assert p.cards==expected.len()
+                    for i in 0..p.cards { assert (p.hand[i]>>32)==expected[i] }
+                    assert p.count==units && p.left==0
+                    assert p.history.gy==burned.len()
+                    for i in 0..burned.len() {
+                        assert (BOOK[p.history.cemetery[i].token.to_u64()].packed>>32)==burned[i]
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "draw_interactions::an_empty_opposing_hand_does_not_cancel_the_draw" {
+    let empty:[u64;1]=[0]
+    let inits:[u64;2]=[0,8]
+    for initial in inits {
+        let opening:Vec<u64>=[]
+        opening.push(PCM_SAVIOR_SPELL)
+        for _ in 0..initial { opening.push(PCM_TRAPPER) }
+        let g=pcm_draw_game(7,opening.view_of(),[PCM_FILLER,PCM_CHARGE],empty[0..0],false,0)
+        assert g.step(1)
+        assert g.players[0].cards==initial+1
+        for i in 0..initial { assert (g.players[0].hand[i]>>32)==PCM_TRAPPER }
+        assert (g.players[0].hand[initial]>>32)==PCM_CHARGE
+        assert g.players[0].left==1 && g.players[1].cards==0
+    }
+}
+
+// =========================================================================
+// 5. hand_copy_and_zones (6 tests)
+// =========================================================================
+
+priv fn pcm_zone_game(seed:u64) ->Battle {
+    let cards:[u64;80]=[0;80]
+    for i in 0..40 { cards[i]=definition(PCM_KEEP).packed }
+    for i in 40..80 { cards[i]=definition(PCM_MAMMOTH).packed }
+    let .Some(o)=deal_first(SeedTable.new(),cards,seed,0) else {
+        assert false
+        return scenario(seed,10)
+    }
+    let g=from_exchange(o)
+    g.players[0].class_id=3
+    g.players[1].class_id=3
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    g.players[0].mana=10
+    g.players[0].maximum=10
+    g.players[1].mana=10
+    g.players[1].maximum=10
+    g
+}
+
+test "hand_copy_and_zones::copy_enemy_hand_preserves_runtime_and_cross_player_fusion_works" {
+    let g=pcm_zone_game(21)
+    pcm_clear_hand(mut g,0)
+    pcm_clear_hand(mut g,1)
+    let f_slot=give(mut g,1,PCM_FUSER)
+    let f_eid=g.players[1].held[f_slot].entity
+    g.entities+=1
+    let mat_eid=g.entities.to_u16()
+    g.materials.rows[0]=Material {
+        token:book_index(PCM_BLAZE_DESTROYER).to_u16(),
+        parent:book_index(PCM_FUSER).to_u16(),
+        prev:0,
+        inherited:0,
+        entity:mat_eid,
+        seat:1,
+        known:0
+    }
+    g.materials.size=1
+    g.players[1].held[0].fusion=1
+    price_hand(mut g,1,0,Instruction {kind:OP_CHANGE_COST,mode:COST_SUBTRACT},2)
+    let f_ref=hand_ref(g.players[1],1,0)
+    assert hand_effect(mut g,Frame {seat:1},Instruction {kind:OP_BUFF_HAND_CARD},f_ref,3,4)
+    drive(mut g)
+    g.players[1].spells[0]=5
+    g.players[1].held[0].fused_at=byte(g.turn)
+    g.players[1].boosts[0]=2
+    g.players[1].held[0].gauge=1
+    let f_info=definition(PCM_FUSER)
+    alter_hand_keyword(mut g.players[1].held[0],f_info,Instruction {kind:OP_ADD_KEYWORD,keyword:4})
+    alter_hand_keyword(mut g.players[1].held[0],f_info,Instruction {kind:OP_REMOVE_KEYWORD,keyword:1})
+    alter_hand_keyword(mut g.players[1].held[0],f_info,Instruction {kind:OP_ADD_KEYWORD,keyword:1,duration:DUR_UNTIL_END_OF_TURN})
+    assert (g.players[1].held[0].restore_keywords&1)!=0
+    g.players[1].held[0].flags=g.players[1].held[0].flags|3
+    g.players[1].shown[0]=1
+    let src_word=g.players[1].hand[0]
+    let src_held=g.players[1].held[0]
+    let src_cost=src_word&127
+
+    give(mut g,0,PCM_SAVIOR_SPELL)
+    assert g.step(1)
+    assert g.players[0].cards==2
+    let cp_word=g.players[0].hand[0]
+    let cp_held=g.players[0].held[0]
+    assert (cp_word>>32)==PCM_FUSER && cp_held.entity!=f_eid
+    assert (cp_word&127)==if src_cost>0 { src_cost-1 } else { 0 }
+    assert ((cp_word>>14)&127)==((src_word>>14)&127)
+    assert ((cp_word>>7)&127)==((src_word>>7)&127)
+    assert g.players[0].spells[0]==5
+    assert cp_held.fusion==1
+    assert cp_held.fused_at==src_held.fused_at
+    assert g.players[0].boosts[0]==2
+    assert cp_held.gauge==1
+    assert (cp_held.ability&4)!=0
+    assert cp_held.restore_keywords==src_held.restore_keywords
+    assert (cp_held.flags&1)!=0 && (cp_held.flags&2)!=0
+    assert (g.players[0].shown[0]==0)
+    let grp=cp_held.copy_group.to_u64()
+    assert grp!=0 && g.players[0].copy_pool.count[grp]==1
+    let at=g.players[0].copy_pool.begin[grp].to_u64()
+    let face=unpack_face(g.players[0].copy_pool,mut at)
+    assert face.token.to_u64()==token(PCM_FUSER)
+
+    assert g.materials.rows[cp_held.fusion.to_u64()-1].entity==mat_eid
+    assert g.step(1)
+    assert g.players[0].count>=1
+    let u=g.players[0].board[0]
+    let a=g.players[0].perm[0]
+    let base=definition(PCM_FUSER).packed
+    assert u.id==PCM_FUSER
+    assert u.attack==((base>>14)&127)+3 && u.hp==((base>>7)&127)+4
+    assert (a.immune!=0) && (a.no_last!=0) && a.restore_keywords==src_held.restore_keywords && a.fusion==1
+}
+
+test "hand_copy_and_zones::copy_from_board_creates_base_copy_with_inferable_identity" {
+    let g=pcm_zone_game(22)
+    pcm_clear_hand(mut g,0)
+    let uid=pcm_dyn_follower(mut g,0,PCM_MAMMOTH)
+    modify_stats(mut g,0,locate(g,uid),5,5,0)
+    drive(mut g)
+    give(mut g,0,PCM_SKY_AXE)
+    assert g.step(1)
+    if g.request.count!=0 {
+        let pick=pcm_find_option(g,uid)
+        assert pick<112 && g.step(pick)
+    }
+    assert g.players[0].cards==1
+    let copied=g.players[0].hand[0]
+    let held=g.players[0].held[0]
+    assert (copied>>32)==PCM_MAMMOTH
+    assert held.atk==0 && held.hp==0
+    assert (g.players[0].shown[0]==0)
+    assert held.known_copy.to_u64()==token(PCM_MAMMOTH)
+}
+
+test "hand_copy_and_zones::transform_hand_card_resets_restore_and_last_words_removed_and_unit_transfers_restore" {
+    let g=pcm_zone_game(23)
+    pcm_clear_hand(mut g,0)
+    let ward_id=PCM_WARD_FOLLOWER
+    for i in 1..BOOK.len() {
+        let c=BOOK[i]
+        if c.category==CARD_FOLLOWER && (c.original&4)!=0 {
+            ward_id=c.packed>>32
+            break
+        }
+    }
+    let ward_info=definition(ward_id)
+    give(mut g,0,ward_id)
+    alter_hand_keyword(mut g.players[0].held[0],ward_info,Instruction {kind:OP_REMOVE_KEYWORD,keyword:4})
+    alter_hand_keyword(mut g.players[0].held[0],ward_info,Instruction {kind:OP_ADD_KEYWORD,keyword:4,duration:DUR_UNTIL_END_OF_TURN})
+    g.players[0].held[0].flags=g.players[0].held[0].flags|2
+    assert (g.players[0].held[0].restore_keywords&4)!=0
+
+    let without=g.clone()
+    without.players[0].held[0].restore_keywords=0
+    assert state_key(g)!=state_key(without)
+
+    give(mut g,0,ward_id)
+    let ent2=g.players[0].held[1].entity
+    g.players[0].held[1]=g.players[0].held[0]
+    g.players[0].held[1].entity=ent2
+    replace_hand(mut g.players[0],1,definition(PCM_KEEP).packed,false)
+    assert g.players[0].held[1].restore_keywords==0
+    assert (g.players[0].held[1].flags&2)==0
+
+    assert g.step(1)
+    assert g.players[0].count>=1
+    assert (unit_keywords(g.players[0],0)&4)!=0
+    expire_turn(mut g,0)
+    assert (unit_keywords(g.players[0],0)&4)==0
+}
+
+test "hand_copy_and_zones::deck_mods_preserved_on_enemy_deck_copy_and_transform" {
+    let g=pcm_zone_game(24)
+    pcm_clear_hand(mut g,0)
+    pcm_clear_hand(mut g,1)
+    g.players[1].left=0
+    give(mut g,1,PCM_BLAZE_DESTROYER)
+    g.players[1].spells[0]=4
+    refresh_price(mut g.players[1],0)
+    price_hand(mut g,1,0,Instruction {kind:OP_CHANGE_COST,mode:COST_SUBTRACT},1)
+    let h1=hand_ref(g.players[1],1,0)
+    assert hand_effect(mut g,Frame {seat:1},Instruction {kind:OP_BUFF_HAND_CARD},h1,2,3)
+    drive(mut g)
+    bounce(mut g,Frame {seat:1},h1,true,false)
+    drive(mut g)
+    assert g.players[1].left==1
+
+    let op=Instruction {kind:OP_COPY_RANDOM_ENEMY_DECK_TO_HAND,target:T_OWN_LEADER,amount:1}
+    execute_effect(mut g,Frame {seat:0,id:PCM_KEEP.to_u32()},op,object(REF_LEADER,0,0))
+    drive(mut g)
+
+    assert g.players[0].cards==1
+    let copied=g.players[0].hand[0]
+    let held=g.players[0].held[0]
+    let base=definition(PCM_BLAZE_DESTROYER).packed
+    assert (copied>>32)==PCM_BLAZE_DESTROYER
+    assert g.players[0].spells[0]==4
+    assert held.cost==-1 && held.atk==2 && held.hp==3
+    assert ((copied>>14)&127)==((base>>14)&127)+2
+    assert ((copied>>7)&127)==((base>>7)&127)+3
+}
+
+test "hand_copy_and_zones::chloe_enhance8_playable_without_other_hand_followers_and_bounces_self" {
+    let chloe:u64=10412110
+    let amulet:u64=10002210
+    let g=pcm_zone_game(25)
+    pcm_clear_hand(mut g,0)
+    g.players[0].maximum=8
+    g.players[0].mana=8
+    give(mut g,0,chloe)
+    give(mut g,0,amulet)
+    let act=pcm_mode_action(g,0,0,MODE_ENHANCE,8)
+    assert act<112 && g.mask().contains(act)
+    let rally_before=g.players[0].rally
+    assert g.step(act)
+    assert g.request.count==0
+    assert g.players[0].mana==0
+    assert g.players[0].rally==rally_before+1
+    assert g.players[0].count==0
+    assert hand_card(g.players[0],chloe)<9
+}
+
+test "hand_copy_and_zones::full_hp_leader_heal_still_fires_leader_healed_triggers" {
+    let sacred:u64=10563110
+    let rule_member:u64=10961110
+    let white_fox:u64=10061120
+    let paladin:u64=10361120
+    let g=pcm_zone_game(26)
+    pcm_clear_hand(mut g,0)
+    g.players[0].hp=20
+    g.players[0].max_hp=20
+    g.players[0].maximum=10
+    g.players[0].mana=10
+    g.players[0].turns=6
+    g.players[0].ep=2
+    g.players[0].sep=2
+
+    give(mut g,0,rule_member)
+    assert g.step(1)
+    let rm_uid=at_board(g,0,0)
+    assert (g.players[0].board[locate(g,rm_uid)].evolved==0)
+
+    give(mut g,0,sacred)
+    assert g.step(1)
+    assert g.players[0].hp==20
+    assert (g.players[0].board[locate(g,rm_uid)].evolved!=0)
+    assert unit_slot(g.players[0],white_fox)<5
+
+    while g.players[0].count>0 { detach(mut g.players[0],0) }
+    g.players[0].mana=10
+    g.players[0].turns=7
+    give(mut g,0,rule_member)
+    assert g.step(1)
+    let rm2_uid=at_board(g,0,0)
+    give(mut g,0,paladin)
+    assert g.step(1)
+    assert g.step(107)
+    assert (g.players[0].board[locate(g,rm2_uid)].evolved!=0)
+}
+
+// =========================================================================
+// 6. exact_copies (5 tests)
+// =========================================================================
+
+test "exact_copies::super_evolve_makes_an_evolved_copy_without_triggering_evolution_again" {
+    for me in 0..2 {
+        let g=pcm_dyn_game(me,[10333110])
+        g.players[me].turns=9
+        assert g.step(1)
+        assert g.players[me].count==1
+        assert g.step(106)
+        let p=g.players[me]
+        assert p.evolved_count==1 && p.count==2
+        let a=p.board[0]
+        let b=p.board[1]
+        assert a.entity!=b.entity
+        assert b.attack==a.attack && b.hp==a.hp && b.max_hp==a.max_hp
+        assert (b.evolved!=0) && (b.super!=0)
+        assert b.entered!=0 && (b.ready!=0) && (b.rush!=0)
+    }
+}
+
+test "exact_copies::discounted_fanfare_copies_the_hand_buff_twice_with_independent_modifiers" {
+    for me in 0..2 {
+        let g=pcm_dyn_game(me,[10333110])
+        price_hand(mut g,me,0,Instruction {kind:OP_CHANGE_COST,mode:COST_ADD},-1)
+        let ref0=hand_ref(g.players[me],me,0)
+        assert hand_effect(mut g,Frame {seat:byte(me)},Instruction {kind:OP_BUFF_HAND_CARD},ref0,1,2)
+        drive(mut g)
+        alter_hand_keyword(mut g.players[me].held[0],definition(10333110),Instruction {kind:OP_ADD_KEYWORD,keyword:8})
+        assert g.step(1)
+        let p=g.players[me]
+        assert p.count==3
+        for i in 0..3 {
+            let u=p.board[i]
+            assert u.attack==4 && u.hp==3 && u.max_hp==3
+            assert (unit_keywords(p,i)&8)!=0
+            for j in 0..i { assert p.board[j].entity!=u.entity }
+        }
+        modify_stats(mut g,me,0,1,1,0)
+        assert g.players[me].board[0].attack==5 && g.players[me].board[1].attack==4 && g.players[me].board[2].attack==4
+    }
+}
+
+priv fn pcm_copy_after_banish(me:u64,cid:u64) {
+    let g=pcm_dyn_game(me,[cid])
+    g.players[me].turns=9
+    let target=pcm_dyn_follower(mut g,1-me,PCM_WARD_FOLLOWER)
+    let target_ent=g.players[1-me].board[locate(g,target)].entity
+    advance_follower(mut g,1-me,locate(g,target),false,false)
+    drive(mut g)
+    modify_stats(mut g,1-me,locate(g,target),2,1,0)
+    drive(mut g)
+    let ti=locate(g,target)
+    g.players[1-me].board[ti].hp-=1
+    g.players[1-me].board[ti].source_token=1
+    execute_effect(mut g,Frame {seat:byte(me)},Instruction {kind:OP_ADD_KEYWORD,keyword:1,duration:DUR_UNTIL_END_OF_TURN},target)
+    execute_effect(mut g,Frame {seat:byte(me)},Instruction {kind:OP_REMOVE_KEYWORD,keyword:4},target)
+    drive(mut g)
+    ti=locate(g,target)
+    g.players[1-me].board[ti].remaining=0
+    g.players[1-me].board[ti].ready=0
+    g.players[1-me].board[ti].spent=1
+    let atk=g.players[1-me].board[ti].attack
+    let hp=g.players[1-me].board[ti].hp
+    let max_hp=g.players[1-me].board[ti].max_hp
+    if cid==10652310 {
+        assert g.step(1)
+    } else {
+        pcm_dyn_follower(mut g,me,cid)
+        assert g.step(40)
+    }
+    if g.request.count!=0 { assert g.step(45) }
+    assert locate(g,target)==5
+    let want_n:u64=if cid==10652310 { 1 } else { 2 }
+    assert g.players[me].count==want_n
+    let ci=want_n-1
+    let cp=g.players[me].board[ci]
+    let cp_obj=at_board(g,me,ci)
+    assert cp.id==PCM_WARD_FOLLOWER && cp.entity!=target_ent
+    assert cp.attack==atk && cp.hp==hp && cp.max_hp==max_hp
+    assert (cp.evolved!=0) && (cp.super==0)
+    assert (unit_keywords(g.players[me],ci)&4)==0
+    assert (unit_keywords(g.players[me],ci)&1)!=0
+    assert (cp.ready!=0) && (cp.rush==0) && cp.remaining==1
+    assert (cp.source_token==0)
+    assert g.step(0)
+    let after_i=locate(g,cp_obj)
+    assert after_i<5 && (unit_keywords(g.players[me],after_i)&1)==0
+}
+
+test "exact_copies::event_source_copies_the_banished_object" {
+    for me in 0..2 { pcm_copy_after_banish(me,11064120) }
+}
+
+test "exact_copies::evolve_copies_a_banished_four_attack_target" {
+    for me in 0..2 { pcm_copy_after_banish(me,10272120) }
+}
+
+test "exact_copies::spell_copies_the_banished_object" {
+    for me in 0..2 { pcm_copy_after_banish(me,10652310) }
+}
+
+// =========================================================================
+// 7. leader_max_health (4 tests)
+// =========================================================================
+
+priv fn pcm_max_hp_game(cls:u64,hand:[u64],ours:u64,theirs:u64) ->Battle {
+    let g=scenario(11,10)
+    g.turn=19
+    g.first=0
+    g.tape.enabled=1
+    g.trace.enabled=1
+    g.players[0].class_id=cls
+    g.players[0].hp=ours
+    g.players[0].mana=10
+    g.players[0].maximum=10
+    g.players[0].turns=10
+    g.players[0].left=2
+    deck_set(mut g,0,0,definition(PCM_FILLER).packed)
+    deck_set(mut g,0,1,definition(PCM_FILLER).packed)
+    build_bag(mut g,0)
+    g.players[1].class_id=3
+    g.players[1].hp=theirs
+    g.players[1].left=8
+    g.players[1].turns=9
+    build_bag(mut g,1)
+    for id in hand { give(mut g,0,id) }
+    g
+}
+
+priv fn pcm_signed16(v:u64) ->i64 {
+    let x=v&65535
+    if x>=32768 { x.to_i64()-65536 } else { x.to_i64() }
+}
+
+priv fn pcm_assert_max_hp_change(g:Battle,seat:u64,card_id:u64,delta:i64,expected_count:u64) {
+    let n:u64=0
+    for j in 0..(g.tape.size/2) {
+        let head=g.tape.words[2*j]
+        if (head&255)==43 {
+            let s=(head>>8)&1
+            let cid=g.tape.words[2*j+1]&0xffffffff
+            let d=pcm_signed16(head>>17)
+            assert s==seat && cid==card_id && d==delta
+            n+=1
+        }
+    }
+    assert n==expected_count
+}
+
+test "leader_max_health::setting_either_maximum_to_one_does_not_deal_damage" {
+    let seats:[u64;2]=[0,1]
+    let classes:[u64;2]=[4,3]
+    let cards:[u64;2]=[10444120,90004310]
+    for i in 0..2 {
+        let g=pcm_max_hp_game(classes[i],[cards[i]],14,14)
+        let act:u64=if i==0 { pcm_mode_action(g,0,0,MODE_ENHANCE,10) } else { 1 }
+        assert act<112 && g.mask().contains(act)
+        assert g.step(act)
+        let seat=seats[i]
+        assert g.players[seat].hp==1 && g.players[seat].max_hp==1
+        assert g.players[1-seat].hp==14 && g.players[1-seat].max_hp==20
+        assert tape_count(g,18)==0
+        for r in 0..g.trace.size {
+            if r<128 { assert g.trace.rows[r].kind!=EV_DAMAGE_APPLIED }
+        }
+        pcm_assert_max_hp_change(g,seat,cards[i],-19,1)
+    }
+}
+
+test "leader_max_health::a_fused_rampage_reduces_the_cap_even_without_an_enemy_follower" {
+    let caps:[u64;5]=[1,2,9,19,20]
+    for fused in 0..2 {
+        for cap in caps {
+            let lives:[u64;2]=[1,cap]
+            for life in lives {
+                let g=pcm_max_hp_game(7,[11074110,90001210],12,life)
+                g.players[1].max_hp=cap
+                if fused!=0 {
+                    assert g.step(79) && g.step(45) && g.step(45)
+                }
+                g.tape.size=0
+                assert g.step(1)
+                let limit=if fused!=0 { (cap+1)/2 } else { cap }
+                assert g.players[1].hp==std.num.min(life,limit) && g.players[1].max_hp==limit
+                if fused!=0 {
+                    pcm_assert_max_hp_change(g,1,11074110,limit.to_i64()-cap.to_i64(),1)
+                } else {
+                    pcm_assert_max_hp_change(g,1,11074110,0,0)
+                }
+            }
+        }
+    }
+}
+
+test "leader_max_health::the_unique_fool_crest_reduces_maximum_health_once_per_later_entry" {
+    let lives:[u64;2]=[8,20]
+    let limits:[u64;3]=[20,18,16]
+    for life in lives {
+        let g=pcm_max_hp_game(3,[10534110,10534110,10534110],20,life)
+        for i in 0..3 {
+            g.tape.size=0
+            assert g.step(1)
+            let limit=limits[i]
+            assert g.players[1].hp==std.num.min(life,limit) && g.players[1].max_hp==limit
+            assert g.players[0].emblems==1
+            pcm_assert_max_hp_change(g,1,10534110,-2,if i>0 { 1 } else { 0 })
+        }
+    }
+}
+
+test "leader_max_health::leader_heal_records_the_positive_request_even_at_full_health" {
+    let lives:[u64;4]=[10,18,19,20]
+    for life in lives {
+        let g=pcm_max_hp_game(4,[10742310],life,20)
+        assert g.step(1)
+        let idx=tape_index(g,16,false)
+        assert idx<g.tape.size
+        let head=g.tape.words[idx]
+        let seat=(head>>8)&1
+        let applied=(head>>17)&65535
+        let requested=head>>33
+        assert seat==0 && requested==3 && applied==std.num.min(20-life,3)
+        assert g.players[0].hp==std.num.min(life+3,20) && g.players[0].max_hp==20
+    }
+}
+
+// =========================================================================
+// 8. follower_suppression (3 missing tests)
+// =========================================================================
+
+priv fn pcm_fs_pos(card:u64,pp:u64,crest:bool) ->Battle {
+    let g=scenario(3,pp)
+    g.turn=29
+    g.first=0
+    g.players[0].class_id=5
+    g.players[0].hp=20
+    g.players[0].mana=pp
+    g.players[0].maximum=10
+    g.players[0].turns=15
+    g.players[0].left=2
+    deck_set(mut g,0,0,definition(PCM_FILLER).packed)
+    deck_set(mut g,0,1,definition(PCM_FILLER).packed)
+    build_bag(mut g,0)
+    g.players[1].class_id=2
+    g.players[1].hp=20
+    g.players[1].turns=14
+    g.players[1].left=10
+    build_bag(mut g,1)
+    give(mut g,0,card)
+    if crest { port_crest(mut g,0,10554110) }
+    g
+}
+
+test "follower_suppression::suppressed_enhance_uses_the_normal_cost_and_still_auto_evolves" {
+    let g=pcm_fs_pos(10152110,4,true)
+    assert g.mask().contains(1) && g.step(1)
+    assert g.players[0].mana==2
+    assert (g.players[0].board[0].evolved!=0)
+    assert (unit_keywords(g.players[0],0)&8)==0
+
+    let normal=pcm_fs_pos(10152110,4,false)
+    let act=pcm_mode_action(normal,0,0,MODE_ENHANCE,4)
+    assert act<112 && normal.mask().contains(act) && normal.step(act)
+    assert normal.players[0].mana==0
+    assert (unit_keywords(normal.players[0],0)&8)!=0
+}
+
+test "follower_suppression::suppressed_fanfare_cannot_activate_sandalphons_super_skybound_art" {
+    for c in 0..2 {
+        let crest=c==0
+        let g=pcm_fs_pos(10404110,10,crest)
+        assert g.mask().contains(1) && g.step(1)
+        assert g.players[1].hp==if crest { 20 } else { 10 }
+        assert g.players[0].board[0].evolved==bit8(crest)
+    }
+}
+
+test "follower_suppression::suppressed_belial_fanfare_cannot_grant_its_crest" {
+    for c in 0..2 {
+        let crest=c==0
+        let g=pcm_fs_pos(10454120,10,crest)
+        assert g.mask().contains(1) && g.step(1)
+        assert pcm_has_emblem(g.players[0],10454120)==(!crest)
+    }
+}
+
+// =========================================================================
+// 9. random_target_sets (3 tests)
+// =========================================================================
+
+priv fn pcm_rts_game(active:u64) ->Battle {
+    let cards:[u64;80]=[definition(PCM_FILLER).packed;80]
+    let .Some(o)=deal_first(SeedTable.new(),cards,42,active) else {
+        assert false
+        return scenario(42,10)
+    }
+    let g=from_exchange(o)
+    g.players[0].class_id=if active==0 { 1 } else { 7 }
+    g.players[1].class_id=if active==0 { 7 } else { 1 }
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    g.players[active].maximum=10
+    g.players[active].mana=10
+    g
+}
+
+priv fn pcm_rts_play(mut g:Battle,cid:u64) {
+    let s=g.active()
+    let slot=give(mut g,s,cid)
+    assert g.step(1+slot)
+}
+
+test "random_target_sets::one_protected_follower_cannot_absorb_two_slots_in_a_random_group" {
+    let table=SeedTable.new()
+    for pi in 0..2 {
+        let g=pcm_rts_game(pi)
+        let protected=pcm_dyn_follower(mut g,1-pi,PCM_AXIA)
+        pcm_dyn_follower(mut g,1-pi,PCM_FILLER)
+        pcm_dyn_follower(mut g,1-pi,PCM_FILLER)
+        let outcomes:[u64;4]=[0;4]
+        for seed in 0..64 {
+            let run=g.clone()
+            run.random=table.seed(seed)
+            pcm_rts_play(mut run,PCM_MARLON)
+            assert locate(run,protected)<5
+            let destroyed=run.players[0].history.dead+run.players[1].history.dead
+            assert destroyed>=1 && destroyed<=2
+            outcomes[destroyed]+=1
+        }
+        assert outcomes[1]>0 && outcomes[2]>0
+    }
+}
+
+test "random_target_sets::marlon_counts_followers_including_himself_and_clamps_negative_counts" {
+    for pi in 0..2 {
+        for ally in 0..=4 {
+            for enemy in 0..=5 {
+                let g=pcm_rts_game(pi)
+                for _ in 0..ally { pcm_dyn_follower(mut g,pi,PCM_FILLER) }
+                for _ in 0..enemy { pcm_dyn_follower(mut g,1-pi,PCM_FILLER) }
+                pcm_rts_play(mut g,PCM_MARLON)
+                assert g.players[1-pi].count==std.num.min(enemy,ally+1)
+                assert g.players[pi].count==ally+1
+            }
+        }
+    }
+}
+
+test "random_target_sets::two_explicit_random_hits_can_both_damage_the_only_follower" {
+    for pi in 0..2 {
+        let g=pcm_rts_game(pi)
+        let id=pcm_dyn_follower(mut g,1-pi,PCM_AXIA)
+        let j=locate(g,id)
+        g.players[1-pi].board[j].hp=10
+        g.players[1-pi].board[j].max_hp=10
+        g.players[1-pi].board[j].raw_max=10
+        pcm_rts_play(mut g,10414120)
+        assert g.players[1-pi].board[locate(g,id)].hp==2
+    }
+}
+
+// =========================================================================
+// 10. kururu_health_decrease (2 tests)
+// =========================================================================
+
+priv fn pcm_kururu_game() ->Battle {
+    let cards:[u64;80]=[definition(PCM_FILLER).packed;80]
+    let .Some(o)=deal_first(SeedTable.new(),cards,17,0) else {
+        assert false
+        return scenario(17,10)
+    }
+    let g=from_exchange(o)
+    g.players[0].class_id=1
+    g.players[1].class_id=7
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    pcm_clear_hand(mut g,0)
+    g.players[0].maximum=10
+    g.players[0].mana=10
+    g.players[0].hp=18
+    g
+}
+
+test "kururu_health_decrease::kururu_ignores_combat_damage_and_attack_only_debuff_and_heals_once_on_health_debuff" {
+    let g=pcm_kururu_game()
+    let kururu=place(mut g,0,PCM_KURURU)
+    place(mut g,0,PCM_FAIRY)
+    let opp=place(mut g,1,PCM_MAMMOTH)
+
+    // 1. Normal combat damage does not trigger Kururu heal.
+    assert g.step(17)
+    assert g.players[0].hp==18
+    assert g.players[1].board[locate(g,opp)].hp==9
+
+    // 2. Pure attack debuff (-2/-0) must not trigger Kururu.
+    let atk_debuff=Instruction {kind:OP_BUFF_UNIT,target:T_ALL_ENEMY_UNITS,amount:-2,extra:0}
+    execute_effect(mut g,Frame {seat:0,source:kururu,id:PCM_KURURU.to_u32()},atk_debuff,opp)
+    drive(mut g)
+    assert g.players[0].hp==18
+    assert g.players[1].board[locate(g,opp)].attack==8
+
+    // 3. +2/-2 via Gilnelise decreases enemy health and triggers +1 heal.
+    let slot=give(mut g,0,PCM_GILNELISE)
+    assert g.step(1+slot)
+    if g.request.count!=0 {
+        let pick=pcm_find_option(g,opp)
+        assert pick<112 && g.step(pick)
+    }
+    assert g.players[0].hp==19
+
+    // 4. Second health debuff in the same turn does not heal again.
+    let hp_debuff=Instruction {kind:OP_BUFF_UNIT,target:T_ALL_ENEMY_UNITS,amount:0,extra:-2}
+    execute_effect(mut g,Frame {seat:0,source:kururu,id:PCM_KURURU.to_u32()},hp_debuff,opp)
+    drive(mut g)
+    assert g.players[0].hp==19
+}
+
+test "kururu_health_decrease::trident_can_be_played_and_activated_on_empty_enemy_board" {
+    let g=pcm_kururu_game()
+    give(mut g,0,PCM_TRIDENT)
+    assert g.players[1].count==0
+    assert g.step(1)
+    assert g.request.count==0 && g.players[0].count==1
+    assert can_activate(g,0,0) && g.mask().contains(40)
+    assert g.step(40)
+    assert g.request.count==0 && g.players[0].count==0
+}
+
+// =========================================================================
+// 11. command_entry (1 test)
+// =========================================================================
+
+priv fn pcm_shuffle_u64(mut rng:SearchRng,mut xs:[u64]) {
+    let n=xs.len()
+    while n>1 {
+        let j=rng.below(n.to_u32())
+        n-=1
+        let tmp=xs[n]
+        xs[n]=xs[j]
+        xs[j]=tmp
+    }
+}
+
+priv fn pcm_pool_deck(cls:u64,copies:u64,mut rng:SearchRng) ->[u64;40] {
+    let out:[u64;40]=[0;40]
+    let written:u64=0
+    let groups:[u64;2]=[cls,0]
+    let limits:[u64;2]=[34,6]
+    for k in 0..2 {
+        let cands:Vec<u64>=[]
+        for i in 1..BOOK.len() {
+            let c=BOOK[i]
+            if c.collectible!=0 && c.leader.to_u64()==groups[k] {
+                cands.push(c.packed>>32)
+            }
+        }
+        pcm_shuffle_u64(mut rng,mut cands.items.slice_mut(0,cands.len()))
+        let seen:[u64;64]=[0;64]
+        let taken:u64=0
+        for id in cands {
+            let name=definition(id).name.to_u64()
+            let bit:u64=1<<(name&63)
+            if (seen[name>>6]&bit)!=0 { continue }
+            seen[name>>6]=seen[name>>6]|bit
+            let packed=definition(id).packed
+            for _ in 0..copies {
+                if taken>=limits[k] { break }
+                out[written]=packed
+                written+=1
+                taken+=1
+            }
+            if taken>=limits[k] { break }
+        }
+    }
+    assert written==40
+    out
+}
+
+priv fn pcm_action_to_cmd(g:Battle,a:u64) ->(CheckedCommand,u64) {
+    let s=decide(g)
+    let seat=s.to_i64()
+    if g.phase<2 {
+        return (CheckedCommand {tag:CMD_MULLIGAN,seat,option:(a-45).to_i64()},9)
+    }
+    if g.request.count!=0 {
+        if g.request.kind==SELECT_GRAVE {
+            if a<63 { return (CheckedCommand {tag:0,seat},9) }
+            return (CheckedCommand {tag:CMD_CHOOSE,seat,option:(a-63).to_i64()},4)
+        }
+        return (CheckedCommand {tag:CMD_CHOOSE,seat,option:(a-45).to_i64()},4)
+    }
+    if a==0 { return (CheckedCommand {tag:CMD_END,seat},8) }
+    if a>=1 && a<=9 { return (CheckedCommand {tag:CMD_PLAY,seat,entity:(a-1).to_i64(),mode:0},0) }
+    if a>=10 && a<40 {
+        let i=(a-10)/6
+        let t=(a-10)%6
+        let att=g.players[s].board[i].entity.to_i64()
+        let def:i64=if t==0 { 0 } else { g.players[1-s].board[t-1].entity.to_i64() }
+        return (CheckedCommand {tag:CMD_ATTACK,seat,entity:att,target:def},5)
+    }
+    if a>=40 && a<45 {
+        let i=a-40
+        let ent=g.players[s].board[i].entity.to_i64()
+        if (g.players[s].perm[i].amulet!=0) {
+            return (CheckedCommand {tag:CMD_ACTIVATE,seat,entity:ent},1)
+        }
+        return (CheckedCommand {tag:CMD_EVOLVE,seat,entity:ent},6)
+    }
+    if a>=79 && a<106 {
+        let i=(a-79)/3
+        let k=(a-79)%3
+        let mode=play_choices(g,s,i).special[k]
+        if mode==FORM_FUSION {
+            return (CheckedCommand {tag:CMD_FUSE,seat,entity:g.players[s].held[i].entity.to_i64()},2)
+        }
+        return (CheckedCommand {tag:CMD_PLAY,seat,entity:i.to_i64(),mode:mode.to_i64()},0)
+    }
+    if a>=106 && a<111 {
+        let i=a-106
+        return (CheckedCommand {tag:CMD_SUPER,seat,entity:g.players[s].board[i].entity.to_i64()},7)
+    }
+    if a==111 { return (CheckedCommand {tag:CMD_EXTRA,seat},3) }
+    (CheckedCommand {tag:0,seat},9)
+}
+
+priv fn pcm_via_direct(mut g:Battle,a:u64) {
+    let s=g.active()
+    if g.request.count>0 {
+        if g.request.kind==SELECT_GRAVE {
+            g.flow.picks[0]=g.request.objects[a-63]
+            g.flow.selected=1
+            g.request=Request {}
+        } else if g.request.kind==SELECT_FUSION {
+            answer_fusion(mut g,a-45)
+        } else if !accept_choice(mut g,a-45) {
+            return
+        }
+    } else if a==0 {
+        command_end(mut g,s)
+    } else if a<=9 || (a>=79 && a<106) {
+        let idx=if a>=79 { (a-79)/3 } else { a-1 }
+        let mode=if a>=79 { play_choices(g,s,idx).special[(a-79)%3].to_u64() } else { 0 }
+        if mode==FORM_FUSION.to_u64() { begin_fusion(mut g,s,idx) }
+        else { command_play(mut g,s,idx,mode) }
+    } else if a<40 {
+        command_attack(mut g,s,(a-10)/6,(a-10)%6)
+    } else if a==111 {
+        mark(mut g,11,s,0)
+        signal(mut g,EV_EXTRA_PP_ACTIVATED,s,0,0,1)
+        g.players[s].pending=1
+        g.players[s].bonus=0
+        g.players[s].mana+=1
+    } else {
+        let sup=a>=106
+        let i=if sup { a-106 } else { a-40 }
+        if (g.players[s].perm[i].amulet!=0) { activate_amulet(mut g,s,i) }
+        else { advance_follower(mut g,s,i,sup,true)
+            schedule_events(mut g) }
+    }
+    drive(mut g)
+    if g.winner!=2 {
+        note(mut g,23,g.active(),0,0,g.winner,0)
+        signal(mut g,EV_GAME_ENDED,g.active(),0,0,g.winner)
+    }
+}
+
+priv fn pcm_all_covered(counts:[u64;18]) ->bool {
+    for n in counts {
+        if n<4 { return false }
+    }
+    true
+}
+
+test "command_entry::direct_calls_authorize_settle_and_invalidate_like_commands_for_both_players" {
+    let counts:[u64;18]=[0;18]
+    let table=SeedTable.new()
+    for seed in 304072..304366 {
+        let rng=SearchRng.new(seed^0x83db931a)
+        let cls_a=seed%7+1
+        let cls_b=(seed/7)%7+1
+        let copies=(seed/49)%3+1
+        let da=pcm_pool_deck(cls_a,copies,mut rng)
+        let db=pcm_pool_deck(cls_b,copies,mut rng)
+        let cards:[u64;80]=[0;80]
+        for i in 0..40 { cards[i]=da[i]
+            cards[40+i]=db[i] }
+        let lane=fresh(table,cards,seed,cls_a,cls_b)
+        lane.state.tape.enabled=1
+        while (lane.truncated==0) && lane.state.winner==2 {
+            lane.state.tape.size=0
+            let mask=lane_mask(lane)
+            if lane.state.phase==2 {
+                for a in 0..112 {
+                    if !mask.contains(a) { continue }
+                    let (cmd,bucket)=pcm_action_to_cmd(lane.state,a)
+                    if bucket>=9 { continue }
+                    let key=bucket*2+cmd.seat.to_u64()
+                    if counts[key]>=4 { continue }
+
+                    let direct=lane.clone()
+                    let control=lane.clone()
+                    let by_index=lane.clone()
+
+                    assert lane_mask(direct).lo==mask.lo && lane_mask(direct).hi==mask.hi
+                    pcm_via_direct(mut direct.state,a)
+                    direct.steps+=1
+                    assert checked_step(mut control,cmd)
+                    assert advance(mut by_index,a)
+
+                    assert control.steps==lane.steps+1 && direct.steps==control.steps && by_index.steps==control.steps
+                    port_same_state(direct.state,control.state)
+                    port_same_state(by_index.state,control.state)
+                    if control.state.winner==2 && control.state.request.count==0 {
+                        port_boundary(control.state)
+                        port_boundary(direct.state)
+                    }
+                    assert lane_mask(lane).lo==mask.lo && lane_mask(lane).hi==mask.hi
+                    counts[key]+=1
+                }
+                if pcm_all_covered(counts) { return }
+            }
+            let legal:[u64;112]=[0;112]
+            let n:u64=0
+            for a in 0..112 {
+                if mask.contains(a) { legal[n]=a
+                    n+=1 }
+            }
+            assert n>0
+            let pick:u64=0
+            if n>1 && legal[0]==0 && rng.below(20)!=0 {
+                pick=legal[1+rng.below((n-1).to_u32())]
+            } else {
+                pick=legal[rng.below(n.to_u32())]
+            }
+            assert advance(mut lane,pick)
+        }
+    }
+    assert pcm_all_covered(counts)
+}
+
+// =========================================================================
+// 12. faith_games (1 test)
+// =========================================================================
+
+priv fn pcm_faith_source(which:u64) ->u64 {
+    match which {
+        0 => 10614120,
+        1 => 10624120,
+        2 => 10634120,
+        3 => 10354110,
+        _ => 10664120
+    }
+}
+
+priv fn pcm_faith_class(which:u64) ->u64 {
+    match which {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        3 => 5,
+        _ => 6
+    }
+}
+
+priv fn pcm_faith_cards(which:u64) ->[u64;14] {
+    if which==0 {
+        [10614120,11011310,10401120,10403110,10414110,10414120,10801120,10611120,10203120,10011130,10112130,10411310,10702110,10212120]
+    } else if which==1 {
+        [10624120,10001110,10621110,10622110,10622310,10623310,10421110,10522310,10223110,10203120,10923310,11021110,10121140,10123120]
+    } else if which==2 {
+        [10634120,10631110,10631310,10632110,10632310,10633110,10633310,10634110,10031310,10031210,10131310,10231120,10334110,10531310]
+    } else if which==3 {
+        [10354110,10051310,10351110,10352110,10352210,10353110,10353310,10403110,10452130,10653310,10803310,10852310,10854110,10954120]
+    } else {
+        [10664120,10661310,10663210,10664110,10161210,10163210,10362210,10362220,10062210,10162210,10703210,10661210,10462210,10961210]
+    }
+}
+
+priv fn pcm_faith_rank(g:Battle,which:u64,a:u64) ->i64 {
+    let s=decide(g)
+    let p=g.players[s]
+    let faith=p.leader[0].progress.to_u64()
+    let src=pcm_faith_source(which)
+    if a==0 { return 5 }
+    if a>=10 && a<40 {
+        return if (a-10)%6==0 { 0 } else { 90 }
+    }
+    if (a>=40 && a<45) || (a>=106 && a<111) {
+        let i=if a>=106 { a-106 } else { a-40 }
+        let cid=p.board[i].id
+        if which==1 { return if cid==src && faith>=5 { 120 } else { 0 } }
+        if which==0 && a>=106 && cid==10414120 { return 115 }
+        return if which==0 && a>=106 && p.sep==1 { 4 } else { 65 }
+    }
+    let alt=false
+    let i:u64=9
+    if a>=1 && a<10 { i=a-1 }
+    else if a>=79 && a<106 { i=(a-79)/3
+        alt=true }
+    else { return 0 }
+    if i>=p.cards { return 0 }
+    let cid=p.hand[i]>>32
+    if cid==src {
+        if (which==0 || which==3) && faith<10 { return 0 }
+        if which==1 && faith<5 { return 0 }
+        if which==4 && faith<7 { return 0 }
+        return 110
+    }
+    if which==1 && alt { return 80 }
+    if which==1 && !alt && definition(cid).category==CARD_FOLLOWER && p.maximum<5 { return 0 }
+    if which==0 && cid==10414120 && p.sep>0 && p.turns>=6 { return 81 }
+    if which==0 && cid==11011310 && !alt { return 0 }
+    if which==0 && cid==10401120 && p.turns<7 { return 0 }
+    if which==0 && (cid==10403110 || cid==11011310 || cid==10401120) { return 74 }
+    if which==3 && (cid==10051310 || cid==10803310 || cid==10852310 || cid==10452130 || cid==10653310) { return 61 }
+    40
+}
+
+priv fn pcm_faith_pick(g:Battle,which:u64,mut rng:SearchRng) ->u64 {
+    let mask=g.mask()
+    let opts:[u64;112]=[0;112]
+    let n:u64=0
+    for a in 0..112 {
+        if mask.contains(a) { opts[n]=a
+            n+=1 }
+    }
+    assert n>0
+    if g.phase!=2 || !mask.contains(0) {
+        return opts[rng.below(n.to_u32())]
+    }
+    pcm_shuffle_u64(mut rng,mut opts[0..n])
+    let best=opts[0]
+    let best_r=pcm_faith_rank(g,which,best)
+    for k in 1..n {
+        let r=pcm_faith_rank(g,which,opts[k])
+        if r>=best_r {
+            best_r=r
+            best=opts[k]
+        }
+    }
+    best
+}
+
+priv fn pcm_is_turn_end_suspended(g:Battle) ->bool {
+    for i in 0..g.flow.top {
+        if g.flow.stack[i].tag==JOB_TURN { return true }
+    }
+    false
+}
+
+test "faith_games::constructed_games_pay_for_upgrades_from_actual_triggers" {
+    let .Some(cat)=compiled_catalog() else { assert false
+        return }
+    let table=SeedTable.new()
+    let costs:[u64;5]=[10,5,0,10,10]
+    for which in 0..5 {
+        let cls=pcm_faith_class(which)
+        let list=pcm_faith_cards(which)
+        let ids:[u64;40]=[0;40]
+        for k in 0..40 { ids[k]=list[k/3] }
+        assert cat.validate(ids,cls) is .Some(_)
+        let cards:[u64;80]=[0;80]
+        for k in 0..40 {
+            let p=definition(ids[k]).packed
+            cards[k]=p
+            cards[40+k]=p
+        }
+        let points:i64=0
+        let spends:i64=0
+        let stacked:u64=0
+        for seed in 19243..19249 {
+            let l=fresh(table,cards,seed,cls,cls)
+            l.state.tape.enabled=1
+            let rng=SearchRng.new(seed)
+            let expected:[i64;2]=[0;2]
+            let paid:[i64;2]=[0;2]
+            while (l.truncated==0) && l.state.winner==2 {
+                let a=pcm_faith_pick(l.state,which,mut rng)
+                let seat=decide(l.state)
+                let ending=a==0 || pcm_is_turn_end_suspended(l.state)
+                let completed=l.state.request.count!=0 && l.state.request.kind==SELECT_MODE &&
+                    l.state.request.selected+1==l.state.request.need
+                if which==3 && completed {
+                    expected[seat]+=1
+                    points+=1
+                }
+                let enhanced_play=false
+                if which==1 && l.state.phase==2 && l.state.request.count==0 && a>=79 && a<106 {
+                    let slot=(a-79)/3
+                    let m=play_choices(l.state,seat,slot).special[(a-79)%3]
+                    if m!=FORM_FUSION && FORMS[m.to_u64()].kind==MODE_ENHANCE { enhanced_play=true }
+                }
+                l.state.tape.size=0
+                assert advance(mut l,a)
+                if l.state.winner!=2 || (l.truncated!=0) { break }
+                if enhanced_play {
+                    expected[seat]+=1
+                    points+=1
+                }
+                for j in 0..(l.state.tape.size/2) {
+                    let head=l.state.tape.words[2*j]
+                    let kind=head&255
+                    let s=(head>>8)&1
+                    let cid=l.state.tape.words[2*j+1]&0xffffffff
+                    let point=if which==0 { kind==21 || kind==22 }
+                        else if which==2 { (kind==8 || kind==9) && cid==10631110 }
+                        else if which==4 { kind==32 }
+                        else { false }
+                    if point {
+                        expected[s]+=1
+                        points+=1
+                    }
+                    if which==4 && ending && (kind==4 || kind==5) && cid==90064320 {
+                        paid[s]+=1
+                        spends+=1
+                    }
+                }
+                if which==0 && a>=106 && a<111 {
+                    expected[seat]-=1
+                    points-=1
+                }
+                if l.state.phase!=2 || l.state.request.count!=0 { continue }
+                let owner=decide(l.state)
+                let obs=port_legacy(l.state,owner)
+                let full=port_observation(l.state,owner)
+                for s in 0..2 {
+                    let f=l.state.players[s].leader[0]
+                    assert f.faith!=0
+                    let side=s^owner
+                    let grants=(f.bonus.to_u64()+f.stacks.to_u64()).to_i64()
+                    let pos=512+side*24
+                    assert (obs[290+side]&7)==1
+                    assert (obs[290+side]>>3).to_i64()==grants
+                    assert obs[864+side*12].to_u64()==f.progress.to_u64()
+                    assert full[pos+2].to_u64()==f.progress.to_u64()
+                    assert (full[pos+3].to_u64()+full[pos+4].to_u64()).to_i64()==grants
+                    if grants>1 { stacked+=1 }
+                    if which!=4 {
+                        assert grants>=paid[s]
+                        spends+=grants-paid[s]
+                        paid[s]=grants
+                    }
+                    assert f.progress.to_i64()+costs[which].to_i64()*paid[s]==expected[s]
+                }
+            }
+        }
+        assert points>0
+        if cls!=3 { assert spends>0 }
+        if cls==1 || cls==2 || cls==5 { assert stacked>0 }
+    }
+}
+
+// =========================================================================
+// 13. nested_faith (1 test)
+// =========================================================================
+
+test "nested_faith::nested_faith_super_evolution_keeps_hand_listener" {
+    let source:u64=10614120
+    let lymaga:u64=10214120
+    let fencer:u64=10212120
+    let cards:[u64;80]=[0;80]
+    for i in 0..40 { cards[i]=definition(source).packed }
+    for i in 40..80 { cards[i]=definition(lymaga).packed }
+    let .Some(o)=deal_first(SeedTable.new(),cards,7,0) else { assert false
+        return }
+    let g=from_exchange(o)
+    g.players[0].class_id=2
+    g.players[1].class_id=2
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+
+    let consume_pc=entrypoint(source,TR_FANFARE)
+    assert consume_pc!=0 && PROGRAM[consume_pc].kind==OP_CONSUME_FAITH
+    let grant_pc=PROGRAM[consume_pc].body.to_u64()+1
+    let grant=PROGRAM[grant_pc]
+    assert grant.kind==OP_GRANT_FAITH_ABILITY
+    assert g.players[0].nleader>0 && g.players[0].leader[0].faith!=0
+    g.players[0].leader[0].stacks=1
+    g.players[0].leader[0].ability=grant.variant
+    g.players[0].leader[0].grant=grant.body
+
+    g.players[0].turns=10
+    enter_card(mut g,0,definition(lymaga).packed,0,false,false,0)
+    enter_card(mut g,1,definition(lymaga).packed,0,false,false,0)
+    enter_card(mut g,1,definition(lymaga).packed,0,false,false,0)
+    let fslot=give(mut g,0,fencer)
+    assert (g.players[0].hand[fslot]&127)==2
+    let before=g.players[1].hp
+    assert g.step(106)
+    assert g.flow.dispatch==2
+
+    let .Some(o2)=deal_first(SeedTable.new(),cards,7,0) else { assert false
+        return }
+    let fresh=from_exchange(o2)
+    assert fresh.flow.dispatch==0 && fresh.flow.top==0
+
+    let choices:u64=0
+    while g.request.count!=0 {
+        assert choices<8
+        assert g.step(45)
+        choices+=1
+    }
+    assert choices==2
+    assert g.players[1].hp==before-1
+    assert (g.players[0].hand[g.players[0].cards-1]&127)==1
+    assert g.flow.read==g.flow.written && g.flow.top==0
+}

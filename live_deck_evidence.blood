@@ -1,0 +1,469 @@
+namespace swb
+
+// Public deck-change timeline and tutor constraint wire translation.
+// Never records private draw order or unrevealed card identities.
+priv fn live_class_id(name:str) ->u8 {
+    if name=="中立" { 1 }
+    else if name=="精灵" { 2 }
+    else if name=="皇家护卫" { 3 }
+    else if name=="巫师" { 4 }
+    else if name=="龙族" { 5 }
+    else if name=="梦魇" { 6 }
+    else if name=="主教" { 7 }
+    else if name=="超越者" { 8 }
+    else { 0 }
+}
+
+priv fn live_card_type_code(name:str) ->u8 {
+    if name=="随从" { CARD_FOLLOWER }
+    else if name=="法术" { CARD_SPELL }
+    else if name=="护符" { CARD_AMULET }
+    else { 0 }
+}
+
+priv fn live_card_type_name(code:u8) ->Option<str> {
+    if code==CARD_FOLLOWER { .Some("随从") }
+    else if code==CARD_SPELL { .Some("法术") }
+    else if code==CARD_AMULET { .Some("护符") }
+    else { .None }
+}
+
+priv fn parse_deck_filter(df:LiveDeckFilter,mut spec:DeclaredFilter,mut names:[u16;4]) ->bool {
+    if df.card_type is .Some(ct) {
+        let code=live_card_type_code(ct)
+        if code==0 { return false }
+        spec.category=code
+    }
+    if df.class_id is .Some(cid) {
+        if cid<0 || cid>7 { return false }
+        spec.leader=byte(cid.to_u64()+1)
+    } else if df.class_name is .Some(cn) {
+        let code=live_class_id(cn)
+        if code==0 { return false }
+        spec.leader=code
+    }
+    if df.cost_min is .Some(v) {
+        if v<0 || v>254 { return false }
+        spec.lower=byte(v.to_u64())
+    }
+    if df.cost_max is .Some(v) {
+        if v<0 || v>254 { return false }
+        spec.upper=byte(v.to_u64()+1)
+    }
+    for c in df.costs {
+        if c<0 || c>15 { return false }
+        spec.costs=spec.costs|((1<<c.to_u64()).to_u16())
+    }
+    if df.card_id is .Some(cid) {
+        let tok=live_id(cid)
+        if tok==0 { return false }
+        spec.card=tok.to_u16()
+    }
+    if df.card_ids.len()>4 { return false }
+    for i in 0..df.card_ids.len() {
+        let tok=live_id(df.card_ids[i])
+        if tok==0 { return false }
+        names[i]=tok.to_u16()
+    }
+    if df.tribe_id is .Some(tid) {
+        if tid<0 || tid>255 { return false }
+        spec.tribe=byte(tid.to_u64())
+    } else if df.tribe_name is .Some(tn) {
+        let tid=live_tribe_id(tn)
+        if tid==0 { return false }
+        spec.tribe=tid
+    }
+    if df.life_min is .Some(v) {
+        if v<0 || v>254 { return false }
+        spec.life_min=byte(v.to_u64())
+    }
+    if df.life_max is .Some(v) {
+        if v<0 || v>254 { return false }
+        spec.life_max=byte(v.to_u64()+1)
+    }
+    if df.keyword is .Some(kw) {
+        let bit=live_rt(kw)
+        if bit==0 { return false }
+        spec.keyword=bit
+    }
+    spec.base_cost=if df.base_cost { 1 } else { 0 }
+    true
+}
+
+priv fn export_filter(f:Filter,names:[u16;4]) ->LiveDeckFilter {
+    let df=LiveDeckFilter {}
+    df.card_type=live_card_type_name(f.category)
+    if f.leader!=0 { df.class_id=.Some(f.leader.to_i64()-1) }
+    if f.lower!=0 { df.cost_min=.Some(f.lower.to_i64()) }
+    if f.upper!=0 { df.cost_max=.Some(f.upper.to_i64()-1) }
+    for k in 0..16 {
+        if (f.costs.to_u64()&(1<<k))!=0 { df.costs.push(k.to_i64()) }
+    }
+    if f.card!=0 && f.card.to_u64()<BOOK.len() {
+        df.card_id=.Some((BOOK[f.card.to_u64()].packed>>32).to_i64())
+    }
+    for tok in names {
+        if tok!=0 && tok.to_u64()<BOOK.len() {
+            df.card_ids.push((BOOK[tok.to_u64()].packed>>32).to_i64())
+        }
+    }
+    if f.tribe!=0 {
+        df.tribe_id=.Some(f.tribe.to_i64())
+        let tn=live_tribe_name(f.tribe.to_u64())
+        if !tn.is_empty() { df.tribe_name=.Some(tn) }
+    }
+    if f.life_min!=0 { df.life_min=.Some(f.life_min.to_i64()) }
+    if f.life_max!=0 { df.life_max=.Some(f.life_max.to_i64()-1) }
+    if f.keyword!=0 {
+        let kws=live_keywords(f.keyword)
+        if !kws.is_empty() { df.keyword=.Some(kws[0].clone()) }
+    }
+    df.base_cost=f.base_cost!=0
+    df
+}
+
+priv fn match_compiled_filter(spec:DeclaredFilter) ->u16 {
+    let target=declared_filter(spec)
+    for i in 1..FILTERS.len() {
+        let f=FILTERS[i]
+        if f.category==target.category && f.leader==target.leader && f.tribe==target.tribe &&
+            f.except_tribe==0 && f.card==target.card && f.name==target.name &&
+            f.lower==target.lower && f.upper==target.upper && f.keyword==target.keyword &&
+            f.evolved==0 && f.promoted==0 && f.injured==0 && f.attacked==0 &&
+            f.costs==target.costs && f.life_min==target.life_min && f.life_max==target.life_max &&
+            f.base_cost==target.base_cost && f.allowed==0 {
+            return i.to_u16()
+        }
+    }
+    0
+}
+
+priv fn restore_tutors(mut h:History,tutors:[LiveTutor],nchanges:u64) ->bool {
+    for t in tutors {
+        if t.deck_step>nchanges || t.deck_step>128 { return false }
+        let src:u16=0
+        if t.source is .Some(cid) {
+            let tok=live_id(cid)
+            if tok==0 { return false }
+            src=(tok+1).to_u16()
+        }
+        let spec=DeclaredFilter {}
+        let names:[u16;4]=[0;4]
+        if !parse_deck_filter(t.filter,mut spec,mut names) { return false }
+        let grp:u8=if t.distinct_group is .Some(g) {
+            if g>255 { return false }
+            byte(g)
+        } else { 0 }
+        let row=Tutor {source:src,filter:0,price:255,group:grp,step:t.deck_step.to_u16(),spec,names}
+        if !record_tutor(mut h,row) { return false }
+    }
+    true
+}
+
+priv fn export_tutors(h:History,mut out:Vec<LiveTutor>) {
+    for i in 0..h.tutor_count {
+        let t=h.tutors[i]
+        let f=tutor_filter(t)
+        let source:Option<i64>=if t.source>=2 && (t.source.to_u64()-1)<BOOK.len() {
+            .Some((BOOK[t.source.to_u64()-1].packed>>32).to_i64())
+        } else { .None }
+        let distinct_group:Option<u64>=if t.group!=0 { .Some(t.group.to_u64()) } else { .None }
+        out.push(LiveTutor {source,deck_step:t.step.to_u64(),distinct_group,filter:export_filter(f,t.names)})
+    }
+}
+
+priv fn jval_field(obj:std.json.Value,name:str) ->Option<std.json.Value> {
+    let .Object { keys, values } = obj else { return .None }
+    for i in 0..keys.len() {
+        if keys[i]==name { return .Some(values[i].clone()) }
+    }
+    .None
+}
+
+priv fn parse_filter_from_jval(v:std.json.Value,mut filter_id:u16) ->bool {
+    let raw=std.json.encode(v)
+    let .Ok(df)=try std.json.decode<LiveDeckFilter>(raw) else { return false }
+    let spec=DeclaredFilter {}
+    let names:[u16;4]=[0;4]
+    if !parse_deck_filter(df,mut spec,mut names) { return false }
+    filter_id=match_compiled_filter(spec)
+    true
+}
+
+priv fn restore_deck_changes(mut h:History,items:[std.json.Value]) ->bool {
+    if items.len()>128 { return false }
+    for idx in 0..items.len() {
+        let .Object { keys, values } = items[idx] else { return false }
+        if keys.len()!=1 { return false }
+        let tag=keys[0]
+        let body=values[0]
+        if tag=="replace" {
+            let .List { items: ids } = body else { return false }
+            let first=h.nreturns.to_u64()
+            for ii in 0..ids.len() {
+                let .Some(cid)=jval_i64(ids[ii]) else { return false }
+                if live_id(cid)==0 { return false }
+            }
+            // Match an existing compiled VALUES slice if present.
+            let matched_first:u16=0
+            let matched_len=byte(ids.len())
+            if ids.len()>0 && ids.len()<VALUES.len() {
+                for start in 0..(VALUES.len()-ids.len()+1) {
+                    let ok=for k in 0..ids.len() {
+                        let .Some(cid)=jval_i64(ids[k]) else { break false }
+                        if VALUES[start+k].to_u64()!=live_id(cid) { break false }
+                    } else { true }
+                    if ok { matched_first=start.to_u16()
+                        break }
+                }
+            }
+            public_deck_note(mut h,DeckChange {kind:OP_REPLACE_DECK,first:matched_first,count:matched_len,
+                extra:byte(first).to_i8()})
+        } else if tag=="cost" {
+            let .Some(fl)=jval_field(body,"filter") else { return false }
+            let .Some(mv)=jval_field(body,"mode") else { return false }
+            let .Some(av)=jval_field(body,"amount") else { return false }
+            let .Some(ms)=jval_str(mv) else { return false }
+            let .Some(amt)=jval_i64(av) else { return false }
+            let mode=live_cost_mode(ms)
+            let fid:u16=0
+            if mode==255 || amt< -127 || amt>127 || !parse_filter_from_jval(fl,mut fid) { return false }
+            public_deck_note(mut h,DeckChange {kind:OP_CHANGE_DECK_COST,mode,filter:fid,amount:amt.to_i8()})
+        } else if tag=="buff" {
+            let .Some(fl)=jval_field(body,"filter") else { return false }
+            let .Some(av)=jval_field(body,"attack") else { return false }
+            let .Some(hv)=jval_field(body,"health") else { return false }
+            let .Some(atk)=jval_i64(av) else { return false }
+            let .Some(hp)=jval_i64(hv) else { return false }
+            let fid:u16=0
+            if atk< -127 || atk>127 || hp< -127 || hp>127 || !parse_filter_from_jval(fl,mut fid) { return false }
+            public_deck_note(mut h,DeckChange {kind:OP_BUFF_DECK_CARDS,filter:fid,amount:atk.to_i8(),extra:hp.to_i8()})
+        } else if tag=="transform" {
+            let .Some(fl)=jval_field(body,"filter") else { return false }
+            let .Some(cv)=jval_field(body,"card_id") else { return false }
+            let .Some(cid)=jval_i64(cv) else { return false }
+            let tok=live_id(cid)
+            let fid:u16=0
+            if tok==0 || !parse_filter_from_jval(fl,mut fid) { return false }
+            public_deck_note(mut h,DeckChange {kind:OP_TRANSFORM_DECK_CARDS,filter:fid,first:tok.to_u16()})
+        } else if tag=="unique" {
+            let .Some(rv)=jval_field(body,"removed") else { return false }
+            let .Some(rem)=jval_i64(rv) else { return false }
+            if rem<0 || rem>255 { return false }
+            public_deck_note(mut h,DeckChange {kind:OP_BANISH_DECK_DUPLICATES,count:byte(rem.to_u64())})
+        } else if tag=="banish" {
+            let .Some(fl)=jval_field(body,"filter") else { return false }
+            let .Some(rv)=jval_field(body,"removed") else { return false }
+            let .Some(rem)=jval_i64(rv) else { return false }
+            let fid:u16=0
+            if rem<0 || rem>255 || !parse_filter_from_jval(fl,mut fid) { return false }
+            public_deck_note(mut h,DeckChange {kind:OP_BANISH_DECK_FILTERED,filter:fid,count:byte(rem.to_u64())})
+        } else if tag=="exhausted" {
+            let .Some(fl)=jval_field(body,"filter") else { return false }
+            let raw_fl=std.json.encode(fl)
+            let .Ok(df)=try std.json.decode<LiveDeckFilter>(raw_fl) else { return false }
+            let spec=DeclaredFilter {}
+            let names:[u16;4]=[0;4]
+            if !parse_deck_filter(df,mut spec,mut names) { return false }
+            let fid=match_compiled_filter(spec)
+            let inv_mask:u64=0
+            if fid==0 && spec.category==0 && spec.leader==0 && spec.tribe==0 && spec.lower==0 &&
+                spec.upper==0 && spec.costs==0 && spec.life_min==0 && spec.life_max==0 && spec.keyword==0 {
+                if spec.card!=0 && BOOK[spec.card.to_u64()].invocation!=0 {
+                    inv_mask=1<<BOOK[spec.card.to_u64()].invocation.to_u64()
+                } else if names[0]!=0 {
+                    let all_inv=for tok in names {
+                        if tok==0 { continue }
+                        let inv=BOOK[tok.to_u64()].invocation.to_u64()
+                        if inv==0 { break false }
+                        inv_mask=inv_mask|(1<<inv)
+                    } else { true }
+                    if !all_inv { inv_mask=0 }
+                }
+            }
+            if inv_mask!=0 {
+                public_deck_note(mut h,DeckChange {kind:DECK_EXHAUSTED,mode:3,first:inv_mask.to_u16()})
+            } else {
+                let start=h.nreturns.to_u64()
+                let cnt:u64=0
+                if jval_field(body,"except_names") is .Some(ev) {
+                    let .List { items: exs } = ev else { return false }
+                    for ei in 0..exs.len() {
+                        let .Some(cid)=jval_i64(exs[ei]) else { return false }
+                        let tok=live_id(cid)
+                        if tok==0 { return false }
+                        if h.nreturns.to_u64()<h.return_names.len() {
+                            h.return_names[h.nreturns.to_u64()]=tok.to_u16()
+                            h.nreturns+=1
+                            cnt+=1
+                        }
+                    }
+                }
+                public_deck_note(mut h,DeckChange {kind:DECK_EXHAUSTED,filter:fid,first:start.to_u16(),count:byte(cnt)})
+            }
+        } else if tag=="insert" {
+            let .Some(bv)=jval_field(body,"before") else { return false }
+            let .Some(cv)=jval_field(body,"candidates") else { return false }
+            let .Some(before)=jval_i64(bv) else { return false }
+            let .List { items: cands } = cv else { return false }
+            if before<0 || before>255 { return false }
+            if cands.len()==0 {
+                public_deck_note(mut h,DeckChange {kind:OP_ADD_CARD_TO_DECK,count:byte(before.to_u64())})
+            } else if cands.len()==1 {
+                let .Some(cid)=jval_i64(cands[0]) else { return false }
+                let tok=live_id(cid)
+                if tok==0 { return false }
+                public_deck_note(mut h,DeckChange {kind:OP_ADD_CARD_TO_DECK,first:tok.to_u16(),count:byte(before.to_u64())})
+            } else {
+                let start=h.nreturns.to_u64()
+                let cnt:u64=0
+                for ci in 0..cands.len() {
+                    let .Some(cid)=jval_i64(cands[ci]) else { return false }
+                    let tok=live_id(cid)
+                    if tok==0 { return false }
+                    if h.nreturns.to_u64()<h.return_names.len() {
+                        h.return_names[h.nreturns.to_u64()]=tok.to_u16()
+                        h.nreturns+=1
+                        cnt+=1
+                    }
+                }
+                public_deck_note(mut h,DeckChange {kind:OP_ADD_CARD_TO_DECK,mode:2,first:start.to_u16(),
+                    count:byte(before.to_u64()),extra:cnt.to_i8()})
+            }
+        } else if tag=="shown" {
+            let .Some(tv)=jval_field(body,"through") else { return false }
+            let .Some(cv)=jval_field(body,"card_id") else { return false }
+            let .Some(through)=jval_i64(tv) else { return false }
+            let .Some(cid)=jval_i64(cv) else { return false }
+            let tok=live_id(cid)
+            if tok==0 || through<=0 || through.to_u64()>idx { return false }
+            public_deck_note(mut h,DeckChange {kind:DECK_REVEAL,first:tok.to_u16(),count:byte(through.to_u64())})
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn live_cost_mode_name(mode:u8) ->str {
+    if mode==COST_SET { "set" }
+    else if mode==COST_ADD { "add" }
+    else if mode==COST_SUBTRACT { "subtract" }
+    else if mode==COST_HALVE_ROUND_UP { "halve_round_up" }
+    else { "add" }
+}
+
+priv fn emit_filter_json(fid:u16) ->str {
+    let f=if fid.to_u64()<FILTERS.len() { FILTERS[fid.to_u64()] } else { Filter {} }
+    let df=export_filter(f,[0;4])
+    let s=""
+    emit_LiveDeckFilter(df,mut s)
+    s
+}
+
+priv fn export_deck_changes(h:History,mut out:Vec<std.json.Value>) {
+    for i in 0..h.nchanges.to_u64() {
+        let c=h.changes[i]
+        let s=""
+        if c.kind==OP_REPLACE_DECK {
+            s.push("{\"replace\":[")
+            for k in 0..c.count.to_u64() {
+                if k!=0 { s.push(",") }
+                let tok=VALUES[c.first.to_u64()+k].to_u64()
+                std.text.push_u64(mut s,BOOK[tok].packed>>32)
+            }
+            s.push("]}")
+        } else if c.kind==OP_CHANGE_DECK_COST {
+            s.push("{\"cost\":{\"filter\":")
+            s.push(emit_filter_json(c.filter))
+            s.push(",\"mode\":\"")
+            s.push(live_cost_mode_name(c.mode))
+            s.push("\",\"amount\":")
+            std.text.push_i64(mut s,c.amount.to_i64())
+            s.push("}}")
+        } else if c.kind==OP_BUFF_DECK_CARDS {
+            s.push("{\"buff\":{\"filter\":")
+            s.push(emit_filter_json(c.filter))
+            s.push(",\"attack\":")
+            std.text.push_i64(mut s,c.amount.to_i64())
+            s.push(",\"health\":")
+            std.text.push_i64(mut s,c.extra.to_i64())
+            s.push("}}")
+        } else if c.kind==OP_TRANSFORM_DECK_CARDS {
+            s.push("{\"transform\":{\"filter\":")
+            s.push(emit_filter_json(c.filter))
+            s.push(",\"card_id\":")
+            std.text.push_u64(mut s,BOOK[c.first.to_u64()].packed>>32)
+            s.push("}}")
+        } else if c.kind==OP_BANISH_DECK_DUPLICATES {
+            s.push("{\"unique\":{\"removed\":")
+            std.text.push_u64(mut s,c.count.to_u64())
+            s.push("}}")
+        } else if c.kind==OP_BANISH_DECK_FILTERED {
+            s.push("{\"banish\":{\"filter\":")
+            s.push(emit_filter_json(c.filter))
+            s.push(",\"removed\":")
+            std.text.push_u64(mut s,c.count.to_u64())
+            s.push("}}")
+        } else if c.kind==DECK_EXHAUSTED {
+            s.push("{\"exhausted\":{\"filter\":")
+            if c.mode==3 {
+                let df=LiveDeckFilter {}
+                let inv_ids:Vec<i64>=[]
+                for tok in 1..BOOK.len() {
+                    let inv=BOOK[tok].invocation.to_u64()
+                    if inv!=0 && (c.first.to_u64()&(1<<inv))!=0 {
+                        inv_ids.push((BOOK[tok].packed>>32).to_i64())
+                    }
+                }
+                if inv_ids.len()==1 { df.card_id=.Some(inv_ids[0]) }
+                else { df.card_ids=inv_ids }
+                emit_LiveDeckFilter(df,mut s)
+            } else {
+                s.push(emit_filter_json(c.filter))
+                if c.count!=0 {
+                    s.push(",\"except_names\":[")
+                    for k in 0..c.count.to_u64() {
+                        if k!=0 { s.push(",") }
+                        let tok=h.return_names[c.first.to_u64()+k].to_u64()
+                        std.text.push_u64(mut s,BOOK[tok].packed>>32)
+                    }
+                    s.push("]")
+                }
+            }
+            s.push("}}")
+        } else if c.kind==OP_ADD_CARD_TO_DECK {
+            s.push("{\"insert\":{\"before\":")
+            std.text.push_u64(mut s,c.count.to_u64())
+            s.push(",\"candidates\":[")
+            if c.mode==0 && c.first!=0 {
+                std.text.push_u64(mut s,BOOK[c.first.to_u64()].packed>>32)
+            } else if c.mode==1 {
+                let first_cand=true
+                for k in 0..std.num.min(c.first.to_u64(),256) {
+                    let tok=h.casualties[k].token.to_u64()
+                    if tok==0 || !match_entry(c.filter,BOOK[tok].packed) { continue }
+                    if !first_cand { s.push(",") }
+                    first_cand=false
+                    std.text.push_u64(mut s,BOOK[tok].packed>>32)
+                }
+            } else if c.mode==2 {
+                for k in 0..natural(c.extra.to_i64()) {
+                    if k!=0 { s.push(",") }
+                    let tok=h.return_names[c.first.to_u64()+k].to_u64()
+                    std.text.push_u64(mut s,BOOK[tok].packed>>32)
+                }
+            }
+            s.push("]}}")
+        } else if c.kind==DECK_REVEAL {
+            s.push("{\"shown\":{\"through\":")
+            std.text.push_u64(mut s,c.count.to_u64())
+            s.push(",\"card_id\":")
+            std.text.push_u64(mut s,BOOK[c.first.to_u64()].packed>>32)
+            s.push("}}")
+        }
+        if !s.is_empty() {
+            if jval_from_str(s) is .Some(v) { out.push(v) }
+        }
+    }
+}

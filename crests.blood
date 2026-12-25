@@ -1,0 +1,297 @@
+namespace swb
+
+priv const JOB_EXPIRE:u8=15
+priv const JOB_BOOST:u8=16
+priv const JOB_INVOKE:u8=17
+
+priv fn suppress_enhance(p:Player) ->bool {
+    for i in 0..p.nleader {
+        let a=p.leader[i]
+        if a.faith==0 && EMBLEMS[a.definition.to_u64()].passive!=0 { return true }
+    }
+    false
+}
+
+priv fn drop_leader(mut p:Player,i:u64) {
+    if p.leader[i].faith==0 { p.emblems-=1 }
+    p.nleader-=1
+    for k in i..p.nleader { p.leader[k]=p.leader[k+1] }
+}
+
+priv fn leader_effect(mut g:Battle,s:u64,a:LeaderObject,pc:u16) {
+    if pc==0 { return }
+    let obj=object(REF_EMBLEM,s,a.entity)
+    submit(mut g,Frame {seat:byte(s),source:obj,id:a.cid,pc})
+}
+
+priv fn manage_emblem(mut g:Battle,f:Frame,op:Instruction,s:u64) {
+    let gain=op.kind==OP_GAIN_EMBLEM
+    let def=EMBLEMS[op.emblem.to_u64()]
+    let j:u64=0
+    while j<g.players[s].nleader {
+        let a=g.players[s].leader[j]
+        if a.faith!=0 || (op.kind!=OP_REMOVE_ALL_EMBLEMS && a.definition!=op.emblem) {
+            j+=1
+            continue
+        }
+        if gain && def.stacking!=STACK_REPLACE { return }
+        drop_leader(mut g.players[s],j)
+        announce(mut g,EV_EMBLEM_REMOVED,s,object(REF_EMBLEM,s,a.entity),a.cid.to_u64())
+        if op.kind==OP_REMOVE_EMBLEM { leader_effect(mut g,s,a,def.death)
+            return }
+    }
+    if !gain || g.players[s].nleader>=5 { return }
+    g.entities+=1
+    let n=g.players[s].nleader
+    let a=LeaderObject {entity:g.entities.to_u32(),cid:def.source,definition:op.emblem,
+        countdown:def.countdown,before:def.countdown,order:g.entities.to_u16()}
+    g.players[s].leader[n]=a
+    g.players[s].nleader+=1
+    g.players[s].emblems+=1
+    let obj=object(REF_EMBLEM,s,a.entity)
+    announce(mut g,EV_EMBLEM_GAINED,s,obj,f.id.to_u64())
+    if def.gain!=0 { submit(mut g,Frame {seat:byte(s),source:obj,id:f.id,pc:def.gain}) }
+}
+
+priv fn crest_ready(g:Battle,f:Frame) ->bool {
+    let i=leader_slot(g,f.emblem)
+    if i==12 { return false }
+    let a=g.players[f.seat.to_u64()].leader[i]
+    let r=REACTIONS[f.limit.to_u64()]
+    let count=if f.index==0 { a.progress } else { a.second }
+    let used=if f.index==0 { a.activated } else { a.used_second }
+    if r.once!=0 && used.to_u64()==g.turn { return false }
+    if r.limit!=0 && count>=r.limit.to_u16() { return false }
+    if (f.flags&32)!=0 { return true }
+    if !condition(g,f,r.condition,0) { return false }
+    starts_crest_text(g,f,f.pc)
+}
+
+priv fn refers_to_progress(node:u16) ->bool {
+    if node==0 { return false }
+    let e=EXPRESSIONS[node.to_u64()]
+    e.kind==X_LISTENER_ACTIVATION_COUNT_EQUALS || refers_to_progress(e.left) || refers_to_progress(e.right)
+}
+
+priv fn starts_crest_text(g:Battle,f:Frame,first:u16) ->bool {
+    let pc=first.to_u64()
+    while pc!=0 {
+        let op=PROGRAM[pc]
+        let cs=evaluate_node(g,f,op.condition,0)
+        if op.kind==OP_TARGET_EXISTS {
+            let yes=cs!=0 && candidates(g,f,op,cs).n>0
+            if (yes && op.body!=0) || (!yes && op.alt!=0) { return true }
+        } else if op.kind==OP_CONDITIONAL {
+            if cs==1 && op.body!=0 && refers_to_progress(op.condition) { return true }
+            if cs!=0 && starts_crest_text(g,f,op.body) { return true }
+            if cs!=1 && starts_crest_text(g,f,op.alt) { return true }
+        } else if cs!=0 {
+            let t=op.target
+            if t==T_OWN_LEADER || t==T_ENEMY_LEADER || t==T_EMBLEM_SELF { return true }
+            if t==T_SELF {
+                if locate(g,f.source)!=5 { return true }
+            } else if t!=T_PREVIOUS_TARGET {
+                if is_grave(t) {
+                    if grave_size(g.players[f.seat.to_u64()],op)>0 { return true }
+                } else if (op.kind==OP_DISTRIBUTE_DAMAGE && (op.flags&F_INCLUDE_LEADER)!=0) ||
+                    candidates(g,f,op,cs).n>0 { return true }
+            }
+        }
+        if op.more==0 { break }
+        pc+=1
+    }
+    false
+}
+
+priv fn collect_emblems(mut g:Battle,ev:Notice,freeze:bool) {
+    if g.players[0].emblems+g.players[1].emblems==0 { return }
+    let base=g.flow.top
+    for side in 0..2 {
+        let s=g.active()^side
+        for i in 0..g.players[s].nleader {
+            let a=g.players[s].leader[i]
+            if a.faith!=0 || a.entity>ev.stamp.to_u32() { continue }
+            let start=EMBLEMS[a.definition.to_u64()].reactions.to_u64()
+            let j=start
+            while j!=0 {
+                let r=REACTIONS[j]
+                let obj=object(REF_EMBLEM,s,a.entity)
+                if scope_matches(r,ev,s,g.active(),obj) && passes_event(g,ev,r.filter) && r.body!=0 {
+                    let count=if j==start { a.progress } else { a.second }
+                    let step=if r.period==0 { count.to_u64()+1 } else { 1+count.to_u64()%r.period.to_u64() }
+                    let f=Frame {tag:JOB_EMBLEM,seat:byte(s),emblem:obj,source:ev.source,event:ev.source,
+                        event_id:ev.cid,saved:ev.snapshot,event_cost:ev.cost,id:a.cid,pc:r.body,limit:j.to_u16(),active:byte(step),
+                        target:ev.target,index:byte(j-start),price:byte(definition(a.cid.to_u64()).packed&127)}
+                    if !freeze || crest_ready(g,f) {
+                        if freeze { f.flags=f.flags|32 }
+                        stage(mut g,f)
+                    }
+                }
+                if r.more==0 { break }
+                j+=1
+            }
+        }
+    }
+    order_frames(mut g,base)
+}
+
+priv fn react_emblem(mut g:Battle,f:Frame) {
+    if crest_ready(g,f) { submit(mut g,f) }
+}
+
+priv fn finish_emblem(mut g:Battle,f:Frame) {
+    let i=leader_slot(g,f.emblem)
+    if i==12 || (f.flags&64)!=0 { return }
+    let s=f.seat.to_u64()
+    let once=REACTIONS[f.limit.to_u64()].once!=0
+    if f.index==0 {
+        g.players[s].leader[i].progress+=1
+        if once { g.players[s].leader[i].activated=byte(g.turn) }
+    } else {
+        g.players[s].leader[i].second+=1
+        if once { g.players[s].leader[i].used_second=byte(g.turn) }
+    }
+}
+
+priv fn emblem_clock(mut g:Battle,obj:u32,delta:i64,natural_tick:bool) {
+    let s=owner_of(obj)
+    let i=leader_slot(g,obj)
+    if i==12 { return }
+    let a=g.players[s].leader[i]
+    if a.countdown==0 { return }
+    let n=natural(a.countdown.to_i64()-1+delta)
+    g.players[s].leader[i].before=a.countdown
+    g.players[s].leader[i].countdown=byte(n+1)
+    announce(mut g,EV_EMBLEM_COUNTDOWN_CHANGED,s,obj,a.cid.to_u64())
+    if n==0 {
+        let f=Frame {tag:JOB_EXPIRE,source:obj,seat:byte(s),id:a.cid,index:a.definition}
+        if natural_tick {
+            drop_leader(mut g.players[s],i)
+            stage(mut g,f)
+        } else {
+            f.phase=1
+            stage(mut g,f)
+            let info=EMBLEMS[a.definition.to_u64()]
+            leader_effect(mut g,s,a,info.death)
+            leader_effect(mut g,s,a,info.expire)
+        }
+    }
+}
+
+priv fn retire_emblem(mut g:Battle,job:Frame) {
+    let s=job.seat.to_u64()
+    announce(mut g,EV_EMBLEM_EXPIRED,s,job.source,job.id.to_u64())
+    if job.phase!=0 {
+        let i=leader_slot(g,job.source)
+        if i!=12 { drop_leader(mut g.players[s],i) }
+        return
+    }
+    let a=LeaderObject {entity:job.source>>4,cid:job.id}
+    let info=EMBLEMS[job.index.to_u64()]
+    leader_effect(mut g,s,a,info.death)
+    leader_effect(mut g,s,a,info.expire)
+}
+
+priv fn schedule_clocks(mut g:Battle,s:u64) {
+    let base=g.flow.top
+    let n=g.players[s].nleader
+    for j in 0..n {
+        let a=g.players[s].leader[n-1-j]
+        if a.faith==0 && a.countdown!=0 { emblem_clock(mut g,object(REF_EMBLEM,s,a.entity),-1,true) }
+    }
+    if g.flow.top>base { schedule_events(mut g) }
+}
+
+priv fn queue_boost(mut g:Battle,s:u64,n:u64) {
+    if n==0 { return }
+    if g.request.count!=0 {
+        // A boost queued while waiting for a choice applies to the hand
+        // that exists at resumption, even if the hand was empty here.
+        let top=g.flow.top
+        let waiting=Frame {tag:JOB_BOOST,seat:byte(s),phase:1,counter:n.to_u16(),limit:n.to_u16()}
+        if top>0 && g.flow.stack[top-1].tag==JOB_PROGRAM {
+            let resume=g.flow.stack[top-1]
+            g.flow.stack[top-1]=waiting
+            stage(mut g,resume)
+        } else { stage(mut g,waiting) }
+        return
+    }
+    if g.players[s].cards==0 { return }
+    visible_boost(mut g.players[s],n)
+    if g.players[s].hand_watch==0 {
+        boost_hand(mut g.players[s],n)
+        return
+    }
+    stage(mut g,Frame {tag:JOB_BOOST,seat:byte(s),counter:n.to_u16(),limit:n.to_u16()})
+}
+
+priv fn boost_next(mut g:Battle,job:Frame) {
+    let s=job.seat.to_u64()
+    if job.phase==1 {
+        queue_boost(mut g,s,job.counter.to_u64())
+        return
+    }
+    let next=job
+    while next.index.to_u64()<g.players[s].cards && (job.count==0 || next.index<job.count) {
+        let i=next.index.to_u64()
+        let id=g.players[s].hand[i]>>32
+        let rule=definition(id)
+        let rate=spellboost_rate(id)
+        if rate!=0 {
+            let listens=rule.reactions!=0 && REACTIONS[rule.reactions.to_u64()].event==EV_SPELLBOOSTED
+            let amount=if listens { 1 } else { next.counter }
+            g.players[s].spells[i]+=amount.to_u8()
+            if rate==2 { refresh_price(mut g.players[s],i) }
+            next.counter-=amount
+            if listens {
+                if next.counter==0 { next.index+=1
+                    next.counter=next.limit }
+                stage(mut g,next)
+                announce(mut g,EV_SPELLBOOSTED,s,hand_ref(g.players[s],s,i),id)
+                schedule_events(mut g)
+                return
+            }
+        }
+        next.index+=1
+        next.counter=next.limit
+    }
+}
+
+priv fn can_invoke(g:Battle,job:Frame) ->bool {
+    for i in 1..INVOCATIONS.len() {
+        let r=INVOCATIONS[i]
+        if r.phase==job.trigger && condition(g,job,r.condition,0) { return true }
+    }
+    false
+}
+
+priv fn invocation(mut g:Battle,job:Frame) {
+    let s=job.seat.to_u64()
+    if g.players[s].count==5 { return }
+    let begin=job.trigger==TR_TURN_START
+    for offset in 0..g.players[s].left {
+        let i=if begin { g.players[s].left-1-offset } else { offset }
+        let card=deck_at(g,s,i)
+        let info=definition(card>>32)
+        if info.invocation==0 { continue }
+        let rule=INVOCATIONS[info.invocation.to_u64()]
+        if rule.phase!=job.trigger || (!begin && !condition(g,job,rule.condition,0)) { continue }
+        deck_take(mut g,s,i)
+        let obj=summon_via(mut g,s,card,0,false,8)
+        announce(mut g,EV_CARD_INVOKED,s,obj,card>>32)
+        let f=frame_for(g,s,obj,card>>32,TR_INVOKE)
+        if begin && f.pc!=0 {
+            f.tag=JOB_FROZEN
+            let i=g.flow.top
+            while i>0 && g.flow.stack[i-1].tag!=JOB_OPEN {
+                g.flow.stack[i]=g.flow.stack[i-1]
+                i-=1
+            }
+            g.flow.stack[i]=f
+            g.flow.top+=1
+        }
+        schedule_events(mut g)
+        return
+    }
+    public_missed_invocation(mut g,job)
+}

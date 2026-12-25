@@ -1,0 +1,130 @@
+namespace swb
+
+priv fn port_scene(first:u64,turn:u64,own:u64,opp:u64,mana:u64,left:u64,other:u64) ->Battle {
+    let g=Battle {first,turn,seeded:1,random:SeedTable.new().seed(13),deck:[definition(10002120).packed;80],
+        players:[Player {class_id:own,mana,maximum:mana,ep:0,sep:0,cards:0,left,turns:(turn+1-first)/2},
+                 Player {class_id:opp,ep:0,sep:0,cards:0,left:other,turns:(turn+first)/2}]}
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    g.tape.enabled=1
+    g
+}
+
+priv fn port_legacy(g:Battle,s:u64) ->[u8;1024] {
+    let out:[u8;1024]=[0;1024]
+    observe(g,s,false,mut out)
+    out
+}
+
+priv fn port_compare_bytes(a:[u8],b:[u8],same:bool) {
+    assert a.len()==b.len()
+    let equal=true
+    for j in 0..a.len() { if a[j]!=b[j] { equal=false
+        break } }
+    assert equal==same
+}
+
+priv fn port_compare_obs(a:Battle,b:Battle,viewer:u64,same:bool) {
+    port_compare_bytes(port_legacy(a,viewer),port_legacy(b,viewer),same)
+    port_compare_bytes(port_observation(a,viewer),port_observation(b,viewer),same)
+}
+
+priv fn port_u16(a:[u8],i:u64) ->u64 {
+    a[i].to_u64() | (a[i+1].to_u64()<<8)
+}
+
+priv fn port_only_diff(a:[u8],b:[u8],slot:u64) {
+    assert a.len()==b.len() && slot<a.len()
+    for j in 0..a.len() { assert (a[j]!=b[j])==(j==slot) }
+}
+
+priv fn port_progress_scene(id:u64) ->Battle {
+    let g=port_scene(0,15,2,6,8,1,8)
+    give(mut g,0,id)
+    g.deck[0]=definition(10001110).packed
+    build_bag(mut g,0)
+    g
+}
+
+priv fn port_both_rows(g:Battle,s:u64) ->[u8;1024] {
+    let row=port_legacy(g,s)
+    let base:[u8;896]=[0;896]
+    let ls=[port_limited(g)]
+    assert write_view(ls,s,2,mut base)==1
+    for j in 0..896 { assert base[j]==row[j] }
+    row
+}
+
+test "trigger_progress::a_spell_deals_two_or_zero_depending_on_which_copy_is_spent" {
+    let unused=port_progress_scene(10031310)
+    place(mut unused,0,11021120)
+    let used=unused.clone()
+    used.players[0].perm[0].progress=1
+    used.players[0].perm[0].activated=byte(used.turn)
+    port_equal_mask(unused.mask(),used.mask())
+    for s in 0..2 {
+        port_only_diff(port_both_rows(unused,s),port_both_rows(used,s),113+60*s)
+        port_only_diff(port_observation(unused,s),port_observation(used,s),1632+5*s)
+    }
+    assert unused.step(1) && used.step(1)
+    assert unused.players[1].hp==18 && used.players[1].hp==20
+}
+
+test "trigger_progress::the_emblem_can_evolve_one_follower_per_turn" {
+    let unused=port_progress_scene(10021110)
+    port_crest(mut unused,0,10414120)
+    drive(mut unused)
+    let used=unused.clone()
+    used.players[0].leader[0].activated=byte(used.turn)
+    port_equal_mask(unused.mask(),used.mask())
+    for s in 0..2 {
+        let row=port_both_rows(used,s)
+        port_only_diff(port_both_rows(unused,s),row,827)
+        assert row[827].to_u64()==1<<(2*s)
+        port_only_diff(port_observation(unused,s),port_observation(used,s),1642+5*s)
+    }
+    assert unused.step(1) && used.step(1)
+    assert (unused.players[0].board[0].evolved!=0) && (used.players[0].board[0].evolved==0)
+}
+
+priv fn port_progress_check(g:Battle,s:u64,n:u64) {
+    let legacy=port_both_rows(g,s)
+    let modern=port_observation(g,s)
+    let board:[u64;4]=[n%3,std.num.min(n,3),0,1]
+    for i in 0..4 {
+        let slot=s*5+i
+        assert (legacy[113+12*slot]>>6).to_u64()==board[i] && modern[1632+slot].to_u64()==board[i]
+    }
+    let emblems:[u64;3]=[std.num.min(n,2),n%2,1]
+    for i in 0..3 {
+        assert ((legacy[827+i].to_u64()>>(2*s))&3)==emblems[i]
+        assert modern[1642+5*s+i].to_u64()==emblems[i]
+    }
+}
+
+test "trigger_progress::capped_and_periodic_effects_keep_their_own_phase_through_reload" {
+    let counts:[u64;7]=[1,2,3,4,5,90,91]
+    for n in counts {
+        let g=port_progress_scene(10021110)
+        place(mut g,0,10964120)
+        place(mut g,0,10703210)
+        place(mut g,0,11021120)
+        place(mut g,0,11021120)
+        for i in 0..4 { g.players[0].perm[i].progress=if i==1 { std.num.min(n,3).to_u16() } else { n.to_u16() } }
+        g.players[0].perm[3].activated=byte(g.turn)
+        port_crest(mut g,0,11033310)
+        port_crest(mut g,0,11024120)
+        port_crest(mut g,0,10974110)
+        drive(mut g)
+        g.players[0].leader[0].progress=std.num.min(n,2).to_u16()
+        g.players[0].leader[1].progress=n.to_u16()
+        g.players[0].leader[1].countdown=3
+        g.players[0].leader[2].progress=n.to_u16()
+        g.players[0].leader[2].activated=byte(g.turn)
+        for s in 0..2 {
+            let copy=projection_for(g,s)
+            port_progress_check(g,s,n)
+            port_progress_check(copy,s,n)
+        }
+    }
+}

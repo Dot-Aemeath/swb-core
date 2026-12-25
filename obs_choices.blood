@@ -1,0 +1,74 @@
+namespace swb
+
+priv fn choice_button(mut out:[u8],modern:bool,index:u64,kind:u8,slot:u64,id:u64,cost:u64,bits:u64) {
+    let at=if modern { 560+6*index } else { 224+4*index }
+    out[at]=kind
+    out[at+1]=byte(slot)
+    if id!=0 { put16(mut out,at+2,token(id)+bit_if(modern,1)) }
+    if modern {
+        out[at+4]=byte(cost)
+        out[at+5]=byte(bits | bit_if(cost!=255,16))
+    }
+}
+
+priv fn earlier_pick(g:Battle,f:Frame,obj:u32) ->bool {
+    for i in 0..g.flow.bound {
+        let b=g.flow.bindings[i]
+        if b.scope!=f.scope || b.subject!=obj || b.kind!=OP_SELECT_TARGETS { continue }
+        let pc=f.pc.to_u64()
+        while pc!=0 {
+            let next=PROGRAM[pc]
+            if next.target==T_PREVIOUS_TARGET && next.key==b.key { return true }
+            if next.more==0 { break }
+            pc+=1
+        }
+    }
+    false
+}
+
+// Bound objects are context only. They must not create more action buttons.
+priv fn bound_buttons(g:Battle,s:u64,modern:bool,start:u64,mut out:[u8]) {
+    if g.flow.top==0 { return }
+    let f=g.flow.stack[g.flow.top-1]
+    if f.seat.to_u64()!=s || f.tag!=JOB_PROGRAM { return }
+    let index=start
+    for side in 0..2 {
+        let owner=s^side
+        let p: view Player = g.players[owner]
+        for j in 0..p.count {
+            if !earlier_pick(g,f,at_board(g,owner,j)) { continue }
+            choice_button(mut out,modern,index,1,side*5+j,p.board[j].id,board_price(p,j),1)
+            index+=1
+            if index==16 { return }
+        }
+    }
+}
+
+// A packed play may have several sibling programs (a base form and one
+// or two Burst programs), but all of them belong to the same effect frame.
+priv fn visible_depth(g:Battle) ->u8 {
+    let depth:u64=0
+    let prior=Frame {}
+    for i in 0..g.flow.top {
+        let f=g.flow.stack[i]
+        if f.tag!=JOB_PROGRAM { continue }
+        let same=prior.source==f.source && prior.id==f.id && prior.trigger==f.trigger
+        let play=f.trigger==TR_FANFARE || f.trigger==TR_PLAY
+        if !same || !play || prior.scope==f.scope { depth+=1 }
+        prior=f
+    }
+    byte(depth)
+}
+
+// V2 indexes control buttons by their current menu position. V3 and V4
+// identify the receiving fusion card for both controls.
+priv fn observe_v2(g:Battle,who:u64,mut out:[u8]) {
+    let full:[u8;1024]=[0;1024]
+    observe(g,who,false,mut full)
+    for i in 0..896 { out[i]=full[i] }
+    if g.request.kind==SELECT_FUSION && g.request.seat.to_u64()==who {
+        for i in 0..g.request.count {
+            if g.request.options[i]>=10 { out[225+4*i]=byte(i) }
+        }
+    }
+}

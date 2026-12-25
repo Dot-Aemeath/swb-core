@@ -1,0 +1,178 @@
+namespace swb
+
+// Fixture 999956 provides the original two-way draw-or-heal choice. It has no
+// collectible definition. Its invocation identifies the actual board source.
+priv fn port_draw_or_heal() ->u16 {
+    let pc=entrypoint(999956,TR_LAST_WORDS)
+    assert pc!=0 && PROGRAM[pc].kind==OP_CHOOSE_ONE
+    let op=PROGRAM[pc]
+    assert op.size==2
+    assert PROGRAM[BRANCHES[op.first.to_u64()].body.to_u64()].kind==OP_DRAW
+    assert PROGRAM[BRANCHES[op.first.to_u64()+1].body.to_u64()].kind==OP_HEAL_LEADER
+    pc.to_u16()
+}
+
+priv fn port_pause_base(owner:u64) ->Battle {
+    let g=fixture_start(owner,41,FIXTURE_MAMMOTH)
+    g.players[owner].turns=1
+    g.players[owner].hp=12
+    g
+}
+
+priv fn port_waiting(g:Battle,tag:u8,phase:u8) ->bool {
+    for j in 0..g.flow.top {
+        let f=g.flow.stack[j]
+        if f.tag==tag && f.phase==phase { return true }
+    }
+    false
+}
+
+priv fn port_pause(owner:u64,window:u64,empty:bool) ->Battle {
+    let g=port_pause_base(owner)
+    fixture_token(mut g,owner,FIXTURE_MAMMOTH)
+    let pc=port_draw_or_heal()
+    let a=g.players[owner].perm[0]
+    if window==0 {
+        a.turn_end=pc
+        a.turn_timing=WHEN_OWNER_TURN
+    } else {
+        a.last=pc
+        if window==1 {
+            a.leave=2
+            a.leave_timing=WHEN_OWNER_TURN
+        } else {
+            a.life_now=1
+            g.players[owner].board[0].max_hp+=1
+            g.players[owner].board[0].hp=1
+        }
+    }
+    g.players[owner].perm[0]=a
+    if empty { g.players[owner].left=0 }
+    assert g.step(0)
+    assert g.request.kind==SELECT_MODE && g.request.count==2
+    assert decide(g)==owner && g.active()==owner
+    assert port_waiting(g,JOB_TURN,if window==2 { 3 } else { 1 })
+    assert g.players[owner].count==bit_if(window==0,1)
+    g
+}
+
+priv fn port_answer(owner:u64,window:u64,draw:bool,empty:bool) {
+    let root=port_pause(owner,window,empty)
+    let g=root.clone()
+    let other=1-owner
+    let starts=tape_count(g,1)
+    assert g.step(if draw { 45 } else { 46 })
+    let lethal=draw && empty
+    if lethal {
+        assert g.winner==other && g.active()==owner && g.turn==root.turn
+        assert g.players[other].turns==root.players[other].turns
+        assert g.players[other].left==root.players[other].left
+        let mask=g.mask()
+        assert mask.lo==0 && mask.hi==0
+    } else {
+        assert g.winner==2 && g.active()==other && g.turn==root.turn+1
+        assert g.players[other].turns==root.players[other].turns+1
+        assert g.players[other].left+1==root.players[other].left
+        assert g.players[owner].cards==root.players[owner].cards+bit_if(draw,1)
+        assert g.players[owner].hp==12+bit_if(!draw,1)
+    }
+    assert tape_count(g,1)==starts+bit_if(!lethal,1)
+    assert g.request.count==0 && g.flow.top==0 && g.deferred.size==0
+    assert g.flow.defer_events==0 && g.flow.written==g.flow.read
+    assert root.request.count==2 && root.active()==owner
+}
+
+test "turn_resume::resume_hands_over_once_after_a_nonlethal_choice" {
+    for owner in 0..2 {
+        for window in 0..3 {
+            port_answer(owner,window,false,true)
+            port_answer(owner,window,false,false)
+            port_answer(owner,window,true,false)
+        }
+    }
+}
+
+test "turn_resume::a_terminal_choice_ends_the_turn_without_a_handoff" {
+    for owner in 0..2 {
+        for window in 0..3 { port_answer(owner,window,true,true) }
+    }
+}
+
+test "turn_resume::two_ending_choices_can_change_chooser_without_changing_the_active_player" {
+    for owner in 0..2 {
+        let g=port_pause_base(owner)
+        for side in 0..2 {
+            let s=side^owner
+            g.players[s].hp=12
+            fixture_token(mut g,s,FIXTURE_MAMMOTH)
+            g.players[s].perm[0].turn_end=port_draw_or_heal()
+            g.players[s].perm[0].turn_timing=if side==0 { WHEN_OWNER_TURN } else { WHEN_OPPONENT_TURN }
+        }
+        let old=g.turn
+        assert g.step(0)
+        for side in 0..2 {
+            let s=side^owner
+            assert g.active()==owner && g.turn==old
+            assert decide(g)==s && g.request.count==2
+            assert port_waiting(g,JOB_TURN,1)
+            assert g.step(46)
+            assert g.players[s].hp==13
+        }
+        assert g.active()==1-owner && g.turn==old+1
+        assert g.flow.top==0 && g.request.count==0
+    }
+}
+
+test "turn_resume::incoming_expiry_can_pause_before_the_new_players_first_refresh" {
+    for ending in 0..2 {
+        let g=port_pause_base(ending)
+        let s=1-ending
+        fixture_token(mut g,s,FIXTURE_MAMMOTH)
+        g.players[s].hp=12
+        g.players[s].board[0].max_hp+=1
+        g.players[s].board[0].hp=1
+        g.players[s].perm[0].life_start=1
+        g.players[s].perm[0].start_owner=byte(s)
+        g.players[s].perm[0].last=port_draw_or_heal()
+        let old=g.turn
+        let turns=g.players[s].turns
+        let left=g.players[s].left
+        assert g.step(0)
+        assert g.turn==old+1 && g.active()==s && decide(g)==s
+        assert g.players[s].turns==turns && g.players[s].left==left
+        assert port_waiting(g,JOB_REFRESH,0) && g.request.count==2
+        for choice in 0..2 {
+            let branch=g.clone()
+            assert branch.step(45+choice)
+            let p=branch.players[s]
+            assert p.turns==turns+1 && p.left==left-(2-choice)
+            assert p.hp==12+choice && p.destroyed==1
+            assert branch.request.count==0 && branch.flow.top==0
+        }
+    }
+}
+
+test "turn_resume::reset_drops_all_suspended_work_without_changing_a_fork" {
+    for owner in 0..2 {
+        for window in 0..3 {
+            let g=port_pause(owner,window,false)
+            queue_boost(mut g,owner,2)
+            let boost=false
+            for j in 0..g.flow.top {
+                let f=g.flow.stack[j]
+                if f.tag==JOB_BOOST && f.counter==2 && f.seat.to_u64()==owner { boost=true }
+            }
+            assert boost
+            let fork=g.clone()
+            let original=fork.clone()
+            g=port_pause_base(owner)
+            let fresh=port_pause_base(owner)
+            assert g.flow.top==0 && g.request.count==0 && g.deferred.size==0
+            port_same_state(g,fresh)
+            port_same_state(fork,original)
+            assert fork.step(46)
+            assert fork.active()==1-owner && fork.flow.top==0
+            assert g.active()==owner && g.flow.top==0
+        }
+    }
+}

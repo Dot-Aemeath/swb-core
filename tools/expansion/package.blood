@@ -1,0 +1,4 @@
+Package {
+    name: "swb"
+    ffi: Ffi { symbols: ["swb_*"] }
+}

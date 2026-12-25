@@ -1,0 +1,314 @@
+namespace swb
+
+priv const JOB_FROZEN:u8=13
+
+@inline(never)
+@overflow(wrap)
+priv fn freeze_conditions(g:Battle,f:Frame) ->Frame {
+    if f.pc==0 { return f }
+    let job=f
+    job.flags=job.flags|128
+    job.limit=f.pc
+    job.counter=0
+    let pc=f.pc.to_u64()
+    for i in 0..16 {
+        let op=PROGRAM[pc]
+        if op.condition==0 || op.kind==OP_CONDITIONAL || op.kind==OP_TARGET_EXISTS ||
+            evaluate_node(g,f,op.condition,0)!=0 { job.counter=job.counter|(1<<i).to_u16() }
+        if op.more==0 { break }
+        pc+=1
+    }
+    job
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn command_end(mut g:Battle,s:u64) {
+    if (g.players[s].pending!=0) {
+        mark(mut g,13,s,0)
+        signal(mut g,EV_EXTRA_PP_REFUNDED,s,0,0,1)
+        g.players[s].pending=0
+        g.players[s].mana-=1
+        g.players[s].bonus=1
+    }
+    let ev=captured(g,EV_TURN_ENDED,s,0,0)
+    g.flow.turn_deferral=1
+    stage(mut g,Frame { tag:JOB_TURN,seat:byte(s),phase:1,health:g.players[s].hp.to_u16(),limit:ev.stamp })
+    stage(mut g,Frame { tag:JOB_SETTLE,phase:1 })
+    let base=g.flow.top
+    for side in 0..2 {
+        let owner=s^side
+        for j in 0..g.players[owner].count {
+            let id=g.players[owner].board[j].id
+            let source=at_board(g,owner,j)
+            let a=g.players[owner].perm[j]
+            if (a.silenced==0) && g.players[owner].board[j].listens!=0 {
+                let start=definition(id).reactions.to_u64()
+                capture_watch(mut g,ev,owner,id,source,ZONE_BOARD,start,JOB_LISTENER)
+            }
+            let timing=if side==0 { WHEN_OWNER_TURN } else { WHEN_OPPONENT_TURN }
+            let f=frame_for(g,owner,source,id,TR_TURN_END)
+            f.tag=JOB_FROZEN
+            if side==0 && f.pc!=0 && (a.silenced==0) { stage(mut g,freeze_conditions(g,f)) }
+            if a.turn_end!=0 && (a.turn_timing&timing)!=0 { f.pc=a.turn_end
+                stage(mut g,freeze_conditions(g,f)) }
+            if a.extra_end!=0 { schedule_grants(mut g,f,a.extra_end,timing,false) }
+            if (a.destroy_timing&timing)!=0 || (a.leave==2 && (a.leave_timing&timing)!=0) {
+                stage(mut g,Frame {tag:JOB_LEAVE,seat:byte(owner),source,phase:2})
+            }
+            if (a.banish_timing&timing)!=0 || (a.leave==1 && (a.leave_timing&timing)!=0) {
+                stage(mut g,Frame {tag:JOB_LEAVE,seat:byte(owner),source,phase:1})
+            }
+        }
+    }
+    order_frames(mut g,base)
+    collect_emblems(mut g,ev,true)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn expire_turn(mut g:Battle,owner:u64) {
+    expire_combat_grants(mut g.players[owner])
+    for s in 0..2 {
+        if (g.players[s].temporary_deck!=0) {
+            g.players[s].temporary_deck=0
+            for j in 0..g.players[s].left {
+                let d=g.players[s].deck_prices[j]
+                if d.reset_at==0 { continue }
+                if d.reset_at.to_u64()!=g.turn { g.players[s].temporary_deck=1
+                    continue }
+                let word=deck_at(g,s,j)
+                let info=definition(word>>32)
+                let raw=(info.packed&127).to_i64()+d.baseline.to_i64()
+                if (info.traits&PASS_SPELLBOOST_COST_REDUCTION)!=0 { raw-=g.players[s].boosts_deck[j].to_i64() }
+                deck_set(mut g,s,j,word-(word&127)+std.num.min(natural(raw),127))
+                g.players[s].deck_prices[j]=DeckPrice {below_zero:byte(natural(-raw)),modified:d.modified&4}
+            }
+        }
+        if g.players[s].protected_until.to_u64()==g.turn { g.players[s].prevented=0 }
+        if (g.players[s].has_copies!=0) { expire_copy_pool(mut g.players[s],g.turn) }
+        for i in 0..g.players[s].cards {
+            expire_hand_slot(mut g.players[s],i)
+            let h=g.players[s].held[i]
+            if h.reset_at!=0 && h.reset_at.to_u64()==g.turn {
+                g.players[s].held[i].reset_at=0
+                g.players[s].held[i].cost=h.baseline
+                clear_temporary_price(mut g.players[s].held[i])
+                refresh_price(mut g.players[s],i)
+            }
+        }
+        for j in 0..g.players[s].count {
+            let a=g.players[s].perm[j]
+            if a.ban.to_u64()==g.turn { a.ban=0 }
+            if a.ban_units.to_u64()==g.turn { a.ban_units=0 }
+            if a.ban_leader.to_u64()==g.turn { a.ban_leader=0 }
+            let bits=a.expires_now
+            a.retired_keywords=a.retired_keywords|(bits&a.restore_keywords)
+            a.restore_keywords=a.restore_keywords&(65535^bits)
+            let atk=a.buff_now.to_i64()
+            let hp=a.life_now.to_i64()
+            a.expires_now=a.expires_later
+            a.expires_later=0
+            a.buff_now=a.buff_later
+            a.life_now=a.life_later
+            a.buff_later=0
+            a.life_later=0
+            g.players[s].perm[j]=a
+            if bits!=0 {
+                let mask=65535-bits.to_u64()
+                let u=g.players[s].board[j]
+                u.kw=u.kw&mask
+                u.given=u.given&mask.to_u16()
+                g.players[s].board[j]=u
+            }
+            if g.players[s].board[j].entered!=0 && (a.amulet==0) {
+                synchronize_mobility(mut g.players[s].board[j])
+            }
+            if atk!=0 || hp!=0 {
+                let u=g.players[s].board[j]
+                let raw=u.attack.to_i64()-a.minus.to_i64()-atk
+                u.attack=natural(raw)
+                g.players[s].perm[j].minus=natural(-raw).to_u16()
+                u.raw_attack=raw.to_i32()
+                u.raw_max=(u.max_hp.to_i64()-hp).to_i32()
+                u.max_hp=std.num.max(1,natural(u.raw_max.to_i64()))
+                u.hp=std.num.min(natural(u.hp.to_i64()-hp),u.max_hp)
+                g.players[s].board[j]=u
+                if u.hp==0 { mark_dead(mut g,s,j,3) }
+            }
+        }
+    }
+    finish_damage(mut g)
+}
+
+@overflow(wrap)
+priv fn handoff(mut g:Battle,s:u64) ->bool {
+    if s!=g.active() || g.winner!=2 || g.request.count!=0 || g.flow.top!=0 ||
+        g.flow.written!=g.flow.read || g.deferred.size!=0 { return false }
+    mark(mut g,2,s,0)
+    g.players[s].last_face=g.players[s].face
+    g.players[s].previous_face=g.players[s].face_count
+    g.players[s].face_count=0
+    g.players[s].face=0
+    g.players[s].paid=0
+    g.players[s].mana=std.num.min(g.players[s].mana,g.players[s].maximum)
+    g.players[s].played=0
+    g.players[s].history.activation_count=0
+    g.players[s].attacks=0
+    g.players[0].hurt=0
+    g.players[1].hurt=0
+    g.players[0].destroyed=0
+    g.players[1].destroyed=0
+    g.turn+=1
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn turn_window(mut g:Battle,job:Frame) {
+    let s=job.seat.to_u64()
+    let next=job
+    next.phase+=1
+    if job.phase==1 {
+        if job.data==0 {
+            let resume=job
+            resume.data=1
+            stage(mut g,resume)
+            stage(mut g,Frame {tag:JOB_SETTLE})
+            stage(mut g,Frame {tag:JOB_INVOKE,seat:byte(s),trigger:TR_TURN_END})
+            return
+        }
+        stage(mut g,next)
+        stage(mut g,Frame { tag:JOB_SETTLE })
+        let ev=captured(g,EV_TURN_ENDED,s,0,0)
+        ev.amount=job.health
+        ev.other=job.limit.to_u32()
+        deliver(mut g,ev)
+        schedule_events(mut g)
+    } else if job.phase==2 {
+        expire_turn(mut g,s)
+        stage(mut g,next)
+        stage(mut g,Frame { tag:JOB_SETTLE })
+    } else {
+        if g.deferred.size!=0 || g.flow.written!=g.flow.read {
+            stage(mut g,job)
+            stage(mut g,Frame { tag:JOB_SETTLE })
+            return
+        }
+        assert handoff(mut g,s)
+        start_expiry(mut g)
+    }
+}
+
+priv const JOB_REFRESH:u8=21
+
+priv fn start_scenario_turn(mut g:Battle,s:u64) ->bool {
+    if g.phase!=2 || g.active()!=s || g.winner!=2 || g.request.count!=0 || g.flow.top!=0 { return false }
+    start_expiry(mut g)
+    drive(mut g)
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn start_expiry(mut g:Battle) {
+    let seat=g.active()
+    for s in 0..2 {
+        for j in 0..g.players[s].count {
+            let a=g.players[s].perm[j]
+            if g.players[s].board[j].entered!=0 && (a.amulet==0) {
+                synchronize_mobility(mut g.players[s].board[j])
+            }
+            if a.life_start==0 || a.start_owner.to_u64()!=seat { continue }
+            let u=g.players[s].board[j]
+            u.raw_max=(u.max_hp.to_i64()-a.life_start.to_i64()).to_i32()
+            u.max_hp=std.num.max(1,natural(u.raw_max.to_i64()))
+            u.hp=std.num.min(u.max_hp,natural(u.hp.to_i64()-a.life_start.to_i64()))
+            g.players[s].perm[j].life_start=0
+            g.players[s].board[j]=u
+            if u.hp==0 { mark_dead(mut g,s,j,3) }
+        }
+    }
+    if g.flow.pending_death==0 { opening_window(mut g)
+        return }
+    stage(mut g,Frame {tag:JOB_REFRESH})
+    stage(mut g,Frame {tag:JOB_SETTLE})
+    finish_damage(mut g)
+}
+
+
+priv const JOB_OPEN:u8=14
+
+@inline(never)
+@overflow(wrap)
+priv fn opening_window(mut g:Battle) {
+    let seat=g.active()
+    player_begin(mut g.players[seat],seat!=g.first)
+    if seat!=g.first && g.players[seat].turns==6 && g.players[seat].uses==1 { mark(mut g,14,seat,0)
+        signal(mut g,EV_EXTRA_PP_REFRESHED,seat,0,0,1) }
+    stage(mut g,Frame { tag:JOB_OPEN,seat:byte(seat),phase:1 })
+    let base=g.flow.top
+    for j in 0..g.players[seat].count {
+        let a=g.players[seat].perm[j]
+        if (a.amulet!=0) || (a.silenced!=0) { continue }
+        let id=g.players[seat].board[j].id
+        let f=frame_for(g,seat,at_board(g,seat,j),id,TR_TURN_START)
+        f.tag=JOB_FROZEN
+        if f.pc!=0 { stage(mut g,freeze_conditions(g,f)) }
+    }
+    order_frames(mut g,base)
+    g.flow.turn_deferral=1
+    stage(mut g,Frame { tag:JOB_SETTLE,phase:1 })
+    let invoke=Frame {tag:JOB_INVOKE,seat:byte(seat),trigger:TR_TURN_START}
+    if can_invoke(g,invoke) { stage(mut g,invoke) }
+    stage(mut g,Frame {tag:JOB_OPEN,seat:byte(seat),phase:2})
+    let opening=captured(g,EV_TURN_STARTED,seat,0,0)
+    g.flow.hold_entry=1
+    collect_emblems(mut g,opening,true)
+}
+
+priv fn time_clocks(mut g:Battle,seat:u64) {
+    schedule_clocks(mut g,seat)
+    stage(mut g,Frame {tag:JOB_ENTRIES})
+    let tick=g.flow.top
+    for j in 0..g.players[seat].count {
+        if g.players[seat].perm[j].countdown!=0 {
+            stage(mut g,Frame { tag:JOB_OPEN,seat:byte(seat),source:at_board(g,seat,j) })
+        }
+    }
+    order_frames(mut g,tick)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn begin_phase(mut g:Battle,job:Frame) {
+    let s=job.seat.to_u64()
+    if job.phase==2 { time_clocks(mut g,s)
+        return }
+    if job.phase==0 {
+        change_countdown(mut g,job.source,-1)
+        finish_damage(mut g)
+    } else {
+        mark(mut g,1,s,0)
+        announce(mut g,EV_TURN_STARTED,s,0,0)
+        draw_many(mut g,s,1)
+    }
+    schedule_events(mut g)
+}
+
+
+priv const JOB_LEAVE:u8=18
+@inline(never)
+@overflow(wrap)
+priv fn turn_leave(mut g:Battle,job:Frame) {
+    let j=locate(g,job.source)
+    if j>=5 { return }
+    let s=job.seat.to_u64()
+    if job.phase==1 { remove_board(mut g,s,j,3) }
+    else if (g.players[s].perm[j].immune==0) && !protected_from_destroy(g,s,g.players[s].board[j]) {
+        mark_dead(mut g,s,j,4)
+        finish_damage(mut g)
+    }
+    schedule_events(mut g)
+}
+

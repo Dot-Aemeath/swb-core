@@ -1,0 +1,416 @@
+namespace swb
+
+@inline(never)
+@overflow(wrap)
+priv fn advance_follower(mut g:Battle,s:u64,i:u64,sup:bool,paid:bool) {
+    if i>=g.players[s].count || (g.players[s].board[i].evolved!=0) || (g.players[s].perm[i].amulet!=0) { return }
+    if paid { player_evolve(mut g.players[s],i,sup) }
+    else { evolve_body(mut g.players[s],i,sup) }
+    if sup { g.players[s].board[i].super_at=byte(g.turn) }
+    let id=g.players[s].board[i].id
+    let obj=at_board(g,s,i)
+    let ev=captured(g,EV_FOLLOWER_EVOLVED,s,obj,id)
+    ev.flags=SIGNAL_EVOLVE
+    if paid { ev.flags=ev.flags|SIGNAL_TEXT }
+    if paid || !sup {
+        note(mut g,21,s,id,0,0,if !paid { 2 } else if sup { 1 } else { 0 })
+        deliver(mut g,ev)
+    }
+    if sup {
+        ev.kind=EV_FOLLOWER_SUPER_EVOLVED
+        if paid { ev.flags=SIGNAL_TEXT }
+        note(mut g,22,s,id,0,0,if paid { 1 } else { 2 })
+        deliver(mut g,ev)
+    }
+    announce(mut g,EV_FOLLOWER_STATS_INCREASED,s,obj,id)
+}
+
+@overflow(wrap)
+priv fn finish_damage(mut g:Battle) {
+    let todo=g.flow.pending_death
+    if todo==0 { return }
+    g.flow.pending_death=0
+    begin_batch(mut g)
+    for i in 0..2 {
+        let s=g.active()^i
+        if (todo&(1<<s))!=0 { remove_fallen(mut g,s,3) }
+    }
+    end_batch(mut g)
+}
+
+@inline
+@overflow(wrap)
+priv fn mark_dead(mut g:Battle,s:u64,j:u64,reason:u8) {
+    g.players[s].board[j].hp=0
+    g.players[s].perm[j].leave_cause=reason
+    g.flow.pending_death=g.flow.pending_death | (1<<s)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn modify_stats(mut g:Battle,s:u64,i:u64,atk:i64,hp:i64,duration:u8) {
+    let u=g.players[s].board[i]
+    let a=g.players[s].perm[i]
+    let raw=u.attack.to_i64()-a.minus.to_i64()+atk
+    u.attack=natural(raw)
+    a.minus=natural(-raw).to_u16()
+    u.raw_attack=raw.to_i32()
+    u.raw_max=(u.max_hp.to_i64()+hp).to_i32()
+    u.max_hp=std.num.max(1,natural(u.raw_max.to_i64()))
+    u.hp=natural(u.hp.to_i64()+hp)
+    if duration==DUR_UNTIL_END_OF_TURN {
+        a.buff_now+=atk.to_i16()
+        a.life_now+=hp.to_i16()
+    } else if duration==DUR_UNTIL_END_OF_OPPONENT_TURN {
+        a.buff_later+=atk.to_i16()
+        a.life_later+=hp.to_i16()
+    }
+    g.players[s].board[i]=u
+    g.players[s].perm[i]=a
+    if u.hp==0 { mark_dead(mut g,s,i,3) }
+    if atk>0 || hp>0 {
+        announce(mut g,EV_FOLLOWER_STATS_INCREASED,s,at_board(g,s,i),u.id)
+    }
+    if atk<0 || hp<0 {
+        let ev=captured(g,EV_FOLLOWER_STATS_DECREASED,s,at_board(g,s,i),u.id)
+        if hp<0 { ev.flags=ev.flags|SIGNAL_DECREASE }
+        deliver(mut g,ev)
+    }
+}
+
+priv fn effect_card(mut g:Battle,f:Frame,op:Instruction,card:u64,board:bool) {
+    let s=f.seat.to_u64()^bit_if(op.target==T_ENEMY_LEADER,1)
+    let n=g.players[s].count
+    let j=g.players[s].cards
+    if board && op.kind==OP_SUMMON && op.variant==1 {
+        let mode=definition(card>>32).modes.to_u64()
+        while mode!=0 {
+            let form=FORMS[mode]
+            if form.kind==MODE_CRYSTALLIZE && form.cost==2 {
+                summon_via(mut g,s,card,mode,true,0)
+                break
+            }
+            if form.more==0 { break }
+            mode+=1
+        }
+    } else { grant(mut g,s,card,board) }
+    if op.key==0 { return }
+    if board && n<g.players[s].count { bind_one(mut g,f,op,at_board(g,s,n)) }
+    if !board && j<g.players[s].cards { bind_one(mut g,f,op,hand_ref(g.players[s],s,j)) }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn execute_effect(mut g:Battle,f:Frame,op:Instruction,obj:u32) {
+    let s=f.seat.to_u64()
+    let t=owner_of(obj)
+    let k=op.kind
+    let a=numeric(g,f,op.amount_expr,op.amount,obj)
+    let b=numeric(g,f,op.extra_expr,op.extra,obj)
+    let n=natural(a)
+    if k==OP_SELECT_TARGETS { return }
+    if k==OP_CONSUME_FAITH || k==OP_GRANT_FAITH_ABILITY || k==OP_GRANT_FAITH_MODE_SELECTION_BONUS {
+        change_faith(mut g,f,op,n)
+        return
+    }
+    if k==OP_TRANSFORM_HAND_FROM_RANDOM_ENEMY_DECK || k==OP_TRANSFORM_BOARD_FROM_RANDOM_OWN_DECK {
+        random_form(mut g,f,op,obj)
+        return
+    }
+    if k==OP_DESTROY_SAME_NAME || k==OP_BANISH_SAME_NAME { same_name(mut g,f,op,obj)
+        return }
+    if k==OP_REANIMATE { reanimate(mut g,f,op,n)
+        return }
+    if k==OP_NECROMANCY {
+        if shadows(g.players[s])>=n {
+            g.players[s].used_shadows+=n
+            note(mut g,42,s,0,0,n,0)
+            announce(mut g,EV_NECROMANCY_ACTIVATED,s,f.source,f.id.to_u64())
+            delegate(mut g,f,op.body)
+        }
+        return
+    }
+    if area(obj)==REF_GRAVE { use_grave(mut g,op,obj)
+        return }
+    if k==OP_COPY_TO_HAND || k==OP_COPY_LEFTMOST_HAND_TO_HAND || k==OP_COPY_RANDOM_ENEMY_DECK_TO_HAND ||
+        k==OP_SUMMON_COPY || k==OP_SUMMON_HAND_COPY || k==OP_SUMMON_EXACT_COPY || k==OP_SUMMON_EVENT_SOURCE_COPY {
+        duplicate(mut g,f,op,obj,a,b)
+        return
+    }
+    if k==OP_COPY_DESTROYED_FOLLOWERS_TO_DECK || k==OP_COPY_DESTROYED_FOLLOWERS_TO_HAND ||
+        k==OP_SUMMON_DESTROYED_AMULETS || k==OP_SUMMON_DESTROYED_FOLLOWERS {
+        history_choices(mut g,f,op,n)
+        return
+    }
+    if k==OP_GAIN_EMBLEM || k==OP_REMOVE_EMBLEM || k==OP_REMOVE_ALL_EMBLEMS {
+        let before=g.players[t].nleader
+        manage_emblem(mut g,f,op,t)
+        if before<g.players[t].nleader { public_unique_payoff(mut g.players[s].history,op) }
+        return
+    }
+    if k==OP_DRAW_FILTERED || k==OP_SUMMON_FROM_DECK {
+        filtered_draw(mut g,f,op,t,n)
+        return
+    }
+    if k==OP_RETURN_TO_DECK || k==OP_RETURN_TO_HAND { bounce(mut g,f,obj,k==OP_RETURN_TO_DECK,op.target==T_ALL_OWN_HAND)
+        return }
+    if k==OP_REDRAW_HAND || k==OP_REPLACE_DECK || k==OP_ADD_CARD_TO_DECK ||
+        k==OP_BANISH_DECK_DUPLICATES || k==OP_BANISH_DECK_FILTERED ||
+        k==OP_CHANGE_DECK_COST || k==OP_BUFF_DECK_CARDS || k==OP_TRANSFORM_DECK_CARDS {
+        change_pile(mut g,f,op,t,a,b)
+        return
+    }
+    if area(obj)==REF_HAND && hand_slot(g,obj)<9 && hand_effect(mut g,f,op,obj,a,b) { return }
+    if k==OP_REDUCE_COUNTDOWN || k==OP_INCREASE_COUNTDOWN {
+        if n>0 { change_countdown(mut g,obj,if k==OP_INCREASE_COUNTDOWN { a } else { -a }) }
+        return
+    }
+    if k==OP_ADD_EARTH_SIGILS || k==OP_EARTH_RITE || k==OP_CONSUME_CLUES {
+        spend_stack(mut g,f,op,n)
+        return
+    }
+    if k==OP_SUMMON || k==OP_ADD_CARD || k==OP_SUMMON_SOURCE_CARD {
+        let card=if k==OP_SUMMON_SOURCE_CARD { definition(f.id.to_u64()).packed } else { BOOK[op.card.to_u64()].packed }
+        let slot=g.players[t].cards
+        effect_card(mut g,f,op,card,k!=OP_ADD_CARD)
+        if k==OP_ADD_CARD && op.mode!=0 && g.players[t].cards>slot {
+            price_hand(mut g,t,slot,op,a)
+        }
+        return
+    }
+    if k==OP_DRAW {
+        if n!=0 && g.players[t].left!=0 { public_unique_payoff(mut g.players[s].history,op) }
+        let j=g.players[t].cards
+        draw_many(mut g,t,n)
+        if op.key!=0 {
+            for i in j..g.players[t].cards { bind_one(mut g,f,op,hand_ref(g.players[t],t,i)) }
+        }
+        return
+    }
+    if k==OP_DAMAGE_UNIT || k==OP_DAMAGE_LEADER {
+        if area(obj)==REF_LEADER {
+            if k==OP_DAMAGE_UNIT && s==t {
+                leader_damage(mut g,s,t,n,3)
+                if g.players[t].hp==0 { g.winner=1-t }
+            } else { burn(mut g,s,t,n) }
+        }
+        else {
+            let i=locate(g,obj)
+            if i==5 || (g.players[t].perm[i].amulet!=0) { return }
+            let before=g.players[t].board[i].hp
+            let blocked=(g.players[t].board[i].kw&64)!=0
+            effect_hit(mut g,s,t,i,n)
+            if blocked || g.players[t].board[i].hp<before { public_unique_payoff(mut g.players[s].history,op) }
+            if g.players[t].board[i].hp==0 { mark_dead(mut g,t,i,3) }
+        }
+        let j=locate(g,f.source)
+        if n>0 && f.emblem==0 && j<5 && owner_of(f.source)==s && (g.players[s].board[j].kw&16)!=0 {
+            signal(mut g,EV_AMBUSH_LOST,s,f.source,f.id.to_u64(),0)
+            g.players[s].board[j].kw-=16
+        }
+        return
+    }
+    if k==OP_HEAL_LEADER {
+        let before=g.players[t].hp
+        heal(mut g,t,n,0)
+        if g.players[t].hp>before { public_unique_payoff(mut g.players[s].history,op) }
+        return }
+    if k==OP_ADD_COMBO { resource(mut g,s,0,n)
+        return }
+    if k==OP_ADD_SHADOWS { resource(mut g,s,1,n)
+        return }
+    if k==OP_RESTORE_MANA {
+        let before=g.players[s].mana
+        resource(mut g,s,2,n)
+        if g.players[s].mana>before { public_unique_payoff(mut g.players[s].history,op) }
+        return }
+    if k==OP_RESTORE_EVOLUTION_POINTS { resource(mut g,s,3,n)
+        return }
+    if k==OP_RESTORE_SUPER_EVOLUTION_POINTS { resource(mut g,s,4,n)
+        return }
+    if k==OP_CHANGE_MAX_MANA { grow_mana(mut g,t,n)
+        return }
+    if k==OP_SPEND_MANA {
+        if g.players[s].mana<n { return }
+        if (g.players[s].pending!=0) && n==g.players[s].mana {
+            mark(mut g,12,s,0)
+            signal(mut g,EV_EXTRA_PP_USED,s,f.source,f.id.to_u64(),1)
+            g.players[s].pending=0
+            g.players[s].paid=1
+            g.players[s].uses+=1
+        }
+        g.players[s].mana-=n
+        note(mut g,40,s,0,0,n,n)
+        delegate(mut g,f,op.body)
+        return
+    }
+    if k==OP_SET_EMPTY_DECK_OUTCOME { g.players[s].won_empty=bit8(op.variant!=0)
+        signal(mut g,EV_EMPTY_DECK_OUTCOME_CHANGED,s,f.source,f.id.to_u64(),op.variant.to_u64())
+        return }
+    if k==OP_ADD_LEADER_BARRIER { g.players[t].barrier+=n
+        signal(mut g,EV_LEADER_BARRIER_GRANTED,t,f.source,f.id.to_u64(),n)
+        return }
+    if k==OP_ADD_LEADER_DAMAGE_MODIFIER {
+        signal(mut g,EV_LEADER_DAMAGE_MODIFIER_ADDED,t,f.source,f.id.to_u64(),n)
+        if op.variant!=0 {
+            g.players[t].prevented=1
+            g.players[t].protected_until=if op.duration==0 { 0 } else { byte(g.turn+bit_if(op.duration==DUR_UNTIL_END_OF_OPPONENT_TURN && g.active()==s,1)) }
+        }
+        else if a<0 { g.players[t].damage_reduction+=natural(-a) }
+        else { g.players[t].damage_bonus+=n }
+        return
+    }
+    if k==OP_CHANGE_LEADER_MAX_HEALTH || k==OP_SET_LEADER_MAX_HEALTH {
+        let cap=if op.mode==COST_HALVE_ROUND_UP { (g.players[t].max_hp+1)/2 }
+            else if k==OP_CHANGE_LEADER_MAX_HEALTH { natural(g.players[t].max_hp.to_i64()+a) } else { n }
+        let previous=g.players[t].max_hp
+        g.players[t].max_hp=std.num.max(cap,1)
+        let value=(65536+g.players[t].max_hp-previous)&65535
+        note(mut g,43,t,f.id.to_u64(),0,value,0)
+        announce(mut g,EV_LEADER_MAX_HEALTH_CHANGED,t,f.source,f.id.to_u64())
+        g.players[t].hp=std.num.min(g.players[t].hp,g.players[t].max_hp)
+        return
+    }
+    let j=locate(g,obj)
+    if j>=5 { return }
+    let u=g.players[t].board[j]
+    let perm=g.players[t].perm[j]
+    if (g.trace.enabled!=0) { record_grant(mut g,f,k,obj,u.id,n) }
+    if k==OP_TRANSFORM { transform_board(mut g,t,j,BOOK[op.card.to_u64()].packed) }
+    else if k==OP_REMOVE_ALL_ABILITIES { silence(mut g,t,j) }
+    else if k==OP_REPLAY_SOURCE_FANFARE {
+        if obj==f.source { delegate(mut g,f,entrypoint(u.id,TR_FANFARE).to_u16()) }
+    } else if k==OP_ADD_TRIBE {
+        if n>0 && n<32 {
+            let bits=perm.tribes|(1<<n.to_u32())
+            g.players[t].perm[j].tribes=bits
+            if (g.flow.hold_entry!=0) {
+                for i in 0..g.flow.stored {
+                    if g.flow.waiting[i].source==obj { g.flow.waiting[i].tribes=bits }
+                }
+            }
+            for i in g.flow.read..g.flow.written {
+                if g.flow.emitted[i&63].source==obj { g.flow.emitted[i&63].tribes=bits }
+            }
+        }
+    } else if k==OP_GRANT_ATTACK_ABILITY {
+        g.players[t].perm[j].granted_attack=op.body
+    } else if k==OP_GRANT_IGNORES_WARD {
+        g.players[t].perm[j].ignore_ward=1
+    } else if k==OP_ADD_ATTACK_RESTRICTION && op.variant==1 {
+        g.players[t].perm[j].need_overflow=1
+    } else if k==OP_ADD_ATTACK_RESTRICTION {
+        let until=if op.duration==0 { 255 } else { byte(g.turn+bit_if(op.duration==DUR_UNTIL_END_OF_OPPONENT_TURN && s==g.active(),1)) }
+        g.players[t].perm[j].ban=std.num.max(perm.ban,until)
+    } else if k==OP_BANISH { remove_board(mut g,t,j,3) }
+    else if k==OP_DESTROY {
+        if perm.earth!=0 { signal(mut g,EV_EARTH_SIGIL_DESTROY_PREVENTED,t,obj,u.id,0) }
+        else if (perm.immune!=0) || protected_from_destroy(g,t,u) { signal(mut g,EV_EFFECT_DESTROY_PREVENTED,t,obj,u.id,0) }
+        else {
+            if (op.flags&F_BIND_SUCCESSFUL_TARGETS)!=0 { bind_one(mut g,f,op,obj) }
+            mark_dead(mut g,t,j,4)
+            if op.condition!=0 && op.target==T_ALL_ENEMY_UNITS {
+                let pending:u64=0
+                for i in 0..g.players[t].count {
+                    if (g.players[t].perm[i].amulet==0) && g.players[t].board[i].hp==0 { pending+=1 }
+                }
+                if pending>=2 { public_unique_payoff(mut g.players[s].history,op) }
+            }
+        }
+    } else if k==OP_BUFF_UNIT {
+        modify_stats(mut g,t,j,a,b,op.duration)
+    } else if k==OP_SET_STATS {
+        if (op.flags&F_SET_ATTACK)!=0 {
+            g.players[t].perm[j].minus=0
+            g.players[t].perm[j].buff_now=0
+            g.players[t].perm[j].buff_later=0
+            g.players[t].board[j].raw_attack=a.to_i32()
+            g.players[t].board[j].attack=natural(a)
+        }
+        if (op.flags&F_SET_HEALTH)!=0 {
+            let life=std.num.max(natural(b),1)
+            g.players[t].perm[j].life_now=0
+            g.players[t].perm[j].life_later=0
+            g.players[t].board[j].hp=life
+            g.players[t].board[j].raw_max=life.to_i32()
+            g.players[t].board[j].max_hp=life
+        }
+    } else if k==OP_SWAP_STATS {
+        modify_stats(mut g,t,j,u.hp.to_i64()-u.attack.to_i64(),u.attack.to_i64()-u.max_hp.to_i64(),0)
+        g.players[t].board[j].hp=u.attack
+    } else if k==OP_ADD_RANDOM_KEYWORDS {
+        if (g.seeded==0) { g.chance=1
+            return }
+        let count=std.num.min(n,op.size.to_u64())
+        let order:[u64;16]=[0;16]
+        assert sample_indices(mut g.random,op.size.to_u64(),mut order[0..count])
+        for x in 0..count { keyword(mut g.players[t].board[j],VALUES[op.first.to_u64()+order[x]].to_u64()) }
+    } else if k==OP_ADD_KEYWORD {
+        let bit=op.keyword
+        let keep=65535^bit
+        let known=(unit_keywords(g.players[t],j)&bit)!=0 && ((perm.expires_now|perm.expires_later)&bit)==0
+        keyword(mut g.players[t].board[j],bit.to_u64())
+        g.players[t].perm[j].retired_keywords=perm.retired_keywords&keep
+        if !known && (unit_keywords(g.players[t],j)&bit)!=0 { public_unique_payoff(mut g.players[s].history,op) }
+        if op.duration==0 {
+            g.players[t].perm[j].expires_now=perm.expires_now&keep
+            g.players[t].perm[j].expires_later=perm.expires_later&keep
+        } else if !known {
+            if op.duration==DUR_UNTIL_END_OF_TURN && (perm.expires_later&bit)==0 {
+                g.players[t].perm[j].expires_now=perm.expires_now|bit
+            }
+            if op.duration==DUR_UNTIL_END_OF_OPPONENT_TURN {
+                g.players[t].perm[j].expires_later=perm.expires_later|bit
+                g.players[t].perm[j].expires_now=perm.expires_now&keep
+            }
+        }
+    } else if k==OP_REMOVE_KEYWORD {
+        let keep=65535^op.keyword
+        g.players[t].board[j].kw=u.kw&keep.to_u64()
+        g.players[t].board[j].given=u.given&keep
+        if op.keyword==64 { g.players[t].board[j].spare=0 }
+        g.players[t].perm[j].expires_now=perm.expires_now&keep
+        g.players[t].perm[j].expires_later=perm.expires_later&keep
+        g.players[t].perm[j].retired_keywords=perm.retired_keywords|op.keyword
+        if (op.keyword&3)!=0 && g.players[t].board[j].entered!=0 {
+            synchronize_mobility(mut g.players[t].board[j])
+        }
+    } else if k==OP_HEAL_UNIT || k==OP_HEAL_UNIT_AND_LEADER {
+        let restored=std.num.min(n,u.max_hp-u.hp)
+        g.players[t].board[j].hp+=restored
+        if restored>0 { announce(mut g,EV_FOLLOWER_HEALED,t,obj,u.id) }
+        if k==OP_HEAL_UNIT_AND_LEADER { heal(mut g,t,restored,0) }
+    } else if k==OP_GRANT_ATTACKS_PER_TURN {
+        grant_attacks(mut g.players[t].board[j],byte(n),op.duration!=0)
+    } else if k==OP_EVOLVE_UNIT || k==OP_SUPER_EVOLVE_UNIT {
+        advance_follower(mut g,t,j,k==OP_SUPER_EVOLVE_UNIT,false)
+    } else if k==OP_GRANT_EFFECT_DESTROY_IMMUNITY {
+        g.players[t].perm[j].immune=1
+    } else if k==OP_GRANT_TURN_END_BANISH {
+        g.players[t].perm[j].leave=1
+        g.players[t].perm[j].leave_timing=op.timing
+        g.players[t].perm[j].banish_timing=perm.banish_timing|op.timing
+    } else if k==OP_GRANT_TURN_END_DESTROY {
+        g.players[t].perm[j].leave=2
+        g.players[t].perm[j].leave_timing=op.timing
+        g.players[t].perm[j].destroy_timing=perm.destroy_timing|op.timing
+    } else if k==OP_GRANT_TURN_END_ABILITY {
+        if perm.turn_end!=0 {
+            let link=append_grant(mut g.grants,perm.extra_end,op.body,op.timing)
+            g.players[t].perm[j].extra_end=link
+        } else {
+            g.players[t].perm[j].turn_end=op.body
+            g.players[t].perm[j].turn_timing=op.timing
+        }
+    } else if k==OP_GRANT_LAST_WORDS {
+        if perm.last!=0 {
+            let link=append_grant(mut g.grants,perm.extra_last,op.body,0)
+            g.players[t].perm[j].extra_last=link
+        } else { g.players[t].perm[j].last=op.body }
+    }
+    else if k==OP_REMOVE_LAST_WORDS {
+        g.players[t].perm[j].no_last=1
+        g.players[t].perm[j].extra_last=0
+        g.players[t].perm[j].last=0
+    }
+}

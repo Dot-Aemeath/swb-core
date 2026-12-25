@@ -1,0 +1,91 @@
+namespace swb
+
+// Store a set of possibilities before randomness is consumed. The chosen
+// keyword is part of the owner's card state, never of the opponent's view.
+priv fn note_random_grant(mut g:Battle,f:Frame,op:Instruction) {
+    if op.amount!=1 || op.variant!=0 || op.condition!=0 || op.size<2 { return }
+    let mask:u16=0
+    let key:u8=0
+    for i in 0..op.size.to_u64() {
+        let choice=BRANCHES[op.first.to_u64()+i]
+        if choice.condition!=0 || choice.body==0 { return }
+        let item=PROGRAM[choice.body.to_u64()]
+        if item.kind!=OP_ADD_KEYWORD || item.target!=T_PREVIOUS_TARGET || item.duration!=0 ||
+            item.condition!=0 || item.more!=0 || item.keyword==0 || item.key==0 ||
+            (key!=0 && key!=item.key) || (mask&item.keyword)!=0 { return }
+        key=item.key
+        mask=mask|item.keyword
+    }
+    let s=f.seat.to_u64()
+    let target=target_key(g,f,key)
+    if target==0 || owner_of(target)!=s { return }
+    let j=hand_slot(g,target)
+    if j>=9 || (g.players[s].shown[j]==0) { return }
+    for k in 0..g.flow.bound {
+        let b=g.flow.bindings[k]
+        if b.scope==f.scope && b.key==key && (b.kind!=OP_ADD_CARD || b.subject!=target) { return }
+    }
+    g.players[s].held[j].random_public=mask
+}
+
+priv fn valid_known_grant(p:Player,j:u64,mask:u16) ->bool {
+    if j>=p.cards || (p.shown[j]==0) || mask>511 { return false }
+    if mask==0 { return true }
+    (mask&(mask-1))!=0 && definition(p.hand[j]>>32).category==CARD_FOLLOWER
+}
+
+priv fn sample_known_effects(mut p:Player,mut rng:SearchRng) ->bool {
+    for j in 0..p.cards {
+        let mask=p.held[j].random_public
+        if mask==0 { continue }
+        if !valid_known_grant(p,j,mask) { return false }
+        let count:u32=0
+        for i in 0..9 { if (mask.to_u64()&(1<<i))!=0 { count+=1 } }
+        let index=rng.below(count)
+        for i in 0..9 {
+            let bit:u64=1<<i
+            if (mask.to_u64()&bit)==0 { continue }
+            if index==0 {
+                p.held[j].ability=p.held[j].public_ability|bit.to_u16()
+                break
+            }
+            index-=1
+        }
+    }
+    true
+}
+
+priv fn visible_grant(g:Battle,f:Frame,op:Instruction,s:u64,j:u64,entered:u8) ->bool {
+    if op.duration!=0 || (g.players[s].shown[j]==0) { return false }
+    if op.condition!=0 {
+        let expr=EXPRESSIONS[op.condition.to_u64()]
+        if expr.kind!=X_CONTROLLER_COMBO_AT_LEAST && !(expr.kind==X_COMPARE &&
+            EXPRESSIONS[expr.left.to_u64()].kind==X_CONTROLLER_BOARD_COUNT &&
+            EXPRESSIONS[expr.right.to_u64()].kind==X_CONSTANT) { return false }
+    }
+    if op.target==T_PREVIOUS_TARGET {
+        if entered!=OP_ADD_CARD || (g.players[s].held[j].random_public&op.keyword)!=0 { return false }
+        let target=hand_ref(g.players[s],s,j)
+        for k in 0..g.flow.bound {
+            let b=g.flow.bindings[k]
+            if b.scope==f.scope && b.key==op.key && b.subject!=target { return false }
+        }
+        return true
+    }
+    if op.target!=T_SELF || f.limit==0 || f.limit.to_u64()>=REACTIONS.len() ||
+        f.source!=hand_ref(g.players[s],s,j) { return false }
+    let r=REACTIONS[f.limit.to_u64()]
+    r.event==EV_FOLLOWER_SUPER_EVOLVED && r.zone==ZONE_HAND && r.condition==0 && r.filter==0 &&
+        r.body==f.pc && op.more==0 && op.kind==OP_ADD_KEYWORD
+}
+
+priv fn hand_grant_count(g:Battle,h:CardState) ->u64 {
+    if h.last==0 { return 0 }
+    let count:u64=1
+    let next=h.extra_last
+    while next!=0 && count<7 {
+        next=g.grants.rows[next.to_u64()-1].prev
+        count+=1
+    }
+    count
+}

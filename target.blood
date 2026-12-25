@@ -1,0 +1,224 @@
+namespace swb
+
+// Slot numbers 0..4 are friendly, 5..9 opposing, 10 the enemy leader.
+// A request pauses the handler before its first operation.
+@repr(C) @derive(Copy)
+priv struct Request {
+    id: u64 = 0
+    source: u64 = 0
+    evolve:u8=0
+    known:u8=0
+    concealed:u8=0
+    count: u64 = 0
+    options: [u8;16] = [0;16]
+    objects: [u32;16] = [0;16]
+    need: u8 = 1
+    selected: u8 = 0
+    kind: u8 = 1
+    seat: u8 = 0
+    pc:u16 = 0
+    page:u8 = 0
+    subject:u32 = 0
+    scope:u8 = 0
+    bound:u8=0
+}
+
+@repr(C)
+priv struct Departures {
+    size: u64 = 0
+    records: [Frame;24] = [Frame {};24]
+}
+
+priv fn effect_hit(mut g: Battle, s: u64, owner: u64, j: u64, amount: u64) {
+    let u=g.players[owner].board[j]
+    let cause: u64=if owner==s { 3 } else { 1 }
+    if (g.trace.enabled!=0) && (u.kw&64)!=0 { trace_follower(mut g,s,u,amount,0,cause,true,false) }
+    if (u.kw&64)!=0 {
+        absorb(mut g.players[owner].board[j])
+        note(mut g,19,s,0,u.id,0,cause)
+    } else if (u.super==0) || owner!=g.active() {
+        let replace=amount>=4 && (g.players[owner].perm[j].silenced==0) && (definition(u.id).traits&PASS_INCOMING_DAMAGE_REPLACEMENT)!=0
+        let actual=std.num.min(if replace { 3 } else { amount },u.hp)
+        if (g.trace.enabled!=0) { trace_follower(mut g,s,u,amount,actual,cause,false,actual<u.hp) }
+        if actual>0 {
+            g.players[owner].board[j].hp-=actual
+            note(mut g,18,s,0,u.id,actual,cause)
+            if actual<u.hp { announce(mut g,EV_FOLLOWER_DAMAGED_SURVIVED,owner,at_board(g,owner,j),u.id) }
+        }
+    } else if (g.trace.enabled!=0) { trace_follower(mut g,s,u,amount,0,cause,false,false) }
+}
+
+// Compact a whole damage batch before opening the Last Words window.
+priv fn clear_dead(mut g: Battle, owner: u64, destroy: bool) {
+    remove_fallen(mut g,owner,if destroy { 4 } else { 3 })
+}
+
+priv fn defer_words(mut g:Battle,f:Frame) {
+    if f.pc==0 && f.tag!=JOB_RELEASE { return }
+    if (g.flow.turn_deferral!=0) && f.pc!=0 { g.flow.prior_departure=1 }
+    let n=g.deferred.size
+    assert n<24
+    g.deferred.records[n]=f
+    g.deferred.size+=1
+}
+
+priv fn delay_amulet(g:Battle,s:u64) ->bool {
+    for i in 0..g.players[s].nleader {
+        let j=g.players[s].leader[i].faith.to_u64()
+        if j!=0 && FAITHS[j].kind==EV_AMULET_DESTROYED { return true }
+    }
+    for t in 0..2 {
+        if g.players[t].listeners==0 { continue }
+        for i in 0..g.players[t].count {
+            if g.players[t].board[i].listens==0 { continue }
+            let index=definition(g.players[t].board[i].id).reactions.to_u64()
+            while index!=0 {
+                let r=REACTIONS[index]
+                if r.event==EV_AMULET_DESTROYED && r.zone==ZONE_BOARD { return true }
+                if r.more==0 { break }
+                index+=1
+            }
+        }
+    }
+    false
+}
+
+priv fn remove_fallen(mut g: Battle, owner: u64, reason: u64) {
+    let slots:[u8;5]=[0,1,2,3,4]
+    let check:u64=0
+    while check<g.players[owner].count {
+        let u=g.players[owner].board[check]
+        let a=g.players[owner].perm[check]
+        if u.hp==0 && (a.silenced==0) && (a.amulet==0) && (definition(u.id).traits&PASS_BANISH_ON_LEAVE)!=0 {
+            let cause=if a.leave_cause!=0 { a.leave_cause.to_u64() } else { reason }
+            if (g.trace.enabled!=0) { for k in check..4 { slots[k]=slots[k+1] } }
+            remove_board(mut g,owner,check,if cause==4 { 7 } else if cause==3 { 8 } else { 9 })
+        } else { check+=1 }
+    }
+    let n: u64=0
+    let matched: u32=0
+    for j in 0..g.players[owner].count {
+        let u=g.players[owner].board[j]
+        let a=g.players[owner].perm[j]
+        if u.hp==0 && ((a.amulet==0) || a.leave_cause!=0) {
+            let cause=if a.leave_cause!=0 { a.leave_cause.to_u64() } else { reason }
+            let obj=object(REF_BOARD,owner,u.serial)
+            if (g.trace.enabled!=0) {
+                let kind=if (a.amulet!=0) { EV_AMULET_DESTROYED } else { EV_FOLLOWER_DESTROYED }
+                record_rule(mut g,RuleSignal {kind,seat:byte(owner),source:u.entity,card:u.id.to_u32(),
+                    batch:g.trace.batch,slot:slots[j],cause:byte(cause)})
+            }
+            if u.listens!=0 { g.players[owner].listeners-=1 }
+            if (a.amulet!=0) {
+                lost_amulet(mut g.players[owner],u,a,cause,g.turn)
+                note(mut g,32,owner,u.id,0,0,cause)
+            } else {
+                depart(mut g.players[owner],u,cause,g.turn,a.reanimated)
+                note(mut g,20,owner,u.id,0,0,if cause==4 { 1 } else if cause==3 { 2 } else { 0 })
+            }
+            if u.serial==g.strike.defender { matched=u.serial }
+            let f=frame_for(g,owner,obj,u.id,TR_LAST_WORDS)
+            if (a.amulet!=0) && f.pc==0 { f.pc=entrypoint(u.id,TR_COUNTDOWN_EXPIRED).to_u16() }
+            if (a.silenced==0) && (a.no_last==0) { defer_words(mut g,f) }
+            if a.last!=0 { f.pc=a.last
+                defer_words(mut g,f) }
+            if a.extra_last!=0 { schedule_grants(mut g,f,a.extra_last,0,true) }
+            if observing(g) {
+                let ev=captured(g,if (a.amulet!=0) { EV_AMULET_DESTROYED } else { EV_FOLLOWER_DESTROYED },owner,obj,u.id)
+                if (a.amulet!=0) && delay_amulet(g,owner) {
+                    if g.players[0].emblems+g.players[1].emblems!=0 {
+                        let crest=ev
+                        crest.flags=crest.flags|SIGNAL_CRESTS_ONLY
+                        deliver(mut g,crest)
+                    }
+                    let later=ev
+                    later.flags=later.flags|SIGNAL_SKIP_CRESTS
+                    let release=retain_notice(mut g,later)
+                    defer_words(mut g,release)
+                } else { deliver(mut g,ev) }
+                ev.kind=EV_ENTITY_LEFT_PLAY
+                deliver(mut g,ev)
+            }
+        } else {
+            if n!=j {
+                g.players[owner].perm[n]=a
+                g.players[owner].board[n]=u
+            }
+            n+=1
+        }
+    }
+    g.players[owner].count=n
+    if matched!=0 { destroyed_target(mut g,owner,matched) }
+}
+
+priv fn encode_request(g: Battle, s: u64, modern: bool, mut out: [u8]) {
+    let r=g.request
+    if r.count==0 || r.kind==0 || r.seat.to_u64()!=s { return }
+    let at:u64=if modern { 64 } else { 27 }
+    let source:u64=if modern { 68 } else { 976 }
+    let controls:u64=if modern { 72 } else { 993 }
+    let op=PROGRAM[r.pc.to_u64()]
+    let dup=(op.flags&F_ALLOW_DUPLICATE_TARGETS)!=0
+    let kinds:[u8;7]=[0,1,2,4,5,3,7]
+    let flags:[u8;7]=[0,16,8,4,64,32,2]
+    let kind=r.kind.to_u64()
+    out[at]=kinds[kind]
+    out[at+1]=r.need
+    out[at+2]=r.selected
+    out[at+3]=byte(r.count)
+    put16(mut out,source,token(r.id)+bit_if(modern,1))
+    out[source+2]=flags[kind] | byte(bit_if(dup,128))
+    out[source+3]=visible_depth(g)
+    let offset=if r.kind==SELECT_GRAVE { r.page.to_u64()*16 } else { 0 }
+    if offset>=r.count { return }
+    let n=std.num.min(r.count-offset,16)
+    for i in 0..n {
+        let obj=r.objects[i]
+        let slot=r.options[i].to_u64()
+        let confirm=(r.kind==SELECT_CONFIRM && i==0) || (r.kind==SELECT_FUSION && slot==10)
+        let cancel=(r.kind==SELECT_CONFIRM && i==1) || (r.kind==SELECT_FUSION && slot==11)
+        if confirm { out[controls]=byte(i+1) }
+        if cancel { out[controls+1]=byte(i+1) }
+        let typ:u8=4
+        let card:u64=0
+        let cost:u64=255
+        if r.kind==SELECT_BOARD {
+            if area(obj)==REF_LEADER {
+                typ=3
+                slot=owner_of(obj)^s
+            } else {
+                typ=1
+                let owner=owner_of(obj)
+                let j=locate(g,obj)
+                if j==5 { slot=255 }
+                else {
+                    slot=5*(s^owner)+j
+                    card=g.players[owner].board[j].id
+                    cost=board_price(g.players[owner],j)
+                }
+            }
+        } else if r.kind==SELECT_GRAVE {
+            if owner_of(obj)==s && slot<g.players[s].history.gy {
+                card=BOOK[g.players[s].history.cemetery[slot].token.to_u64()].packed
+                cost=card&127
+                card=card>>32
+            }
+            typ=if modern { 5 } else { 1 }
+            slot=if modern { i } else { 255 }
+        } else if r.kind==SELECT_FUSION && (confirm || cancel) { slot=r.source }
+        else if r.kind==SELECT_HAND || r.kind==SELECT_FUSION {
+            typ=2
+            if owner_of(obj)!=s { slot=255 }
+            else if slot<g.players[s].cards {
+                card=g.players[s].hand[slot]>>32
+                cost=g.players[s].hand[slot]&127
+            } else { slot=255 }
+        }
+        let selected=dup && already_chosen(g,obj)
+        let bits=bit_if(selected,1) | bit_if(confirm,2) | bit_if(cancel,4) | bit_if(r.kind==SELECT_MODE,8)
+        choice_button(mut out,modern,i,typ,slot,card,cost,bits)
+    }
+    if r.kind==SELECT_BOARD && n<16 && g.flow.bound!=0 {
+        bound_buttons(g,s,modern,n,mut out)
+    }
+}

@@ -1,0 +1,16 @@
+namespace swb
+
+test "leader_death::countdown_ticks_stop_once_a_leader_dies" {
+    let g=scenario(77,10)
+    g.players[0].hp=1
+    manage_emblem(mut g,Frame {seat:1},Instruction {kind:OP_GAIN_EMBLEM,emblem:TEST_AUDIT_AMULET_PING},1)
+    drive(mut g)
+    let black=place(mut g,1,90074220)
+    let white=place(mut g,1,90074210)
+    g.players[1].perm[0].countdown=1
+    g.players[1].perm[1].countdown=1
+    assert g.step(0)
+    assert g.winner==1 && locate(g,black)==5
+    let j=locate(g,white)
+    assert j<5 && g.players[1].perm[j].countdown==1
+}

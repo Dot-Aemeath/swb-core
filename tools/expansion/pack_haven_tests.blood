@@ -1,0 +1,163 @@
+namespace swb
+
+test "winterfest::11161110_two_knights_have_ward_while_the_rider_has_storm" {
+    let g=winter_fixture(11161110,8)
+    assert g.step(1) && g.players[0].count==3
+    for i in 1..3 {
+        winter_body(g.players[0],i,90001130,1,3)
+        assert (g.players[0].board[i].kw&4)!=0
+    }
+    assert g.step(10) && g.players[1].hp==15
+    assert !g.mask().contains(16) && !g.mask().contains(22)
+}
+
+test "winterfest::11161120_only_enhanced_reindeer_can_attack_face_immediately" {
+    for n in 0..2 {
+        let g=winter_fixture(11161120,3+3*n)
+        place(mut g,1,10002120)
+        use_card(mut g,11161120,n==1)
+        winter_body(g.players[0],0,11161120,2+2*n,4+2*n)
+        assert g.mask().contains(11) && g.mask().contains(10)==(n!=0)
+    }
+}
+
+test "winterfest::11161310_enhanced_draws_follow_healing" {
+    for n in 0..2 {
+        let g=winter_fixture(11161310,1+2*n)
+        g.players[0].hp=10
+        use_card(mut g,11161310,n==1)
+        assert g.players[0].hp==11 && g.players[0].cards==2*n
+        if n==1 { assert tape_index(g,16,false)<tape_index(g,3,false) }
+    }
+}
+
+test "winterfest::11162110_own_healing_including_overheal_triggers_on_the_owners_turn" {
+    let g=winter_fixture(11162110,5)
+    give(mut g,0,11161310)
+    place(mut g,1,10002120)
+    assert g.step(1) && g.players[0].hp==20 && g.players[1].board[0].hp==7
+    assert g.step(1) && g.players[1].board[0].hp==4
+    g.players[1].hp=18
+    heal(mut g,1,1,0)
+    drive(mut g)
+    assert g.players[1].board[0].hp==4
+    assert g.step(0)
+    g.players[0].hp=15
+    heal(mut g,0,1,0)
+    drive(mut g)
+    assert g.players[0].hp==16 && g.players[1].board[0].hp==4
+}
+
+test "winterfest::11162120_banish_uses_current_health_and_never_destroys" {
+    let g=winter_fixture(11162120,6)
+    place(mut g,0,90021110)
+    place(mut g,1,10002120)
+    g.players[1].board[0].hp=3
+    place(mut g,1,11101110)
+    place(mut g,1,10422120)
+    place(mut g,1,90064220)
+    assert g.step(1)
+    assert g.players[1].history.banished==2 && g.players[1].history.dead==0
+    assert g.players[1].count==2 && g.players[1].cards==0 && g.players[0].count==2
+    winter_body(g.players[1],0,10422120,5,4)
+    assert (g.players[1].perm[1].amulet!=0)
+}
+
+test "winterfest::11162310_highest_attack_is_global_and_ties_destroy_only_one" {
+    for side in 0..2 {
+        let g=winter_fixture(11162310,2)
+        place(mut g,side,10002120)
+        place(mut g,1-side,90021120)
+        assert g.step(1) && g.players[side].count==0 && g.players[1-side].count==1
+    }
+    let g=winter_fixture(11162310,2)
+    place(mut g,0,10002120)
+    place(mut g,1,10002120)
+    place(mut g,1,90021120)
+    assert g.step(1) && g.players[0].count+g.players[1].count==2
+    assert unit_slot(g.players[1],90021120)!=5
+    assert tape_count(g,20)==1
+}
+
+test "winterfest::11163110_unenhanced_and_enhanced_turn_end_healing" {
+    for n in 0..2 {
+        let g=winter_fixture(11163110,2+4*n)
+        g.players[0].hp=10
+        use_card(mut g,11163110,n==1)
+        assert g.players[0].sep==2 && g.players[0].board[0].super==bit8((n!=0))
+        assert g.step(0) && g.players[0].hp==11+n
+    }
+}
+
+test "winterfest::11163310_hand_cost_and_three_end_of_turn_rewards" {
+    let g=winter_fixture(11163310,3)
+    g.players[0].hp=10
+    assert !g.mask().contains(1)
+    give(mut g,0,90001110)
+    assert g.step(1) && g.request.kind==SELECT_HAND && g.step(45)
+    assert g.players[0].left==36 && g.players[0].cards==0 && winter_crest(g.players[0],11163310).countdown==4
+    for n in 0..3 {
+        winter_return(mut g)
+        assert g.players[0].cards==2*(n+1) && g.players[0].hp==11+n
+    }
+    assert g.players[0].emblems==0
+    assert g.step(0) && g.players[0].hp==13 && g.players[0].cards==6
+}
+
+test "winterfest::11163310_second_crest_does_not_stack_or_refresh_the_old_one" {
+    let g=winter_fixture(11163310,3)
+    give(mut g,0,90021120)
+    assert g.step(1) && g.step(45)
+    let eid=winter_crest(g.players[0],11163310).entity
+    winter_return(mut g)
+    give(mut g,0,11163310)
+    use_card(mut g,11163310,false)
+    assert g.step(45) && g.players[0].emblems==1
+    let mark=winter_crest(g.players[0],11163310)
+    assert mark.entity==eid && mark.countdown==3
+}
+
+test "winterfest::11164110_evolution_summons_the_amulet_before_super_healing" {
+    let g=winter_fixture(11164110,5)
+    place(mut g,0,90021120)
+    g.players[0].hp=12
+    assert g.step(1)
+    let normal=g.clone()
+    assert normal.step(41) && normal.players[0].hp==12 && normal.players[0].count==3
+    winter_body(normal.players[0],0,90021120,2,2)
+    assert g.step(107) && g.players[0].hp==15 && g.players[0].count==3
+    assert (g.players[0].perm[2].amulet!=0) && g.players[0].board[2].id==90064220
+    winter_body(g.players[0],0,90021120,3,3)
+    winter_body(g.players[0],1,11164110,9,9)
+    assert tape_index(g,30,false)<tape_index(g,16,false)
+}
+
+test "winterfest::90064220_only_owner_turn_heals_buff_own_followers" {
+    let g=scenario(8,5)
+    place(mut g,0,90064220)
+    place(mut g,0,90021110)
+    place(mut g,1,90021110)
+    for _ in 0..2 {
+        heal(mut g,0,1,0)
+        drive(mut g)
+    }
+    winter_body(g.players[0],1,90021110,3,3)
+    assert g.step(0)
+    heal(mut g,0,1,0)
+    drive(mut g)
+    winter_body(g.players[0],1,90021110,3,3)
+    winter_body(g.players[1],0,90021110,1,1)
+}
+
+test "winterfest::11164120_tutor_uses_five_inclusive_and_evolution_hits_one" {
+    let g=winter_fixture(11164120,3)
+    g.players[0].left=3
+    g.deck[0]=definition(11164110).packed
+    g.deck[1]=definition(11144120).packed
+    g.deck[2]=definition(11142310).packed
+    place(mut g,1,10002120)
+    assert g.step(1) && g.players[0].cards==1
+    check_slot(g.players[0],0,11164110,5)
+    assert (g.players[0].board[0].kw&4)!=0 && g.step(40) && g.step(45)
+    assert g.players[1].board[0].hp==8
+}

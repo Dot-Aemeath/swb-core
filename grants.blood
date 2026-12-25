@@ -1,0 +1,44 @@
+namespace swb
+
+// Grant lists are persistent. Exact copies share their prefix until either
+// side adds or clears a grant. The first grant lives in Permanent itself.
+@repr(C) @derive(Copy)
+priv struct Grant {
+    pc:u16=0
+    prev:u16=0
+    timing:u8=0
+}
+
+@repr(C)
+priv struct GrantList {
+    rows:[Grant;128]=[Grant {};128]
+    size:u64=0
+}
+
+priv fn append_grant(mut bank:GrantList,prev:u16,pc:u16,timing:u8) ->u16 {
+    let i=bank.size
+    assert i<bank.rows.len()
+    bank.rows[i]=Grant {prev,pc,timing}
+    bank.size+=1
+    bank.size.to_u16()
+}
+
+priv fn schedule_grants(mut g:Battle,source:Frame,head:u16,timing:u8,death:bool) {
+    let j=head.to_u64()
+    let count:u64=0
+    let indexes:[u8;128]=[0;128]
+    while j!=0 {
+        let k=g.grants.rows[j-1]
+        if death || (k.timing&timing)!=0 {
+            indexes[count]=byte(j-1)
+            count+=1
+        }
+        j=k.prev.to_u64()
+    }
+    for n in 0..count {
+        let f=source
+        f.pc=g.grants.rows[indexes[count-1-n].to_u64()].pc
+        if death { defer_words(mut g,f) }
+        else { stage(mut g,freeze_conditions(g,f)) }
+    }
+}

@@ -1,0 +1,2410 @@
+namespace swb
+
+// Ported reference tests for:
+// - fusion_visibility.rs (24 tests)
+// - copy_candidates.rs (23 tests)
+// - fusion_inference.rs (8 tests)
+// All file-local helpers and constants use the `pcf_` / `PCF_` prefix.
+
+priv const PCF_FUSER: u64 = 10933110
+priv const PCF_MAT_A: u64 = 10032120
+priv const PCF_MAT_B: u64 = 10032310
+priv const PCF_KEEP: u64 = 10031110
+priv const PCF_FUTURE_CORE: u64 = 90071210
+priv const PCF_PAST_CORE: u64 = 90071220
+priv const PCF_ATTACK_ARTIFACT: u64 = 90072110
+priv const PCF_MAMMOTH: u64 = 10002120
+
+priv const PCF_KNIGHT: u64 = 10001110
+priv const PCF_MONKEY: u64 = 10912120
+priv const PCF_BOOST: u64 = 10131110
+
+priv const PCF_SEPH: u64 = 10934110
+priv const PCF_TRUTH: u64 = 10031320
+priv const PCF_MISSILE: u64 = 90031310
+priv const PCF_FILLER: u64 = 10001110
+
+priv fn pcf_view_json(l: Lane, viewer: u64, seed: u64) -> str {
+    let spec = project_live(l, viewer, seed)
+    let out = ""
+    emit_LiveSpec(spec, mut out)
+    out
+}
+
+priv fn pcf_side_json(r: LiveSide) -> str {
+    let out = ""
+    emit_LiveSide(r, mut out)
+    out
+}
+
+priv fn pcf_fusions_json(fs: [LiveFusion]) -> str {
+    let out = "["
+    for i in 0..fs.len() {
+        if i != 0 { out.push(",") }
+        emit_LiveFusion(fs[i], mut out)
+    }
+    out.push("]")
+    out
+}
+
+priv fn pcf_known_hand_json(kh: [LiveKnownHand]) -> str {
+    let out = "["
+    for i in 0..kh.len() {
+        if i != 0 { out.push(",") }
+        emit_LiveKnownHand(kh[i], mut out)
+    }
+    out.push("]")
+    out
+}
+
+priv fn pcf_reload(l: Lane, viewer: u64, seed: u64) -> Lane {
+    let raw = pcf_view_json(l, viewer, seed)
+    let .Some(rebuilt) = decode_live(raw, false) else {
+        assert false
+        return l
+    }
+    rebuilt
+}
+
+priv fn pcf_belief_empty() -> ParsedBelief {
+    let words: [u64; 2] = [BELIEF_POOL, 0]
+    let empty_f: [f64; 1] = [0.0]
+    let .Some(b) = parse_belief(words, empty_f[0..0], false) else {
+        assert false
+        return ParsedBelief {}
+    }
+    b
+}
+
+priv fn pcf_belief_pool(class_id: u64, ids: [u64]) -> ParsedBelief {
+    let words: Vec<u64> = [BELIEF_POOL, 1, class_id, ids.len()]
+    for id in ids { words.push(id) }
+    let empty_f: [f64; 1] = [0.0]
+    let .Some(b) = parse_belief(words, empty_f[0..0], false) else {
+        assert false
+        return ParsedBelief {}
+    }
+    b
+}
+
+priv fn pcf_belief_class3_pool() -> ParsedBelief {
+    let ids: Vec<u64> = []
+    for i in 1..BOOK.len() {
+        let info = BOOK[i]
+        if info.leader == 3 && info.collectible != 0 {
+            let cid = info.packed >> 32
+            ids.push(cid)
+            ids.push(cid)
+            ids.push(cid)
+        }
+    }
+    pcf_belief_pool(3, ids)
+}
+
+priv fn pcf_determinize(l: Lane, viewer: u64, belief: ParsedBelief, seed: u64) -> Option<Lane> {
+    sample_parsed_lane(l, viewer, belief, seed, false)
+}
+
+priv fn pcf_determinize_ok(l: Lane, viewer: u64, belief: ParsedBelief, seed: u64) -> Lane {
+    let .Some(w) = pcf_determinize(l, viewer, belief, seed) else {
+        assert false
+        return l
+    }
+    w
+}
+
+priv fn pcf_env() -> Lane {
+    let decks: [u64; 80] = [0; 80]
+    decks[0] = definition(PCF_FUSER).packed
+    decks[1] = definition(PCF_MAT_A).packed
+    decks[2] = definition(PCF_MAT_B).packed
+    for i in 3..40 { decks[i] = definition(PCF_KEEP).packed }
+    for i in 40..80 { decks[i] = definition(PCF_MAMMOTH).packed }
+    let lane = fixed_first(SeedTable.new(), decks, 11, 3, 0, 0)
+    assert advance(mut lane, 45)
+    assert advance(mut lane, 45)
+    assert lane.state.phase == 2 && lane.state.request.count == 0
+    lane
+}
+
+// origin: 0 = Deck, 2 = Generated, 7 = Token
+priv fn pcf_to_hand(mut g: Battle, card_id: u64, origin: u8) -> u32 {
+    if origin == 0 {
+        for i in 0..g.players[0].cards {
+            if (g.players[0].hand[i] >> 32) == card_id {
+                return g.players[0].held[i].entity
+            }
+        }
+        let di: u64 = 999
+        for i in 0..g.players[0].left {
+            if (deck_at(g, 0, i) >> 32) == card_id {
+                di = i
+                break
+            }
+        }
+        assert di < 999
+        deck_take(mut g, 0, di)
+    }
+    let idx = g.players[0].cards
+    assert idx < 9
+    g.entities += 1
+    let eid = g.entities.to_u32()
+    g.players[0].hand[idx] = definition(card_id).packed
+    g.players[0].held[idx] = CardState { entity: eid, origin }
+    g.players[0].shown[idx] = bit8(origin != 0)
+    g.players[0].created[idx] = bit8(origin != 0)
+    g.players[0].spells[idx] = 0
+    g.players[0].boosts[idx] = 0
+    g.players[0].cards += 1
+    if hand_listener(card_id) { g.players[0].hand_watch += 1 }
+    eid
+}
+
+priv fn pcf_find_hand(g: Battle, seat: u64, entity: u32) -> u64 {
+    for i in 0..g.players[seat].cards {
+        if g.players[seat].held[i].entity == entity { return i }
+    }
+    9
+}
+
+priv fn pcf_fuse_entities(mut g: Battle, seat: u64, fuser_entity: u32, mat_entities: [u32]) {
+    let fslot = pcf_find_hand(g, seat, fuser_entity)
+    assert fslot < 9
+    begin_fusion(mut g, seat, fslot)
+    for m_eid in mat_entities {
+        let obj = object(REF_HAND, seat, m_eid)
+        let opt_idx: u64 = 99
+        for i in 0..g.request.count {
+            if g.request.options[i] < 10 && g.request.objects[i] == obj {
+                opt_idx = i
+                break
+            }
+        }
+        assert opt_idx < 99
+        assert g.step(45 + opt_idx)
+    }
+    let confirm_idx: u64 = 99
+    for i in 0..g.request.count {
+        if g.request.options[i] == 10 {
+            confirm_idx = i
+            break
+        }
+    }
+    assert confirm_idx < 99
+    assert g.step(45 + confirm_idx)
+}
+
+priv fn pcf_fuse_slots(mut g: Battle, fuser_slot: u64, mat_slots: [u64]) {
+    let f_eid = g.players[0].held[fuser_slot].entity
+    let m_eids: Vec<u32> = []
+    for s in mat_slots { m_eids.push(g.players[0].held[s].entity) }
+    pcf_fuse_entities(mut g, 0, f_eid, m_eids)
+}
+
+priv fn pcf_play_fused(mut g: Battle, cid: u64) {
+    let idx: u64 = 9
+    for i in 0..g.players[0].cards {
+        if (g.players[0].hand[i] >> 32) == cid {
+            idx = i
+            break
+        }
+    }
+    assert idx < 9
+    g.players[0].mana = 10
+    assert g.step(1 + idx)
+}
+
+priv fn pcf_mark_private_copy(mut g: Battle, seat: u64, slot: u64, candidates: [u64]) {
+    let grp = next_copy_group(g.players[seat])
+    assert grp != 0
+    let k = grp.to_u64()
+    let pool = copy_groups(g.players[seat], k)
+    pool.begin[k] = pool.used
+    for cid in candidates {
+        pack_face(mut pool, k, CopyFace { token: token(cid).to_u16() })
+    }
+    g.players[seat].copy_pool = pool
+    g.players[seat].shown[slot] = 0
+    g.players[seat].created[slot] = 1
+    g.players[seat].held[slot].origin = 2
+    g.players[seat].held[slot].copy_kind = 1
+    g.players[seat].held[slot].copy_group = grp
+    g.players[seat].has_copies = 1
+}
+
+priv fn pcf_revealed_count(g: Battle, seat: u64, card_id: u64) -> u64 {
+    let tok = token(card_id).to_u16()
+    let count: u64 = 0
+    let h: view History = g.players[seat].history
+    for i in 0..h.reveals.to_u64() {
+        if h.revealed[i] == tok { count += 1 }
+    }
+    count
+}
+
+priv fn pcf_det_ok(l: Lane, viewer: u64, belief_u64: [u64], seed: u64, allow_priv: bool) -> bool {
+    let empty_f: [f64; 1] = [0.0]
+    let .Some(belief) = parse_belief(belief_u64, empty_f[0..0], allow_priv) else { return false }
+    let rng = SearchRng.new(seed)
+    let world = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+    determinize_battle(l.state, viewer, belief, mut rng, allow_priv, mut world)
+}
+
+priv fn pcf_fusion_chain_len(g: Battle, head: u16) -> u64 {
+    let n: u64 = 0
+    let cur = head.to_u64()
+    while cur != 0 && cur <= g.materials.size && n < 128 {
+        n += 1
+        cur = g.materials.rows[cur - 1].prev.to_u64()
+    }
+    n
+}
+
+priv fn pcf_seat_materials(g: Battle, seat: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in 0..g.materials.size {
+        if g.materials.rows[j].seat.to_u64() == seat {
+            out.push(BOOK[g.materials.rows[j].token.to_u64()].packed >> 32)
+        }
+    }
+    out
+}
+
+priv fn pcf_hand_cost(p: Player, slot: u64) -> i64 { (p.hand[slot] & 127).to_i64() }
+priv fn pcf_hand_atk(p: Player, slot: u64) -> i64 { ((p.hand[slot] >> 14) & 127).to_i64() }
+priv fn pcf_hand_hp(p: Player, slot: u64) -> i64 { ((p.hand[slot] >> 7) & 127).to_i64() }
+priv fn pcf_hand_rt(p: Player, slot: u64) -> u64 {
+    (((p.hand[slot] >> 21) & 511) | p.held[slot].ability.to_u64()) & (511 ^ p.held[slot].retired_keywords.to_u64())
+}
+priv fn pcf_hand_ub0(p: Player, slot: u64) -> i64 {
+    p.boosts[slot].to_i64() + p.held[slot].gauge.to_i64()
+}
+
+priv fn pcf_sig(g: Battle, pi: u64, slot: u64) -> (i64, i64, i64, bool, i64) {
+    let p: view Player = g.players[pi]
+    (
+        pcf_hand_cost(p, slot),
+        pcf_hand_atk(p, slot),
+        pcf_hand_hp(p, slot),
+        (pcf_hand_rt(p, slot) & 4) != 0,
+        pcf_hand_ub0(p, slot),
+    )
+}
+
+priv fn pcf_face(g: Battle, pi: u64, slot: u64) -> (u64, i64, i64, i64, u64, i64) {
+    let p: view Player = g.players[pi]
+    let cid = p.hand[slot] >> 32
+    let is_fol = definition(cid).category == CARD_FOLLOWER
+    (
+        cid,
+        pcf_hand_cost(p, slot),
+        if is_fol { pcf_hand_atk(p, slot) } else { -1 },
+        if is_fol { pcf_hand_hp(p, slot) } else { -1 },
+        pcf_hand_rt(p, slot),
+        pcf_hand_ub0(p, slot),
+    )
+}
+
+priv fn pcf_cc_base(source: u64, ids: [u64]) -> Lane {
+    let spec = LiveSpec {
+        seed: 0,
+        turn: .Some(15),
+        first: 0,
+        me: LiveSide {
+            class_id: 1,
+            pp: 8,
+            max_pp: 8,
+            turns_started: 8,
+            hand: [source.to_i64()],
+            deck: [10001120, 10001120],
+        },
+        opp: LiveSide {
+            class_id: 3,
+            turns_started: 7,
+            deck_count: 6,
+        },
+    }
+    for id in ids { spec.opp.hand.push(id.to_i64()) }
+    let .Some(lane) = build_live(spec) else {
+        assert false
+        return empty_lane()
+    }
+    for i in 0..lane.state.players[1].cards {
+        lane.state.players[1].shown[i] = 0
+        forget_runtime(mut lane.state.players[1].held[i])
+    }
+    lane
+}
+
+priv fn pcf_strengthen(mut g: Battle, i: u64, temporary: bool) {
+    let id = g.players[1].hand[i] >> 32
+    let info = definition(id)
+    let dur: u8 = if temporary { DUR_UNTIL_END_OF_TURN } else { 0 }
+    let h = g.players[1].held[i]
+    let cost_op = Instruction { kind: OP_CHANGE_COST, mode: COST_SUBTRACT, duration: dur }
+    alter_price(mut h, (info.packed & 127).to_i64(), cost_op, 1, g.turn)
+    if info.category == CARD_FOLLOWER {
+        g.players[1].hand[i] = add_stats_to_card(g.players[1].hand[i], 2, 1)
+        alter_hand_stats(mut h, 2, 1, dur)
+        alter_hand_keyword(mut h, info, Instruction { kind: OP_ADD_KEYWORD, keyword: 4, duration: 0 })
+    }
+    g.players[1].boosts[i] = 2
+    h.gauge = 1
+    g.players[1].held[i] = h
+    refresh_price(mut g.players[1], i)
+}
+
+priv fn pcf_sample_empty(l: Lane, seat: u64, seed: u64) -> Lane {
+    pcf_determinize_ok(l, seat, pcf_belief_empty(), seed)
+}
+
+priv fn pcf_boost(mut g: Battle, seat: u64, count: u64) {
+    queue_boost(mut g, seat, count)
+    drive(mut g)
+}
+
+priv fn pcf_leftmost(mut g: Battle) {
+    let ep = entrypoint(10502110, TR_EVOLVE)
+    assert ep != 0
+    let pc = ep + 1
+    assert PROGRAM[pc].kind == OP_COPY_LEFTMOST_HAND_TO_HAND && PROGRAM[pc].more == 0
+    let f = Frame { id: 10502110, seat: 0, trigger: TR_EVOLVE, pc: pc.to_u16() }
+    submit(mut g, f)
+    drive(mut g)
+}
+
+priv fn pcf_draw_group(reverse: bool, plain: u64) -> Lane {
+    let lane = pcf_cc_base(10514110, [PCF_KNIGHT])
+    pcf_strengthen(mut lane.state, 0, false)
+    let h0 = lane.state.players[1].held[0]
+    let w0 = lane.state.players[1].hand[0]
+    let b0 = lane.state.players[1].boosts[0]
+    let s0 = lane.state.players[1].spells[0]
+    let info0 = definition(w0 >> 32)
+    let adj: i64 = if (info0.traits & PASS_SPELLBOOST_COST_REDUCTION) != 0 { s0.to_i64() } else { 0 }
+    let raw = (info0.packed & 127).to_i64() + h0.cost.to_i64() - adj
+    let dp0 = DeckPrice { below_zero: byte(natural(-raw)), reset_at: h0.reset_at, baseline: h0.baseline, modified: h0.flags & 12 }
+    let total = 1 + plain
+    lane.state.players[1].left = total
+    for j in 0..total {
+        let is_mod = if reverse { j == total - 1 } else { j == 0 }
+        if is_mod {
+            deck_set(mut lane.state, 1, j, w0)
+            lane.state.players[1].deck_prices[j] = dp0
+            lane.state.players[1].boosts_deck[j] = s0
+        } else {
+            deck_set(mut lane.state, 1, j, definition(PCF_KNIGHT).packed)
+            lane.state.players[1].deck_prices[j] = DeckPrice {}
+            lane.state.players[1].boosts_deck[j] = 0
+        }
+    }
+    let _unused_b0 = b0
+    build_bag(mut lane.state, 1)
+    lane.state.players[0].cards = 0
+    lane.state.players[0].hand_watch = 0
+    let ep = entrypoint(10514110, TR_EVOLVE)
+    assert ep != 0
+    submit(mut lane.state, Frame { id: 10514110, seat: 0, trigger: TR_EVOLVE, pc: ep.to_u16() })
+    drive(mut lane.state)
+    lane
+}
+
+priv fn pcf_loflad(reverse: bool) -> Lane { pcf_draw_group(reverse, 1) }
+
+priv fn pcf_discard_slot(mut g: Battle, slot: u64) {
+    let ep = entrypoint(10372120, TR_FANFARE)
+    assert ep != 0 && PROGRAM[ep].kind == OP_DISCARD
+    let op = PROGRAM[ep]
+    let f = Frame { id: 10372120, seat: 0, trigger: TR_FANFARE, pc: ep.to_u16(), scope: 1 }
+    execute_effect(mut g, f, op, hand_ref(g.players[0], 0, slot))
+    drive(mut g)
+}
+
+priv fn pcf_check_possible_cost(l: Lane, seat: u64, expected_cid: u64, expected_cost: i64) {
+    assert (l.state.players[1 - seat].hand[0] >> 32) == expected_cid
+    assert pcf_hand_cost(l.state.players[1 - seat], 0) == expected_cost
+    let rebuilt = pcf_reload(l, seat, 8)
+    for k in 0..2 {
+        let viewer = if k == 0 { seat } else { 0 }
+        let world = if k == 0 { l.clone() } else { rebuilt.clone() }
+        for seed in 0..4 {
+            world = pcf_sample_empty(world, viewer, seed)
+            assert (world.state.players[1 - viewer].hand[0] >> 32) == expected_cid
+            assert pcf_hand_cost(world.state.players[1 - viewer], 0) == expected_cost
+        }
+    }
+}
+
+priv fn pcf_check_possible_storm(l: Lane, seat: u64) {
+    assert (pcf_hand_rt(l.state.players[1 - seat], 0) & 1) != 0
+    let rebuilt = pcf_reload(l, seat, 8)
+    for k in 0..2 {
+        let viewer = if k == 0 { seat } else { 0 }
+        let world = if k == 0 { l.clone() } else { rebuilt.clone() }
+        for seed in 0..4 {
+            world = pcf_sample_empty(world, viewer, seed)
+            assert (pcf_hand_rt(world.state.players[1 - viewer], 0) & 1) != 0
+        }
+    }
+}
+
+priv fn pcf_check_possible_face(l: Lane, seat: u64, expected: (u64, i64, i64, i64, u64, i64)) {
+    let f0 = pcf_face(l.state, 1 - seat, 0)
+    assert f0.0 == expected.0 && f0.1 == expected.1 && f0.2 == expected.2 && f0.3 == expected.3 && f0.4 == expected.4 && f0.5 == expected.5
+    let rebuilt = pcf_reload(l, seat, 8)
+    for k in 0..2 {
+        let viewer = if k == 0 { seat } else { 0 }
+        let world = if k == 0 { l.clone() } else { rebuilt.clone() }
+        for seed in 0..4 {
+            world = pcf_sample_empty(world, viewer, seed)
+            let fw = pcf_face(world.state, 1 - viewer, 0)
+            assert fw.0 == expected.0 && fw.1 == expected.1 && fw.2 == expected.2 && fw.3 == expected.3 && fw.4 == expected.4 && fw.5 == expected.5
+        }
+    }
+}
+
+priv fn pcf_obs_both(g: Battle, viewer: u64) -> Vec<u8> {
+    let v3: [u8; 1024] = [0; 1024]
+    let v4: [u8; 1792] = [0; 1792]
+    observe(g, viewer, false, mut v3)
+    observe(g, viewer, true, mut v4)
+    let out: Vec<u8> = Vec.with_capacity(2816)
+    for b in v3 { out.push(b) }
+    for b in v4 { out.push(b) }
+    out
+}
+
+priv fn pcf_fi_position(ids: [u64], known: [u64]) -> Lane {
+    let spec = LiveSpec {
+        seed: 0,
+        turn: .Some(17),
+        first: 0,
+        me: LiveSide {
+            class_id: 3,
+            pp: 9,
+            max_pp: 9,
+            turns_started: 9,
+        },
+        opp: LiveSide {
+            class_id: 1,
+            turns_started: 8,
+            deck_count: 10,
+        },
+    }
+    for i in 0..ids.len() {
+        spec.me.hand.push(ids[i].to_i64())
+        let is_k = for k in known { if k == i { break true } } else { false }
+        spec.me.hand_info.push(LiveHand { public_known: is_k })
+    }
+    for _ in 0..12 { spec.me.deck.push(PCF_FILLER.to_i64()) }
+    let .Some(l) = build_live(spec) else {
+        assert false
+        return empty_lane()
+    }
+    l
+}
+
+priv fn pcf_fi_sampled(l: Lane, viewer: u64, seed: u64) -> Lane {
+    let pool: Vec<u64> = []
+    for _ in 0..40 { pool.push(PCF_FILLER) }
+    pcf_determinize_ok(l, viewer, pcf_belief_pool(3, pool), seed)
+}
+
+priv fn pcf_fi_compare(a: Lane, b: Lane) {
+    let pub_a = project_live(a, 1, 0)
+    let pub_b = project_live(b, 1, 0)
+    assert pcf_known_hand_json(pub_a.opp.known_hand) == pcf_known_hand_json(pub_b.opp.known_hand)
+    assert pcf_fusions_json(pub_a.opp.fusions) == pcf_fusions_json(pub_b.opp.fusions)
+    let pub_a_json = pcf_view_json(a, 1, 0)
+    assert pub_a_json == pcf_view_json(b, 1, 0)
+    assert public_key(a.state, 1) == public_key(b.state, 1)
+    assert std.slice.eq(pcf_obs_both(a.state, 1), pcf_obs_both(b.state, 1))
+    let rebuilt = pcf_reload(a, 1, 0)
+    let own = pcf_reload(b, 0, 0)
+    for seed in 0..32 {
+        let x = pcf_fi_sampled(a, 1, seed)
+        assert pub_a_json == pcf_view_json(x, 1, 0)
+        let again = pcf_fi_sampled(a, 1, seed ^ 0xffffffffffffffff)
+        let x_me = pcf_side_json(project_live(x, 0, 0).me)
+        for k in 0..4 {
+            let who: u64 = if k == 2 { 0 } else { 1 }
+            let src = if k == 0 { b.clone() } else if k == 1 { own.clone() } else if k == 2 { rebuilt.clone() } else { again.clone() }
+            let y = pcf_fi_sampled(src, who, seed)
+            assert x_me == pcf_side_json(project_live(y, 1 - who, 0).me)
+        }
+    }
+}
+
+priv fn pcf_hidden_material(owner_class: i64, subject: i64) -> Lane {
+    let spec = LiveSpec {
+        seed: 0,
+        turn: .Some(9),
+        first: 0,
+        me: LiveSide {
+            class_id: 3,
+            deck: [PCF_KEEP.to_i64(), PCF_KEEP.to_i64()],
+        },
+        opp: LiveSide {
+            class_id: owner_class,
+            deck_count: 2,
+            hand: [subject],
+            fusions: [LiveFusion {
+                zone: "hand",
+                slot: 0,
+                materials: [LiveMaterial { into_card: subject }],
+            }],
+        },
+    }
+    let .Some(l) = build_live(spec) else {
+        assert false
+        return empty_lane()
+    }
+    l
+}
+
+priv fn pcf_invaded(slot: u64) -> Lane {
+    let spec = LiveSpec {
+        seed: 0,
+        turn: .Some(15),
+        first: 0,
+        me: LiveSide {
+            class_id: 7,
+            pp: 8,
+            max_pp: 8,
+            turns_started: 8,
+            hand: [PCF_KNIGHT.to_i64(), PCF_KNIGHT.to_i64()],
+            board: [LiveBoard { kind: "amulet", card: 10602210 }],
+            deck: [PCF_KNIGHT.to_i64(), PCF_KNIGHT.to_i64()],
+        },
+        opp: LiveSide {
+            class_id: 3,
+            turns_started: 7,
+            hand: [PCF_BOOST.to_i64()],
+            deck_count: 1,
+        },
+    }
+    let .Some(l) = build_live(spec) else {
+        assert false
+        return empty_lane()
+    }
+    pcf_boost(mut l.state, 1, 2)
+    let w0 = l.state.players[1].hand[0]
+    let h0 = l.state.players[1].held[0]
+    let s0 = l.state.players[1].spells[0]
+    let info0 = definition(w0 >> 32)
+    let adj: i64 = if (info0.traits & PASS_SPELLBOOST_COST_REDUCTION) != 0 { s0.to_i64() } else { 0 }
+    let raw = (info0.packed & 127).to_i64() + h0.cost.to_i64() - adj
+    l.state.players[1].left = 1
+    deck_set(mut l.state, 1, 0, w0)
+    l.state.players[1].boosts_deck[0] = s0
+    l.state.players[1].deck_prices[0] = DeckPrice { below_zero: byte(natural(-raw)), reset_at: h0.reset_at, baseline: h0.baseline, modified: h0.flags & 12 }
+    build_bag(mut l.state, 1)
+    assert l.state.step(40)
+    assert l.state.step(45 + slot)
+    assert (l.state.players[0].hand[slot] >> 32) == PCF_BOOST
+    assert l.state.players[0].spells[slot] == 2
+    l
+}
+
+priv fn pcf_with_grant(other: u64, slot: u64) -> Lane {
+    let l = pcf_cc_base(PCF_MONKEY, [10001120, other])
+    seed_mt_in_place(mut l.state.random, 1)
+    let idx = l.state.players[0].cards
+    l.state.entities += 1
+    l.state.players[0].hand[idx] = definition(10001120).packed
+    l.state.players[0].held[idx] = CardState { entity: l.state.entities.to_u32(), origin: 2 }
+    l.state.players[0].shown[idx] = 1
+    l.state.players[0].created[idx] = 1
+    l.state.players[0].cards += 1
+    assert l.state.step(1)
+    assert (l.state.players[0].hand[1] >> 32) == 10001120
+    assert l.state.step(1 + slot)
+    l
+}
+
+// =========================================================================
+// SUITE 1: fusion_visibility (24 tests)
+// =========================================================================
+
+test "fusion_visibility::broken_visible_material_is_reported_without_unwinding" {
+    let e = pcf_env()
+    let subject = pcf_to_hand(mut e.state, PCF_FUTURE_CORE, 7)
+    let mat = pcf_to_hand(mut e.state, PCF_PAST_CORE, 7)
+    pcf_fuse_entities(mut e.state, 0, subject, [mat])
+    let slot = pcf_find_hand(e.state, 0, subject)
+    assert slot < 9
+    // Corrupt the material chain to point past `materials.size` (dangling material ref).
+    let bad_ref = (e.state.materials.size + 5).to_u16()
+    e.state.players[0].held[slot].fusion = bad_ref
+    let pool_wire: [u64; 2] = [BELIEF_POOL, 0]
+    let oracle_wire: [u64; 1] = [BELIEF_ORACLE]
+    let cheat_wire: [u64; 1] = [BELIEF_CHEAT]
+    let out: [u8; 4] = [0; 4]
+    let length: [u64; 1] = [0]
+    for pub_flag in 0..2 {
+        e.state.materials.rows[0].known = bit8(pub_flag == 1)
+        for viewer in 0..2 {
+            let ls: [Lane; 1] = [e.clone()]
+            assert write_live(ls, viewer, 1, mut out, mut length) == 0
+            assert !pcf_det_ok(e.clone(), viewer, pool_wire, 9, false)
+            assert !pcf_det_ok(e.clone(), viewer, oracle_wire, 9, true)
+            assert !pcf_det_ok(e.clone(), viewer, cheat_wire, 9, true)
+        }
+    }
+    let ls_bad: [Lane; 1] = [e.clone()]
+    assert write_live(ls_bad, 0xffffffffffffffff, 1, mut out, mut length) == 0
+    assert !pcf_det_ok(e.clone(), 0xffffffffffffffff, cheat_wire, 9, true)
+}
+
+test "fusion_visibility::a_hidden_subject_cannot_reveal_a_private_material_reference" {
+    let clean = pcf_env()
+    let subject = pcf_to_hand(mut clean.state, PCF_FUTURE_CORE, 7)
+    let slot = pcf_find_hand(clean.state, 0, subject)
+    assert slot < 9
+    clean.state.players[0].shown[slot] = 0
+    let dirty = clean.clone()
+    dirty.state.players[0].held[slot].fusion = (dirty.state.materials.size + 5).to_u16()
+    assert pcf_view_json(clean.clone(), 1, 1) == pcf_view_json(dirty.clone(), 1, 1)
+    let sc = pcf_sample_empty(clean.clone(), 1, 9)
+    let sd = pcf_sample_empty(dirty.clone(), 1, 9)
+    assert pcf_view_json(sc, 1, 1) == pcf_view_json(sd, 1, 1)
+    let ls_dirty: [Lane; 1] = [dirty]
+    let out: [u8; 4] = [0; 4]
+    let length: [u64; 1] = [0]
+    assert write_live(ls_dirty, 0, 1, mut out, mut length) == 0
+}
+
+test "fusion_visibility::a_stale_fusion_request_cannot_undo_a_later_selection" {
+    let e = pcf_env()
+    let fuser = pcf_to_hand(mut e.state, 10324110, 2)
+    let material = pcf_to_hand(mut e.state, 90021310, 7)
+    let fslot = pcf_find_hand(e.state, 0, fuser)
+    begin_fusion(mut e.state, 0, fslot)
+    let old_req = e.state.request
+    let obj = object(REF_HAND, 0, material)
+    let opt_idx: u64 = 99
+    for i in 0..e.state.request.count {
+        if e.state.request.options[i] < 10 && e.state.request.objects[i] == obj {
+            opt_idx = i
+            break
+        }
+    }
+    assert opt_idx < 99
+    assert e.state.step(45 + opt_idx)
+    let current = e.state.request
+    assert old_req.selected != current.selected && current.selected == 1
+    // Cancel option index on the current request must work; stale out-of-range option must be rejected.
+    let stale_bad = CheckedCommand { tag: CMD_CHOOSE, seat: 0, option: current.count.to_i64() }
+    assert !checked_step(mut e, stale_bad)
+    assert e.state.request.selected == current.selected && e.state.request.count == current.count
+    let cancel_idx: u64 = 99
+    for i in 0..e.state.request.count {
+        if e.state.request.options[i] == 11 {
+            cancel_idx = i
+            break
+        }
+    }
+    assert cancel_idx < 99
+    assert e.state.step(45 + cancel_idx)
+    assert e.state.request.count == 0
+    assert pcf_find_hand(e.state, 0, material) < 9
+}
+
+test "fusion_visibility::fusion_revalidates_all_materials_before_consuming_the_first" {
+    let e = pcf_env()
+    let fuser = pcf_to_hand(mut e.state, 10324110, 2)
+    let first = pcf_to_hand(mut e.state, 90021310, 7)
+    let second = pcf_to_hand(mut e.state, 90021320, 7)
+    let fslot = pcf_find_hand(e.state, 0, fuser)
+    begin_fusion(mut e.state, 0, fslot)
+    let pair: [u32; 2] = [first, second]
+    for id in pair {
+        let obj = object(REF_HAND, 0, id)
+        let opt_idx: u64 = 99
+        for i in 0..e.state.request.count {
+            if e.state.request.options[i] < 10 && e.state.request.objects[i] == obj {
+                opt_idx = i
+                break
+            }
+        }
+        assert opt_idx < 99
+        assert e.state.step(45 + opt_idx)
+    }
+    // Remove the second selected material directly to simulate interrupted edit.
+    let s2 = pcf_find_hand(e.state, 0, second)
+    assert s2 < 9
+    compact_hand(mut e.state.players[0], s2)
+    let before_key = state_key(e.state)
+    let confirm_idx: u64 = 99
+    for i in 0..e.state.request.count {
+        if e.state.request.options[i] == 10 {
+            confirm_idx = i
+            break
+        }
+    }
+    assert confirm_idx < 99
+    let ok = e.state.step(45 + confirm_idx)
+    assert !ok || state_key(e.state) == before_key
+    assert state_key(e.state) == before_key
+    assert pcf_find_hand(e.state, 0, first) < 9
+}
+
+test "fusion_visibility::a_fused_garden_guidance_still_draws_two_after_reload" {
+    let e = pcf_env()
+    let garden = pcf_to_hand(mut e.state, 10213310, 2)
+    let fairy = pcf_to_hand(mut e.state, 90011110, 7)
+    pcf_fuse_entities(mut e.state, 0, garden, [fairy])
+    let copy = pcf_reload(e.clone(), 0, 11)
+    for k in 0..2 {
+        let g = if k == 0 { e.clone() } else { copy.clone() }
+        let before = g.state.players[0].left
+        pcf_play_fused(mut g.state, 10213310)
+        assert g.state.players[0].left == before - 2
+    }
+}
+
+test "fusion_visibility::treasure_names_survive_reloading_before_play_and_before_super_evolution" {
+    let e = pcf_env()
+    let fuser = pcf_to_hand(mut e.state, 10324110, 2)
+    let m1 = pcf_to_hand(mut e.state, 90021310, 7)
+    let m2 = pcf_to_hand(mut e.state, 90021320, 7)
+    let m3 = pcf_to_hand(mut e.state, 90021310, 7)
+    pcf_fuse_entities(mut e.state, 0, fuser, [m1, m2, m3])
+    e.state.players[0].turns = 8
+    e.state.players[0].sep = 1
+    let hand = pcf_reload(e.clone(), 0, 11)
+    pcf_play_fused(mut e.state, 10324110)
+    assert e.state.players[1].hp == 18
+    pcf_play_fused(mut hand.state, 10324110)
+    assert hand.state.players[1].hp == 18
+    let board = pcf_reload(e.clone(), 0, 11)
+    for k in 0..3 {
+        let g = if k == 0 { e.clone() } else if k == 1 { hand.clone() } else { board.clone() }
+        assert g.state.step(106)
+        assert g.state.players[1].hp == 16
+    }
+}
+
+test "fusion_visibility::only_the_confirmed_amount_survives_in_the_opponents_view_of_a_secret_fusion" {
+    let e = pcf_env()
+    let f = pcf_to_hand(mut e.state, PCF_FUSER, 0)
+    let m = pcf_to_hand(mut e.state, PCF_MAT_A, 0)
+    pcf_fuse_entities(mut e.state, 0, f, [m])
+    let alt = e.clone()
+    alt.state.materials.rows[0].token = token(PCF_MAT_B).to_u16()
+    assert pcf_view_json(e.clone(), 1, 17) == pcf_view_json(alt.clone(), 1, 17)
+    assert public_key(e.state, 1) == public_key(alt.state, 1)
+    assert public_key(e.state, 0) != public_key(alt.state, 0)
+    let opp = project_live(e.clone(), 1, 17)
+    let restored = pcf_reload(e.clone(), 1, 17)
+    let fslot: u64 = 9
+    for i in 0..restored.state.players[1].cards {
+        if (restored.state.players[1].hand[i] >> 32) == PCF_FUSER {
+            fslot = i
+            break
+        }
+    }
+    assert fslot < 9
+    assert pcf_fusion_chain_len(restored.state, restored.state.players[1].held[fslot].fusion) == 1
+    assert restored.state.players[1].held[fslot].fused_at.to_u64() == restored.state.turn
+    assert pcf_known_hand_json(project_live(restored, 0, 17).opp.known_hand) == pcf_known_hand_json(opp.opp.known_hand)
+}
+
+test "fusion_visibility::a_departed_fusion_subject_still_consumes_exactly_one_compatible_material" {
+    let e = pcf_env()
+    let garden = pcf_to_hand(mut e.state, 10213310, 2)
+    let elf = pcf_to_hand(mut e.state, 10111110, 2)
+    let idx = pcf_find_hand(e.state, 0, elf)
+    assert idx < 9
+    e.state.players[0].held[idx].origin = 0
+    e.state.players[0].created[idx] = 0
+    e.state.players[0].shown[idx] = 0
+    pcf_fuse_entities(mut e.state, 0, garden, [elf])
+    pcf_play_fused(mut e.state, 10213310)
+    let spec = project_live(e.clone(), 1, 11)
+    assert spec.opp.fusions.is_empty()
+    let spec_json = pcf_view_json(e.clone(), 1, 11)
+    let other = pcf_reload(e.clone(), 1, 11)
+    assert pcf_seat_materials(other.state, 1).len() == 1
+    assert spec_json == pcf_view_json(other.clone(), 0, 11)
+    let alt = e.clone()
+    alt.state.materials.rows[0].token = token(10011130).to_u16()
+    assert pcf_view_json(alt, 1, 11) == spec_json
+    let belief = pcf_belief_class3_pool()
+    for seed in 0..8 {
+        let x = pcf_determinize_ok(e.clone(), 1, belief, seed)
+        let y = pcf_determinize_ok(other.clone(), 0, belief, seed)
+        let vx = project_live(x.clone(), 0, 0).me
+        let vy = project_live(y.clone(), 1, 0).me
+        assert std.slice.eq(vx.hand, vy.hand) && std.slice.eq(vx.deck, vy.deck)
+        assert pcf_seat_materials(x.state, 0)[0] == pcf_seat_materials(y.state, 1)[0]
+    }
+}
+
+test "fusion_visibility::copied_fusion_does_not_turn_the_other_players_secret_material_into_a_known_card" {
+    let e = pcf_env()
+    let f = pcf_to_hand(mut e.state, PCF_FUSER, 0)
+    let m = pcf_to_hand(mut e.state, PCF_MAT_A, 0)
+    pcf_fuse_entities(mut e.state, 0, f, [m])
+    // Retain only f in player 0's hand.
+    let i: u64 = 0
+    while i < e.state.players[0].cards {
+        if e.state.players[0].held[i].entity != f { compact_hand(mut e.state.players[0], i) }
+        else { i += 1 }
+    }
+    assert e.state.step(0)
+    let old_eid = e.state.players[1].held[0].entity
+    e.state.players[1].hand[0] = definition(10802310).packed
+    e.state.players[1].held[0] = CardState { entity: old_eid }
+    e.state.players[1].shown[0] = 0
+    e.state.players[1].created[0] = 0
+    e.state.players[1].maximum = 10
+    e.state.players[1].mana = 10
+    assert e.state.step(1)
+    for played in 0..2 {
+        if played == 1 {
+            let slot: u64 = 9
+            for k in 0..e.state.players[1].cards {
+                if (e.state.players[1].hand[k] >> 32) == PCF_FUSER {
+                    slot = k
+                    break
+                }
+            }
+            assert slot < 9
+            assert e.state.step(1 + slot)
+        }
+        let v = project_live(e.clone(), 1, 10)
+        assert v.me.fusions.len() == 1
+        assert v.me.fusions[0].materials[0].card is .None
+        let copy = pcf_reload(e.clone(), 1, 10)
+        assert pcf_fusions_json(v.me.fusions) == pcf_fusions_json(project_live(copy.clone(), 0, 10).me.fusions)
+        assert pcf_seat_materials(copy.state, 1).len() == 1
+        assert pcf_seat_materials(copy.state, 0).is_empty()
+        if played == 1 {
+            let other = project_live(e.clone(), 0, 11)
+            assert other.opp.fusions.len() == 1
+            assert other.opp.fusions[0].materials[0].card is .Some(10032120)
+            let rebuilt_other = pcf_reload(e.clone(), 0, 11)
+            assert pcf_fusions_json(other.opp.fusions) == pcf_fusions_json(project_live(rebuilt_other, 0, 11).opp.fusions)
+        }
+    }
+}
+
+test "fusion_visibility::a_forced_face_down_copy_of_a_fused_garden_draws_two_in_search_too" {
+    let spec = LiveSpec {
+        seed: 0,
+        turn: .Some(11),
+        first: 0,
+        me: LiveSide {
+            class_id: 1,
+            turns_started: 6,
+            hand: [10213310, 10111110],
+            deck: [PCF_KEEP.to_i64(), PCF_KEEP.to_i64()],
+        },
+        opp: LiveSide {
+            class_id: 1,
+            turns_started: 5,
+            hand: [10912120],
+            max_pp: 5,
+            deck_count: 30,
+        },
+    }
+    let .Some(e) = build_live(spec) else {
+        assert false
+        return
+    }
+    let garden = e.state.players[0].held[0].entity
+    let elf = e.state.players[0].held[1].entity
+    pcf_fuse_entities(mut e.state, 0, garden, [elf])
+    assert e.state.step(0)
+    assert e.state.step(1)
+    assert (e.state.players[1].hand[e.state.players[1].cards - 1] >> 32) == 10213310
+    let mammoths: Vec<u64> = []
+    for _ in 0..40 { mammoths.push(PCF_MAMMOTH) }
+    let belief = pcf_belief_pool(1, mammoths)
+    let bad = project_live(e.clone(), 0, 11)
+    assert bad.opp.copy_constraints.len() == 1
+    assert bad.opp.copy_constraints[0].candidate_runtime.len() >= 1
+    assert bad.opp.copy_constraints[0].candidate_runtime[0].fusion_used_turn is .None
+    assert bad.opp.copy_constraints[0].candidate_runtime[0].material_refs.len() == 1
+    // Duplicate material_ref must be rejected.
+    let dup_ref = bad.opp.copy_constraints[0].candidate_runtime[0].material_refs[0].clone()
+    bad.opp.copy_constraints[0].candidate_runtime[0].material_refs.push(dup_ref)
+    assert build_live(bad.clone()) is .None
+    // Out-of-bounds material_ref must be rejected.
+    let .Ok(bad_pair) = try std.json.decode<std.json.Value>("[false,2]") else {
+        assert false
+        return
+    }
+    bad.opp.copy_constraints[0].candidate_runtime[0].material_refs = [bad_pair]
+    assert build_live(bad) is .None
+    let world = pcf_determinize_ok(e.clone(), 0, belief, 9)
+    let cases: Vec<Lane> = [
+        e.clone(),
+        world.clone(),
+        pcf_determinize_ok(pcf_reload(e.clone(), 0, 11), 0, belief, 9),
+        pcf_determinize_ok(world.clone(), 0, belief, 9),
+    ]
+    for g in move cases {
+        let slot = g.state.players[1].cards - 1
+        assert (g.state.players[1].hand[slot] >> 32) == 10213310
+        let refs = g.state.players[1].held[slot].fusion
+        assert pcf_seat_materials(g.state, 0).len() == 1
+        assert pcf_seat_materials(g.state, 1).is_empty()
+        let before0 = g.state.players[1].left
+        if g.state.active() == 0 {
+            assert g.state.step(0)
+            assert g.state.players[1].left == before0 - 1
+        }
+        let before = g.state.players[1].left
+        g.state.players[1].mana = 10
+        assert g.state.step(1 + slot)
+        assert g.state.players[1].left == before - 2
+        assert refs == g.state.players[0].held[0].fusion
+    }
+}
+
+test "fusion_visibility::confirmed_fusion_constrains_a_sample_even_if_the_prior_has_no_amulets" {
+    let subject: i64 = 11074110
+    let e = pcf_hidden_material(7, subject)
+    let mammoths: Vec<u64> = []
+    for _ in 0..40 { mammoths.push(PCF_MAMMOTH) }
+    let belief = pcf_belief_pool(7, mammoths)
+    let sample = pcf_determinize_ok(e.clone(), 0, belief, 3)
+    assert definition(pcf_seat_materials(sample.state, 1)[0]).category == CARD_AMULET
+    assert definition(pcf_seat_materials(e.state, 1)[0]).category == CARD_AMULET
+    assert pcf_view_json(sample, 0, 10) == pcf_view_json(e, 0, 10)
+}
+
+test "fusion_visibility::a_class_restricted_fusion_reserves_a_matching_card_in_the_drawn_multiset" {
+    let e = pcf_hidden_material(1, 10213310)
+    let elf: u64 = 10111110
+    let belief = pcf_belief_pool(1, [elf, PCF_MAMMOTH, PCF_MAMMOTH])
+    for seed in 0..16 {
+        let sample = pcf_determinize_ok(e.clone(), 0, belief, seed)
+        assert pcf_seat_materials(sample.state, 1)[0] == elf
+        for j in 0..sample.state.players[1].left {
+            assert (deck_at(sample.state, 1, j) >> 32) == PCF_MAMMOTH
+        }
+    }
+}
+
+test "fusion_visibility::secret_sacrifice_does_not_reveal_whether_it_used_an_original_or_a_copy" {
+    let original = pcf_env()
+    let f = pcf_to_hand(mut original.state, PCF_FUSER, 0)
+    let pos = pcf_find_hand(original.state, 0, f)
+    assert pos < 9
+    // Swap f into slot 0.
+    let tmp_h = original.state.players[0].hand[0]
+    let tmp_st = original.state.players[0].held[0]
+    let tmp_sh = original.state.players[0].shown[0]
+    let tmp_cr = original.state.players[0].created[0]
+    let tmp_sp = original.state.players[0].spells[0]
+    let tmp_bo = original.state.players[0].boosts[0]
+    original.state.players[0].hand[0] = original.state.players[0].hand[pos]
+    original.state.players[0].held[0] = original.state.players[0].held[pos]
+    original.state.players[0].shown[0] = original.state.players[0].shown[pos]
+    original.state.players[0].created[0] = original.state.players[0].created[pos]
+    original.state.players[0].spells[0] = original.state.players[0].spells[pos]
+    original.state.players[0].boosts[0] = original.state.players[0].boosts[pos]
+    original.state.players[0].hand[pos] = tmp_h
+    original.state.players[0].held[pos] = tmp_st
+    original.state.players[0].shown[pos] = tmp_sh
+    original.state.players[0].created[pos] = tmp_cr
+    original.state.players[0].spells[pos] = tmp_sp
+    original.state.players[0].boosts[pos] = tmp_bo
+    let a = pcf_to_hand(mut original.state, PCF_MAT_A, 0)
+    let b = pcf_to_hand(mut original.state, PCF_MAT_A, 2)
+    let idx = original.state.players[0].cards - 1
+    pcf_mark_private_copy(mut original.state, 0, idx, [PCF_MAT_A])
+    let copied = original.clone()
+    pcf_fuse_entities(mut original.state, 0, f, [a])
+    pcf_fuse_entities(mut copied.state, 0, f, [b])
+    assert pcf_view_json(original.clone(), 1, 10) == pcf_view_json(copied.clone(), 1, 10)
+    let mat_bs: Vec<u64> = []
+    for _ in 0..40 { mat_bs.push(PCF_MAT_B) }
+    let belief = pcf_belief_pool(3, mat_bs)
+    let x = pcf_determinize_ok(original, 1, belief, 7)
+    let y = pcf_determinize_ok(copied, 1, belief, 7)
+    let vx = project_live(x.clone(), 0, 10).me
+    let vy = project_live(y.clone(), 0, 10).me
+    assert std.slice.eq(vx.hand, vy.hand)
+    assert pcf_fusions_json(vx.fusions) == pcf_fusions_json(vy.fusions)
+    for j in 0..40 { assert x.decks[j] == y.decks[j] }
+}
+
+test "fusion_visibility::copied_treasure_is_redrawn_only_from_compatible_candidates" {
+    let g = pcf_env()
+    let f = pcf_to_hand(mut g.state, 10324110, 2)
+    let m = pcf_to_hand(mut g.state, 90021310, 7)
+    let slot = g.state.players[0].cards - 1
+    pcf_mark_private_copy(mut g.state, 0, slot, [PCF_MAMMOTH, 90021310])
+    pcf_fuse_entities(mut g.state, 0, f, [m])
+    let belief = pcf_belief_class3_pool()
+    for seed in 0..16 {
+        let sample = pcf_determinize_ok(g.clone(), 1, belief, seed)
+        assert pcf_seat_materials(sample.state, 0)[0] == 90021310
+        assert project_live(sample, 1, 18).opp.fusions[0].materials[0].card is .None
+    }
+}
+
+test "fusion_visibility::artifact_samples_have_to_reproduce_every_visible_form" {
+    let alpha: u64 = 90073110
+    let beta: u64 = 90073120
+    let gamma: u64 = 90073130
+    let omega: u64 = 90074110
+    let intos: [u64; 7] = [PCF_ATTACK_ARTIFACT, PCF_ATTACK_ARTIFACT, 90072120, alpha, alpha, alpha, alpha]
+    let results: [u64; 7] = [alpha, beta, gamma, alpha, omega, alpha, omega]
+    let firsts: [u64; 7] = [0, 0, 0, beta, gamma, 0, 0]
+    let counts: [u64; 7] = [1, 2, 1, 1, 1, 2, 2]
+    let belief = pcf_belief_class3_pool()
+    for ci in 0..7 {
+        let into = intos[ci]
+        let result = results[ci]
+        let first = firsts[ci]
+        let count = counts[ci]
+        let g = pcf_env()
+        let f = pcf_to_hand(mut g.state, into, 7)
+        let mats: Vec<u32> = []
+        if first != 0 { mats.push(pcf_to_hand(mut g.state, first, 7)) }
+        for j in 0..count {
+            let id: u64 = 0
+            let domain: Vec<u64> = []
+            if into == alpha {
+                id = if result == omega && first == 0 && j == 1 { gamma } else { beta }
+                domain.push(beta)
+                domain.push(gamma)
+            } else {
+                id = if result == gamma { 90071150 } else { 90071130 }
+                domain.push(90071130)
+                domain.push(90071150)
+            }
+            mats.push(pcf_to_hand(mut g.state, id, 7))
+            let slot = g.state.players[0].cards - 1
+            pcf_mark_private_copy(mut g.state, 0, slot, domain)
+        }
+        pcf_fuse_entities(mut g.state, 0, f, mats)
+        let has_res = for i in 0..g.state.players[0].cards {
+            if (g.state.players[0].hand[i] >> 32) == result { break true }
+        } else { false }
+        assert has_res
+        let spec_json = pcf_view_json(g.clone(), 1, 5)
+        let rebuilt = pcf_reload(g.clone(), 1, 5)
+        let into_tok = token(into).to_u16()
+        let rule = FUSIONS[BOOK[into_tok.to_u64()].fusion.to_u64()]
+        for seed in 0..32 {
+            for side_case in 0..2 {
+                let src = if side_case == 0 { g.clone() } else { rebuilt.clone() }
+                let seat: u64 = if side_case == 0 { 1 } else { 0 }
+                let w = pcf_determinize_ok(src, seat, belief, seed)
+                let owner = 1 - seat
+                let fslot: u64 = 9
+                for i in 0..w.state.players[owner].cards {
+                    if (w.state.players[owner].hand[i] >> 32) == result && w.state.players[owner].held[i].fusion != 0 {
+                        fslot = i
+                        break
+                    }
+                }
+                assert fslot < 9
+                let head = w.state.players[owner].held[fslot].fusion
+                let tr = fusion_result(w.state, head, into_tok, rule)
+                let got_id = if tr.card != 0 { BOOK[tr.card.to_u64()].packed >> 32 } else { into }
+                assert got_id == result
+                assert pcf_view_json(w, seat, 5) == spec_json
+            }
+        }
+    }
+}
+
+test "fusion_visibility::last_hidden_copy_used_in_a_fusion_keeps_the_same_distribution_on_reload" {
+    let g = pcf_env()
+    g.state.players[0].cards = 0
+    g.state.players[0].hand_watch = 0
+    let pair: [u64; 2] = [PCF_ATTACK_ARTIFACT, 90071130]
+    for id in pair {
+        let obj = summon_via(mut g.state, 0, definition(id).packed, 0, true, 1)
+        let j = locate(g.state, obj)
+        assert j < 5
+        mark_dead(mut g.state, 0, j, 4)
+        finish_damage(mut g.state)
+        drive(mut g.state)
+    }
+    let ep = entrypoint(10572310, TR_PLAY)
+    assert ep != 0 && PROGRAM[ep + 1].kind == OP_COPY_DESTROYED_FOLLOWERS_TO_HAND
+    submit(mut g.state, Frame { id: 10572310, seat: 0, trigger: TR_PLAY, pc: (ep + 1).to_u16() })
+    drive(mut g.state)
+    let f_eid: u32 = 0
+    let m_eid: u32 = 0
+    for i in 0..g.state.players[0].cards {
+        let cid = g.state.players[0].hand[i] >> 32
+        if cid == PCF_ATTACK_ARTIFACT { f_eid = g.state.players[0].held[i].entity }
+        if cid == 90071130 { m_eid = g.state.players[0].held[i].entity }
+    }
+    assert f_eid != 0 && m_eid != 0
+    pcf_fuse_entities(mut g.state, 0, f_eid, [m_eid])
+    let own = pcf_reload(g.clone(), 0, 11)
+    let spec = project_live(g.clone(), 1, 18)
+    let opp = pcf_reload(g.clone(), 1, 18)
+    assert spec.opp.fusions.len() == 1
+    assert spec.opp.fusions[0].materials[0].copy_candidates is .Some(cands) && cands.len() == 1 && cands[0] == 90071130
+    let belief = pcf_belief_class3_pool()
+    for seed in 0..12 {
+        let a = pcf_determinize_ok(g.clone(), 1, belief, seed)
+        let b = pcf_determinize_ok(opp.clone(), 0, belief, seed)
+        assert a.state.random.below(2147483647) == b.state.random.below(2147483647)
+    }
+    assert pcf_fusions_json(project_live(own, 1, 18).opp.fusions) == pcf_fusions_json(spec.opp.fusions)
+}
+
+test "fusion_visibility::spending_a_whole_batch_still_uses_each_copied_name_only_once" {
+    let g = pcf_env()
+    g.state.players[0].cards = 0
+    g.state.players[0].hand_watch = 0
+    let f = pcf_to_hand(mut g.state, PCF_ATTACK_ARTIFACT, 7)
+    let pair: [u64; 2] = [90071130, 90071140]
+    for id in pair {
+        let obj = summon_via(mut g.state, 0, definition(id).packed, 0, true, 1)
+        let j = locate(g.state, obj)
+        assert j < 5
+        mark_dead(mut g.state, 0, j, 4)
+        finish_damage(mut g.state)
+        drive(mut g.state)
+    }
+    let ep = entrypoint(10572310, TR_PLAY)
+    assert ep != 0 && PROGRAM[ep + 1].kind == OP_COPY_DESTROYED_FOLLOWERS_TO_HAND
+    submit(mut g.state, Frame { id: 10572310, seat: 0, trigger: TR_PLAY, pc: (ep + 1).to_u16() })
+    drive(mut g.state)
+    let ids: Vec<u32> = []
+    for i in 1..g.state.players[0].cards { ids.push(g.state.players[0].held[i].entity) }
+    assert ids.len() == 2
+    pcf_fuse_entities(mut g.state, 0, f, ids)
+    let spec = project_live(g.clone(), 1, 33)
+    assert spec.opp.fusions.len() == 1 && spec.opp.fusions[0].materials.len() == 2
+    for m in spec.opp.fusions[0].materials {
+        assert m.card is .None
+        assert m.copy_group is .Some(1)
+    }
+    let rebuilt = pcf_reload(g.clone(), 1, 33)
+    let belief = pcf_belief_class3_pool()
+    for seed in 0..32 {
+        let prev: Vec<u64> = []
+        for k in 0..2 {
+            let src = if k == 0 { g.clone() } else { rebuilt.clone() }
+            let seat: u64 = if k == 0 { 1 } else { 0 }
+            let sample = pcf_determinize_ok(src, seat, belief, seed)
+            let mats = pcf_seat_materials(sample.state, 1 - seat)
+            if k == 0 { prev = mats.clone() }
+            else { assert std.slice.eq(prev, mats) }
+            mats.sort()
+            assert mats.len() == 2 && mats[0] == 90071130 && mats[1] == 90071140
+        }
+    }
+    let invalid = spec
+    invalid.opp.fusions[0].materials[1].copy_candidates = .Some([90071130])
+    assert build_live(invalid) is .None
+}
+
+test "fusion_visibility::artifact_fusion_after_reload_counts_only_materials_from_the_current_form" {
+    let e = pcf_env()
+    let a = pcf_to_hand(mut e.state, PCF_FUTURE_CORE, 7)
+    let mats: [u64; 3] = [PCF_PAST_CORE, PCF_FUTURE_CORE, 90073120]
+    for mat in mats {
+        let id = pcf_to_hand(mut e.state, mat, 7)
+        pcf_fuse_entities(mut e.state, 0, a, [id])
+    }
+    let g = pcf_reload(e, 0, 11)
+    let alpha: u32 = 0
+    for i in 0..g.state.players[0].cards {
+        if (g.state.players[0].hand[i] >> 32) == 90073110 {
+            alpha = g.state.players[0].held[i].entity
+            break
+        }
+    }
+    assert alpha != 0
+    assert set_scenario_order(mut g.state, g.state.first.to_i64(), g.state.active().to_i64(), g.state.turn.to_i64() + 2)
+    let gamma = pcf_to_hand(mut g.state, 90073130, 7)
+    pcf_fuse_entities(mut g.state, 0, alpha, [gamma])
+    let has_omega = for i in 0..g.state.players[0].cards {
+        if (g.state.players[0].hand[i] >> 32) == 90074110 { break true }
+    } else { false }
+    assert has_omega
+}
+
+test "fusion_visibility::fusion_names_the_fuser_but_hides_sacrifices" {
+    let e = pcf_env()
+    let f = pcf_to_hand(mut e.state, PCF_FUSER, 0)
+    let a = pcf_to_hand(mut e.state, PCF_MAT_A, 0)
+    let b = pcf_to_hand(mut e.state, PCF_MAT_B, 0)
+    pcf_fuse_entities(mut e.state, 0, f, [a, b])
+    let fslot = pcf_find_hand(e.state, 0, f)
+    assert fslot < 9 && (e.state.players[0].shown[fslot]!=0)
+    assert pcf_seat_materials(e.state, 0).len() == 2
+    assert pcf_revealed_count(e.state, 0, PCF_FUSER) == 1
+    assert pcf_revealed_count(e.state, 0, PCF_MAT_A) == 0
+    assert pcf_revealed_count(e.state, 0, PCF_MAT_B) == 0
+    let belief = pcf_belief_class3_pool()
+    let leaked: u64 = 0
+    for seed in 5..35 {
+        let w = pcf_determinize_ok(e.clone(), 1, belief, seed)
+        let wf = pcf_find_hand(w.state, 0, f)
+        assert wf < 9 && (w.state.players[0].hand[wf] >> 32) == PCF_FUSER
+        let mats = pcf_seat_materials(w.state, 0)
+        assert mats.len() == 2
+        if mats[0] == PCF_MAT_A && mats[1] == PCF_MAT_B { leaked += 1 }
+    }
+    assert leaked < 3
+}
+
+test "fusion_visibility::artifact_fusion_shows_result_and_materials" {
+    let e = pcf_env()
+    let f = pcf_to_hand(mut e.state, PCF_FUTURE_CORE, 7)
+    let m = pcf_to_hand(mut e.state, PCF_PAST_CORE, 7)
+    pcf_fuse_entities(mut e.state, 0, f, [m])
+    let fslot = pcf_find_hand(e.state, 0, f)
+    assert fslot < 9 && (e.state.players[0].hand[fslot] >> 32) == PCF_ATTACK_ARTIFACT
+    assert (e.state.players[0].shown[fslot]!=0)
+    let belief = pcf_belief_class3_pool()
+    for seed in 9..19 {
+        let w = pcf_determinize_ok(e.clone(), 1, belief, seed)
+        let wf = pcf_find_hand(w.state, 0, f)
+        assert wf < 9 && (w.state.players[0].hand[wf] >> 32) == PCF_ATTACK_ARTIFACT
+        assert pcf_seat_materials(w.state, 0)[0] == PCF_PAST_CORE
+    }
+}
+
+test "fusion_visibility::fusion_recorded_event_and_live_roundtrip_alignment" {
+    // 1) Normal fusion: tape event 29 records fuser id, result id, amount=2;
+    //    live view -> build -> view preserves known_hand slot, public_known, fusion_used.
+    let g = pcf_env()
+    g.state.tape.enabled = 1
+    g.state.tape.size = 0
+    let f = pcf_to_hand(mut g.state, PCF_FUSER, 0)
+    let a = pcf_to_hand(mut g.state, PCF_MAT_A, 0)
+    let b = pcf_to_hand(mut g.state, PCF_MAT_B, 0)
+    pcf_fuse_entities(mut g.state, 0, f, [a, b])
+    let found_fused = false
+    let ev_id: u64 = 0
+    let ev_res: u64 = 0
+    let ev_amt: u64 = 0
+    let ti: u64 = 0
+    while ti < g.state.tape.size {
+        let w0 = g.state.tape.words[ti]
+        let w1 = g.state.tape.words[ti + 1]
+        if (w0 & 255) == 29 {
+            found_fused = true
+            ev_id = w1 & 0xffffffff
+            ev_res = w1 >> 32
+            ev_amt = (w0 >> 17) & 65535
+            break
+        }
+        ti += 2
+    }
+    assert found_fused && ev_id == PCF_FUSER && ev_res == PCF_FUSER && ev_amt == 2
+    let fuser_slot = pcf_find_hand(g.state, 0, f)
+    assert fuser_slot > 0 && fuser_slot < 9
+    let view_me = project_live(g.clone(), 0, 7)
+    assert view_me.me.hand_info[fuser_slot].public_known
+    assert view_me.me.hand_info[fuser_slot].fusion_used
+    assert view_me.me.known_hand.len() == 1 && view_me.me.known_hand[0].slot == fuser_slot && view_me.me.known_hand[0].card == PCF_FUSER.to_i64()
+
+    let view_opp = project_live(g.clone(), 1, 7)
+    assert view_opp.opp.hand.len() == 1 && view_opp.opp.hand[0] == PCF_FUSER.to_i64()
+    assert view_opp.opp.known_hand.len() == 1 && view_opp.opp.known_hand[0].slot == fuser_slot && view_opp.opp.known_hand[0].card == PCF_FUSER.to_i64()
+    assert view_opp.opp.hand_hidden == g.state.players[0].cards - 1
+    assert view_opp.opp.revealed.contains(PCF_FUSER.to_i64())
+    assert !view_opp.opp.revealed.contains(PCF_MAT_A.to_i64())
+    assert !view_opp.opp.revealed.contains(PCF_MAT_B.to_i64())
+
+    let rebuilt_opp = pcf_reload(g.clone(), 1, 7)
+    let view_opp_rt = project_live(rebuilt_opp, 0, 7)
+    assert pcf_known_hand_json(view_opp_rt.opp.known_hand) == pcf_known_hand_json(view_opp.opp.known_hand)
+    assert std.slice.eq(view_opp_rt.opp.hand, view_opp.opp.hand)
+    assert view_opp_rt.opp.hand_hidden == view_opp.opp.hand_hidden
+    assert std.slice.eq(view_opp_rt.opp.revealed, view_opp.opp.revealed)
+
+    let known_only = view_opp.clone()
+    known_only.opp.hand = []
+    let .Some(rebuilt_ko) = build_live(known_only) else {
+        assert false
+        return
+    }
+    let view_ko = project_live(rebuilt_ko, 0, 7)
+    assert pcf_known_hand_json(view_ko.opp.known_hand) == pcf_known_hand_json(view_opp.opp.known_hand)
+    assert view_ko.opp.hand.len() == 1 && view_ko.opp.hand[0] == PCF_FUSER.to_i64()
+
+    let rebuilt_me = pcf_reload(g.clone(), 0, 7)
+    let view_me_rt = project_live(rebuilt_me, 0, 7)
+    assert view_me_rt.me.hand_info[fuser_slot].public_known
+    assert view_me_rt.me.hand_info[fuser_slot].fusion_used
+    assert pcf_known_hand_json(view_me_rt.me.known_hand) == pcf_known_hand_json(view_me.me.known_hand)
+
+    // 2) Artifact transform fusion: card_fused carries both before & after ids,
+    //    and fusion_used is reset to false on the transformed artifact.
+    let g2 = pcf_env()
+    g2.state.tape.enabled = 1
+    g2.state.tape.size = 0
+    let fc = pcf_to_hand(mut g2.state, PCF_FUTURE_CORE, 7)
+    let mc = pcf_to_hand(mut g2.state, PCF_PAST_CORE, 7)
+    pcf_fuse_entities(mut g2.state, 0, fc, [mc])
+    let tf_found = false
+    let tf_id: u64 = 0
+    let tf_res: u64 = 0
+    let tf_amt: u64 = 0
+    let t2: u64 = 0
+    while t2 < g2.state.tape.size {
+        let w0 = g2.state.tape.words[t2]
+        let w1 = g2.state.tape.words[t2 + 1]
+        if (w0 & 255) == 29 {
+            tf_found = true
+            tf_id = w1 & 0xffffffff
+            tf_res = w1 >> 32
+            tf_amt = (w0 >> 17) & 65535
+            break
+        }
+        t2 += 2
+    }
+    assert tf_found && tf_id == PCF_FUTURE_CORE && tf_res == PCF_ATTACK_ARTIFACT && tf_amt == 1
+    let tf_slot = pcf_find_hand(g2.state, 0, fc)
+    let tf_me = project_live(g2.clone(), 0, 9)
+    assert tf_me.me.hand_info[tf_slot].public_known
+    assert !tf_me.me.hand_info[tf_slot].fusion_used
+    let tf_opp = project_live(g2, 1, 9)
+    assert tf_opp.opp.known_hand.len() == 1 && tf_opp.opp.known_hand[0].slot == tf_slot && tf_opp.opp.known_hand[0].card == PCF_ATTACK_ARTIFACT.to_i64()
+}
+
+test "fusion_visibility::artifact_stage2_and_stage3_fusion_cost_no_double_count" {
+    let alpha: u64 = 90073110
+    let beta: u64 = 90073120
+    let gamma: u64 = 90073130
+    let omega: u64 = 90074110
+    let g = pcf_env()
+    let f = pcf_to_hand(mut g.state, PCF_FUTURE_CORE, 7)
+    let m1 = pcf_to_hand(mut g.state, PCF_PAST_CORE, 7)
+    pcf_fuse_entities(mut g.state, 0, f, [m1])
+    assert (g.state.players[0].hand[pcf_find_hand(g.state, 0, f)] >> 32) == PCF_ATTACK_ARTIFACT
+    let m2 = pcf_to_hand(mut g.state, PCF_FUTURE_CORE, 7)
+    let m3 = pcf_to_hand(mut g.state, PCF_PAST_CORE, 7)
+    pcf_fuse_entities(mut g.state, 0, f, [m2, m3])
+    assert (g.state.players[0].hand[pcf_find_hand(g.state, 0, f)] >> 32) == beta
+
+    let g3 = pcf_env()
+    let a = pcf_to_hand(mut g3.state, PCF_FUTURE_CORE, 7)
+    let s1 = pcf_to_hand(mut g3.state, PCF_PAST_CORE, 7)
+    pcf_fuse_entities(mut g3.state, 0, a, [s1])
+    let s2 = pcf_to_hand(mut g3.state, PCF_FUTURE_CORE, 7)
+    pcf_fuse_entities(mut g3.state, 0, a, [s2])
+    assert (g3.state.players[0].hand[pcf_find_hand(g3.state, 0, a)] >> 32) == alpha
+    let b_id = pcf_to_hand(mut g3.state, beta, 7)
+    pcf_fuse_entities(mut g3.state, 0, a, [b_id])
+    assert (g3.state.players[0].hand[pcf_find_hand(g3.state, 0, a)] >> 32) == alpha
+    assert set_scenario_order(mut g3.state, g3.state.first.to_i64(), g3.state.active().to_i64(), g3.state.turn.to_i64() + 2)
+    let g_id = pcf_to_hand(mut g3.state, gamma, 7)
+    pcf_fuse_entities(mut g3.state, 0, a, [g_id])
+    assert (g3.state.players[0].hand[pcf_find_hand(g3.state, 0, a)] >> 32) == omega
+}
+
+test "fusion_visibility::catapult_amulet_can_activate_without_hand_target" {
+    let catapult: u64 = 10271210
+    let g = pcf_env()
+    g.state.players[0].cards = 0
+    g.state.players[0].hand_watch = 0
+    let _ = pcf_to_hand(mut g.state, PCF_FUTURE_CORE, 7)
+    let aid = enter_card(mut g.state, 0, definition(catapult).packed, 0, false, false, 0)
+    g.state.players[0].mana = 5
+    let slot = locate(g.state, aid)
+    assert slot == 0
+    assert can_activate(g.state, 0, slot)
+    assert g.state.step(40 + slot)
+    assert locate(g.state, aid) == 5
+}
+
+test "fusion_visibility::self_destruct_amulets_can_activate_on_empty_board_and_evolve_triggers_stat_gain" {
+    let phosphor: u64 = 10112210
+    let ancient_fairy: u64 = 10812110
+    let fairy_token: u64 = 90011110
+    let g = pcf_env()
+    g.state.players[0].count = 0
+    g.state.players[0].listeners = 0
+    g.state.players[0].mana = 5
+    let aid = enter_card(mut g.state, 0, definition(phosphor).packed, 0, false, false, 0)
+    let aslot = locate(g.state, aid)
+    assert aslot == 0 && can_activate(g.state, 0, aslot)
+    assert g.state.step(40 + aslot)
+    assert locate(g.state, aid) == 5
+
+    let uid = enter_card(mut g.state, 0, definition(ancient_fairy).packed, 0, false, false, 0)
+    let uslot = locate(g.state, uid)
+    assert uslot == 0
+    g.state.players[0].turns = 5
+    g.state.players[0].ep = 2
+    g.state.players[0].evolved = 0
+    assert g.state.step(40 + uslot)
+    let has_fairy = for i in 0..g.state.players[0].count {
+        if g.state.players[0].board[i].id == fairy_token { break true }
+    } else { false }
+    assert has_fairy
+}
+
+// =========================================================================
+// SUITE 2: copy_candidates (23 tests)
+// =========================================================================
+
+test "copy_candidates::a_known_buff_and_a_later_discount_stack_even_after_the_original_is_played" {
+    let e = pcf_cc_base(10802310, [PCF_KNIGHT])
+    pcf_strengthen(mut e.state, 0, false)
+    assert e.state.step(1)
+    let s0 = pcf_sig(e.state, 0, 0)
+    assert s0.0 == 0 && s0.1 == 4 && s0.2 == 3 && s0.3 && s0.4 == 3
+    assert e.state.step(0)
+    assert e.state.step(1)
+    let rebuilt = pcf_reload(e.clone(), 1, 8)
+    for k in 0..2 {
+        let env = if k == 0 { e.clone() } else { rebuilt.clone() }
+        let seat: u64 = if k == 0 { 1 } else { 0 }
+        let w = env.clone()
+        for seed in 1..=4 {
+            w = pcf_sample_empty(w, seat, seed)
+            let sw = pcf_sig(w.state, 1 - seat, 0)
+            assert sw.0 == 0 && sw.1 == 4 && sw.2 == 3 && sw.3 && sw.4 == 3
+            assert pcf_view_json(w.clone(), seat, 1) == pcf_view_json(env.clone(), seat, 1)
+        }
+    }
+}
+
+test "copy_candidates::two_equal_names_keep_distinct_stats_and_a_leftmost_copy_follows_the_sample" {
+    let e = pcf_cc_base(PCF_MONKEY, [PCF_KNIGHT, PCF_KNIGHT])
+    pcf_strengthen(mut e.state, 0, false)
+    let has_a = false
+    let has_b = false
+    let a = e.clone()
+    let b = e.clone()
+    for seed in 0..16 {
+        let x = e.clone()
+        seed_mt_in_place(mut x.state.random, seed)
+        assert x.state.step(1)
+        pcf_leftmost(mut x.state)
+        let s = pcf_sig(x.state, 0, 0)
+        if s.0 == 1 && s.1 == 4 && s.2 == 3 && s.3 && s.4 == 3 {
+            has_a = true
+            a = x
+        } else if s.0 == 2 && s.1 == 2 && s.2 == 2 && !s.3 && s.4 == 0 {
+            has_b = true
+            b = x
+        } else {
+            assert false
+        }
+    }
+    assert has_a && has_b
+    assert pcf_view_json(a.clone(), 1, 3) == pcf_view_json(b.clone(), 1, 3)
+    assert public_key(a.state, 1) == public_key(b.state, 1)
+    let saw_a = false
+    let saw_b = false
+    let copy = pcf_reload(a.clone(), 1, 8)
+    for seed in 0..32 {
+        let wa = pcf_sample_empty(a.clone(), 1, seed)
+        let wb = pcf_sample_empty(b.clone(), 1, seed)
+        let wc = pcf_sample_empty(copy.clone(), 0, seed)
+        let exp = pcf_sig(wa.state, 0, 0)
+        for slot in 0..2 {
+            let sa = pcf_sig(wa.state, 0, slot)
+            let sb = pcf_sig(wb.state, 0, slot)
+            let sc = pcf_sig(wc.state, 1, slot)
+            assert sa.0 == exp.0 && sa.1 == exp.1 && sa.2 == exp.2 && sa.3 == exp.3 && sa.4 == exp.4
+            assert sb.0 == exp.0 && sb.1 == exp.1 && sb.2 == exp.2 && sb.3 == exp.3 && sb.4 == exp.4
+            assert sc.0 == exp.0 && sc.1 == exp.1 && sc.2 == exp.2 && sc.3 == exp.3 && sc.4 == exp.4
+        }
+        if exp.0 == 1 && exp.1 == 4 && exp.2 == 3 && exp.3 && exp.4 == 3 { saw_a = true }
+        else if exp.0 == 2 && exp.1 == 2 && exp.2 == 2 && !exp.3 && exp.4 == 0 { saw_b = true }
+        else { assert false }
+    }
+    assert saw_a && saw_b
+}
+
+test "copy_candidates::a_temporary_candidate_change_expires_without_reverting_its_permanent_keyword" {
+    let e = pcf_cc_base(PCF_MONKEY, [PCF_KNIGHT])
+    pcf_strengthen(mut e.state, 0, true)
+    assert e.state.step(1)
+    let rebuilt = pcf_reload(e.clone(), 1, 8)
+    for k in 0..2 {
+        let env = if k == 0 { e.clone() } else { rebuilt.clone() }
+        let seat: u64 = if k == 0 { 1 } else { 0 }
+        let w = pcf_sample_empty(env, seat, 7)
+        let s1 = pcf_sig(w.state, 1 - seat, 0)
+        assert s1.0 == 1 && s1.1 == 4 && s1.2 == 3 && s1.3 && s1.4 == 3
+        if w.state.active() == seat { assert w.state.step(0) }
+        assert w.state.active() == 1 - seat
+        assert w.state.step(0)
+        let s2 = pcf_sig(w.state, 1 - seat, 0)
+        assert s2.0 == 2 && s2.1 == 2 && s2.2 == 2 && s2.3 && s2.4 == 3
+        let next = pcf_sample_empty(w, seat, 71)
+        let s3 = pcf_sig(next.state, 1 - seat, 0)
+        assert s3.0 == 2 && s3.1 == 2 && s3.2 == 2 && s3.3 && s3.4 == 3
+    }
+}
+
+test "copy_candidates::inherited_spellboost_is_applied_once_before_later_opportunities" {
+    let e = pcf_cc_base(PCF_MONKEY, [PCF_BOOST])
+    pcf_boost(mut e.state, 1, 2)
+    assert e.state.step(1)
+    pcf_boost(mut e.state, 0, 3)
+    let base_atk = ((definition(PCF_BOOST).packed >> 14) & 127).to_i64()
+    assert e.state.players[0].spells[0] == 5
+    assert pcf_hand_atk(e.state.players[0], 0) == base_atk + 5
+    let exp_atk = pcf_hand_atk(e.state.players[0], 0)
+    let exp_hp = pcf_hand_hp(e.state.players[0], 0)
+    let rebuilt = pcf_reload(e.clone(), 1, 8)
+    for k in 0..2 {
+        let seat: u64 = if k == 0 { 1 } else { 0 }
+        let w = if k == 0 { e.clone() } else { rebuilt.clone() }
+        for seed in 0..3 {
+            w = pcf_sample_empty(w, seat, seed)
+            assert w.state.players[1 - seat].spells[0] == 5
+            assert pcf_hand_atk(w.state.players[1 - seat], 0) == exp_atk
+            assert pcf_hand_hp(w.state.players[1 - seat], 0) == exp_hp
+        }
+    }
+}
+
+test "copy_candidates::a_private_boost_transform_advances_each_candidate_without_disclosing_the_hit" {
+    let has_a = false
+    let has_b = false
+    let a = empty_lane()
+    let b = empty_lane()
+    for seed in 0..16 {
+        let e = pcf_cc_base(PCF_MONKEY, [10133310, PCF_KNIGHT])
+        e.state.players[1].spells[0] = 4
+        pcf_strengthen(mut e.state, 0, false)
+        seed_mt_in_place(mut e.state.random, seed)
+        assert e.state.step(1)
+        pcf_boost(mut e.state, 0, 3)
+        pcf_boost(mut e.state, 0, 2)
+        let cid = e.state.players[0].hand[0] >> 32
+        assert e.state.players[0].spells[0] == 0
+        assert pcf_hand_cost(e.state.players[0], 0) == (definition(cid).packed & 127).to_i64()
+        assert pcf_hand_ub0(e.state.players[0], 0) == 0
+        let v = project_live(e.clone(), 0, 1)
+        assert v.me.copy_constraints.len() == 1
+        assert v.me.copy_constraints[0].exact_enemy_copy
+        assert v.me.copy_constraints[0].candidate_runtime.is_empty()
+        assert v.me.copy_constraints[0].candidates.is_empty()
+        assert pcf_view_json(e.clone(), 0, 1) == pcf_view_json(pcf_reload(e.clone(), 0, 8), 0, 1)
+        if cid == 90033310 {
+            has_a = true
+            a = e
+        } else if cid == PCF_KNIGHT {
+            has_b = true
+            b = e
+        } else {
+            assert false
+        }
+    }
+    assert has_a && has_b
+    assert pcf_view_json(a.clone(), 1, 1) == pcf_view_json(b.clone(), 1, 1)
+    assert public_key(a.state, 1) == public_key(b.state, 1)
+    let copy = pcf_reload(a.clone(), 1, 8)
+    let saw_a = false
+    let saw_b = false
+    for seed in 0..32 {
+        let w = pcf_sample_empty(a.clone(), 1, seed)
+        let id = w.state.players[0].hand[0] >> 32
+        let wb = pcf_sample_empty(b.clone(), 1, seed)
+        let wc = pcf_sample_empty(copy.clone(), 0, seed)
+        for k in 0..3 {
+            let x = if k == 0 { w.clone() } else if k == 1 { wb.clone() } else { wc.clone() }
+            let pi: u64 = if k == 2 { 1 } else { 0 }
+            assert (x.state.players[pi].hand[0] >> 32) == id
+            assert x.state.players[pi].spells[0] == 0
+            assert pcf_hand_ub0(x.state.players[pi], 0) == 0
+            assert pcf_hand_cost(x.state.players[pi], 0) == (definition(id).packed & 127).to_i64()
+            assert x.state.players[pi].held[0].atk == 0 && x.state.players[pi].held[0].hp == 0
+        }
+        if id == 90033310 { saw_a = true }
+        else if id == PCF_KNIGHT { saw_b = true }
+        else { assert false }
+    }
+    assert saw_a && saw_b
+}
+
+test "copy_candidates::the_recipient_cannot_tell_whether_an_uncopied_spell_would_have_transformed" {
+    let x = pcf_cc_base(PCF_MONKEY, [PCF_KNIGHT, 10133310])
+    x.state.players[1].spells[1] = 4
+    seed_mt_in_place(mut x.state.random, 1)
+    assert x.state.step(1)
+    assert (x.state.players[0].hand[0] >> 32) == PCF_KNIGHT
+    pcf_boost(mut x.state, 0, 2)
+
+    let y = pcf_cc_base(PCF_MONKEY, [PCF_KNIGHT, 10133310])
+    y.state.players[1].spells[1] = 0
+    seed_mt_in_place(mut y.state.random, 1)
+    assert y.state.step(1)
+    assert (y.state.players[0].hand[0] >> 32) == PCF_KNIGHT
+    pcf_boost(mut y.state, 0, 2)
+
+    assert pcf_view_json(x.clone(), 0, 1) == pcf_view_json(y.clone(), 0, 1)
+    assert public_key(x.state, 0) == public_key(y.state, 0)
+    for seed in 0..8 {
+        let a = pcf_sample_empty(x.clone(), 0, seed)
+        let b = pcf_sample_empty(y.clone(), 0, seed)
+        assert pcf_view_json(a.clone(), 1, 1) == pcf_view_json(b.clone(), 1, 1)
+        assert pcf_view_json(pcf_sample_empty(a, 1, seed), 0, 1) == pcf_view_json(pcf_sample_empty(b, 1, seed), 0, 1)
+    }
+}
+
+test "copy_candidates::random_deck_copies_take_modifiers_without_replacement_or_private_order" {
+    let a = pcf_loflad(false)
+    let b = pcf_loflad(true)
+    let s0 = pcf_sig(a.state, 0, 0)
+    let s1 = pcf_sig(a.state, 0, 1)
+    let is_mod_0 = s0.0 == 1 && s0.1 == 4 && s0.2 == 3 && !s0.3 && s0.4 == 0
+    let is_pln_0 = s0.0 == 2 && s0.1 == 2 && s0.2 == 2 && !s0.3 && s0.4 == 0
+    let is_mod_1 = s1.0 == 1 && s1.1 == 4 && s1.2 == 3 && !s1.3 && s1.4 == 0
+    let is_pln_1 = s1.0 == 2 && s1.1 == 2 && s1.2 == 2 && !s1.3 && s1.4 == 0
+    assert (is_mod_0 && is_pln_1) || (is_pln_0 && is_mod_1)
+    assert pcf_view_json(a.clone(), 1, 1) == pcf_view_json(b.clone(), 1, 1)
+    assert public_key(a.state, 1) == public_key(b.state, 1)
+    let copy = pcf_reload(a.clone(), 1, 8)
+    let saw_mp = false
+    let saw_pm = false
+    for seed in 0..32 {
+        let wa = pcf_sample_empty(a.clone(), 1, seed)
+        let wb = pcf_sample_empty(b.clone(), 1, seed)
+        let wc = pcf_sample_empty(copy.clone(), 0, seed)
+        let pa0 = pcf_sig(wa.state, 0, 0)
+        let pa1 = pcf_sig(wa.state, 0, 1)
+        let pb0 = pcf_sig(wb.state, 0, 0)
+        let pb1 = pcf_sig(wb.state, 0, 1)
+        let pc0 = pcf_sig(wc.state, 1, 0)
+        let pc1 = pcf_sig(wc.state, 1, 1)
+        assert pa0.0 == pb0.0 && pa0.1 == pb0.1 && pa0.2 == pb0.2 && pa0.3 == pb0.3 && pa0.4 == pb0.4
+        assert pa1.0 == pb1.0 && pa1.1 == pb1.1 && pa1.2 == pb1.2 && pa1.3 == pb1.3 && pa1.4 == pb1.4
+        assert pa0.0 == pc0.0 && pa0.1 == pc0.1 && pa0.2 == pc0.2 && pa0.3 == pc0.3 && pa0.4 == pc0.4
+        assert pa1.0 == pc1.0 && pa1.1 == pc1.1 && pa1.2 == pc1.2 && pa1.3 == pc1.3 && pa1.4 == pc1.4
+        let m0 = pa0.0 == 1 && pa0.1 == 4 && pa0.2 == 3 && !pa0.3 && pa0.4 == 0
+        let p0 = pa0.0 == 2 && pa0.1 == 2 && pa0.2 == 2 && !pa0.3 && pa0.4 == 0
+        let m1 = pa1.0 == 1 && pa1.1 == 4 && pa1.2 == 3 && !pa1.3 && pa1.4 == 0
+        let p1 = pa1.0 == 2 && pa1.1 == 2 && pa1.2 == 2 && !pa1.3 && pa1.4 == 0
+        if m0 && p1 { saw_mp = true }
+        else if p0 && m1 { saw_pm = true }
+        else { assert false }
+    }
+    assert saw_mp && saw_pm
+}
+
+test "copy_candidates::paying_for_one_of_two_modified_copies_leaves_the_other" {
+    for slot in 0..2 {
+        let e = pcf_loflad(false)
+        let rem = pcf_sig(e.state, 0, 1 - slot)
+        e.state.players[0].mana = 2
+        assert e.state.step(1 + slot)
+        let cur = pcf_sig(e.state, 0, 0)
+        assert cur.0 == rem.0 && cur.1 == rem.1 && cur.2 == rem.2 && cur.3 == rem.3 && cur.4 == rem.4
+        assert e.state.players[0].history.reveals == 0
+        let rebuilt = pcf_reload(e.clone(), 1, 8)
+        for seed in 0..8 {
+            let s1 = pcf_sig(pcf_sample_empty(e.clone(), 1, seed).state, 0, 0)
+            let s2 = pcf_sig(pcf_sample_empty(rebuilt.clone(), 0, seed).state, 1, 0)
+            assert s1.0 == rem.0 && s1.1 == rem.1 && s1.2 == rem.2 && s1.3 == rem.3 && s1.4 == rem.4
+            assert s2.0 == rem.0 && s2.1 == rem.1 && s2.2 == rem.2 && s2.3 == rem.3 && s2.4 == rem.4
+        }
+    }
+}
+
+test "copy_candidates::discarding_one_name_does_not_reveal_which_price_survived" {
+    let x = pcf_loflad(false)
+    let y = x.clone()
+    pcf_discard_slot(mut x.state, 0)
+    pcf_discard_slot(mut y.state, 1)
+    let sx = pcf_sig(x.state, 0, 0)
+    let sy = pcf_sig(y.state, 0, 0)
+    assert sx.0 != sy.0 || sx.1 != sy.1
+    assert pcf_view_json(x.clone(), 1, 1) == pcf_view_json(y.clone(), 1, 1)
+    assert public_key(x.state, 1) == public_key(y.state, 1)
+    let copy = pcf_reload(x.clone(), 1, 8)
+    let saw_mod = false
+    let saw_pln = false
+    for seed in 0..32 {
+        let rx = pcf_sig(pcf_sample_empty(x.clone(), 1, seed).state, 0, 0)
+        let ry = pcf_sig(pcf_sample_empty(y.clone(), 1, seed).state, 0, 0)
+        let rc = pcf_sig(pcf_sample_empty(copy.clone(), 0, seed).state, 1, 0)
+        assert rx.0 == ry.0 && rx.1 == ry.1 && rx.2 == ry.2 && rx.3 == ry.3 && rx.4 == ry.4
+        assert rx.0 == rc.0 && rx.1 == rc.1 && rx.2 == rc.2 && rx.3 == rc.3 && rx.4 == rc.4
+        if rx.0 == 1 && rx.1 == 4 && rx.2 == 3 && !rx.3 && rx.4 == 0 { saw_mod = true }
+        else if rx.0 == 2 && rx.1 == 2 && rx.2 == 2 && !rx.3 && rx.4 == 0 { saw_pln = true }
+        else { assert false }
+    }
+    assert saw_mod && saw_pln
+}
+
+test "copy_candidates::a_later_known_price_cannot_reuse_the_same_card_for_a_discard" {
+    let e = pcf_draw_group(false, 2)
+    let slot: u64 = 9
+    for i in 0..e.state.players[0].cards {
+        if pcf_hand_cost(e.state.players[0], i) == 2 {
+            slot = i
+            break
+        }
+    }
+    assert slot < 9
+    pcf_discard_slot(mut e.state, slot)
+    let remaining: u64 = 9
+    for i in 0..e.state.players[0].cards {
+        if pcf_hand_cost(e.state.players[0], i) == 1 {
+            remaining = i
+            break
+        }
+    }
+    assert remaining < 9
+    e.state.players[0].mana = 2
+    assert e.state.step(1 + remaining)
+    let s0 = pcf_sig(e.state, 0, 0)
+    assert s0.0 == 2 && s0.1 == 2 && s0.2 == 2 && !s0.3 && s0.4 == 0
+    let bad = project_live(e.clone(), 1, 5)
+    assert bad.opp.copy_constraints.len() == 1
+    assert bad.opp.copy_constraints[0].candidate_exits.len() == 2
+    let dup_exits: Vec<Vec<u64>> = [[2], [2]]
+    bad.opp.copy_constraints[0].candidate_exits = dup_exits
+    assert build_live(bad) is .None
+    let oob_exits: Vec<Vec<u64>> = [[2, 5]]
+    bad.opp.copy_constraints[0].candidate_exits = oob_exits
+    assert build_live(bad) is .None
+    assert project_live(e.clone(), 0, 5).me.copy_constraints[0].candidate_exits.is_empty()
+    let rebuilt = pcf_reload(e.clone(), 1, 8)
+    for k in 0..2 {
+        let w = if k == 0 { e.clone() } else { rebuilt.clone() }
+        let seat: u64 = if k == 0 { 1 } else { 0 }
+        for seed in 0..32 {
+            let sw = pcf_sig(pcf_sample_empty(w.clone(), seat, seed).state, 1 - seat, 0)
+            assert sw.0 == 2 && sw.1 == 2 && sw.2 == 2 && !sw.3 && sw.4 == 0
+        }
+    }
+}
+
+test "copy_candidates::a_hidden_surcharge_does_not_identify_the_played_candidate" {
+    let e = pcf_loflad(false)
+    let cheap: u64 = 9
+    for i in 0..e.state.players[0].cards {
+        if pcf_hand_cost(e.state.players[0], i) == 1 {
+            cheap = i
+            break
+        }
+    }
+    assert cheap < 9
+    let ep = entrypoint(10333310, TR_PLAY)
+    assert ep != 0 && PROGRAM[ep].kind == OP_CHANGE_COST
+    submit(mut e.state, Frame { id: 10333310, seat: 0, trigger: TR_PLAY, pc: ep.to_u16() })
+    drive(mut e.state)
+    assert e.state.step(45 + cheap)
+    for i in 0..e.state.players[0].cards { assert pcf_hand_cost(e.state.players[0], i) == 2 }
+    e.state.players[0].mana = 2
+    assert e.state.step(1 + cheap)
+    let rebuilt = pcf_reload(e.clone(), 1, 8)
+    for k in 0..2 {
+        let w = if k == 0 { e.clone() } else { rebuilt.clone() }
+        let seat: u64 = if k == 0 { 1 } else { 0 }
+        let saw2 = false
+        let saw4 = false
+        for seed in 0..32 {
+            let atk = pcf_sig(pcf_sample_empty(w.clone(), seat, seed).state, 1 - seat, 0).1
+            if atk == 2 { saw2 = true }
+            else if atk == 4 { saw4 = true }
+            else { assert false }
+        }
+        assert saw2 && saw4
+    }
+}
+
+test "copy_candidates::a_follower_only_surcharge_applies_to_each_possible_copy" {
+    let e = pcf_cc_base(PCF_MONKEY, [PCF_KNIGHT, 10133310])
+    pcf_strengthen(mut e.state, 0, false)
+    let ep = entrypoint(90034310, TR_PLAY)
+    assert ep != 0 && PROGRAM[ep].kind == OP_CHANGE_COST
+    let has_x = false
+    let has_y = false
+    let x = empty_lane()
+    let y = empty_lane()
+    for seed in 0..16 {
+        let cur = e.clone()
+        seed_mt_in_place(mut cur.state.random, seed)
+        assert cur.state.step(1)
+        submit(mut cur.state, Frame { id: 90034310, seat: 0, trigger: TR_PLAY, pc: ep.to_u16() })
+        drive(mut cur.state)
+        let cid = cur.state.players[0].hand[0] >> 32
+        if cid == PCF_KNIGHT {
+            has_x = true
+            x = cur
+        } else if cid == 10133310 {
+            has_y = true
+            y = cur
+        } else {
+            assert false
+        }
+    }
+    assert has_x && has_y
+    assert pcf_view_json(x.clone(), 1, 1) == pcf_view_json(y.clone(), 1, 1)
+    assert pcf_sig(x.state, 0, 0).0 == 2
+    assert pcf_hand_cost(y.state.players[0], 0) == (definition(10133310).packed & 127).to_i64()
+    let rebuilt_x = pcf_reload(x.clone(), 1, 8)
+    for seed in 0..24 {
+        for k in 0..3 {
+            let w = if k == 0 { x.clone() } else if k == 1 { y.clone() } else { rebuilt_x.clone() }
+            let seat: u64 = if k == 2 { 0 } else { 1 }
+            let g = pcf_sample_empty(w, seat, seed)
+            let cid = g.state.players[1 - seat].hand[0] >> 32
+            let exp_cost = if cid == PCF_KNIGHT { pcf_hand_cost(x.state.players[0], 0) } else { pcf_hand_cost(y.state.players[0], 0) }
+            assert pcf_hand_cost(g.state.players[1 - seat], 0) == exp_cost
+        }
+    }
+}
+
+test "copy_candidates::the_source_owners_follower_buff_is_a_known_opportunity_even_if_the_actual_copy_was_a_spell" {
+    let e = pcf_cc_base(PCF_MONKEY, [PCF_KNIGHT, 10133310])
+    let ep = entrypoint(10474110, TR_FANFARE)
+    assert ep != 0
+    let op_pc = ep + 1
+    assert PROGRAM[op_pc].target == T_ALL_ENEMY_HAND && PROGRAM[op_pc].more == 0
+    let has_x = false
+    let has_y = false
+    let x = empty_lane()
+    let y = empty_lane()
+    for seed in 0..16 {
+        let cur = e.clone()
+        seed_mt_in_place(mut cur.state.random, seed)
+        assert cur.state.step(1)
+        submit(mut cur.state, Frame { id: 10474110, seat: 1, trigger: TR_FANFARE, pc: op_pc.to_u16() })
+        drive(mut cur.state)
+        let cid = cur.state.players[0].hand[0] >> 32
+        if cid == PCF_KNIGHT {
+            has_x = true
+            x = cur
+        } else if cid == 10133310 {
+            has_y = true
+            y = cur
+        } else {
+            assert false
+        }
+    }
+    assert has_x && has_y
+    assert pcf_view_json(x.clone(), 1, 1) == pcf_view_json(y.clone(), 1, 1)
+    assert pcf_sig(x.state, 0, 0).1 == 3
+    let rebuilt_y = pcf_reload(y.clone(), 1, 8)
+    let saw_follower = false
+    for seed in 0..24 {
+        for k in 0..3 {
+            let w = if k == 0 { x.clone() } else if k == 1 { y.clone() } else { rebuilt_y.clone() }
+            let seat: u64 = if k == 2 { 0 } else { 1 }
+            let g = pcf_sample_empty(w, seat, seed)
+            let p: view Player = g.state.players[1 - seat]
+            let cid = p.hand[0] >> 32
+            if cid == PCF_KNIGHT {
+                saw_follower = true
+                assert pcf_hand_atk(p, 0) == 3
+            } else {
+                assert cid == 10133310
+                assert p.held[0].atk == 0 && p.held[0].hp == 0
+            }
+        }
+    }
+    assert saw_follower
+}
+
+test "copy_candidates::a_deck_copy_with_a_private_hand_target_keeps_its_boosts_without_revealing_its_position" {
+    let a = pcf_invaded(0)
+    let b = pcf_invaded(1)
+    let knights: Vec<u64> = []
+    for _ in 0..40 { knights.push(PCF_KNIGHT) }
+    let belief = pcf_belief_pool(7, knights)
+    let base_atk = ((definition(PCF_BOOST).packed >> 14) & 127).to_i64()
+    let counts: [u64; 2] = [2, 5]
+    for count in counts {
+        if count == 5 {
+            pcf_boost(mut a.state, 0, 3)
+            pcf_boost(mut b.state, 0, 3)
+        }
+        assert pcf_view_json(a.clone(), 1, 1) == pcf_view_json(b.clone(), 1, 1)
+        assert public_key(a.state, 1) == public_key(b.state, 1)
+        let copy = pcf_reload(a.clone(), 1, 8)
+        let saw0 = false
+        let saw1 = false
+        for seed in 0..32 {
+            for k in 0..3 {
+                let w = if k == 0 { a.clone() } else if k == 1 { b.clone() } else { copy.clone() }
+                let seat: u64 = if k == 2 { 0 } else { 1 }
+                let env = pcf_determinize_ok(w, seat, belief, seed)
+                let p: view Player = env.state.players[1 - seat]
+                let slot: u64 = 9
+                for i in 0..p.cards {
+                    if (p.hand[i] >> 32) == PCF_BOOST {
+                        slot = i
+                        break
+                    }
+                }
+                assert slot < 2
+                if slot == 0 { saw0 = true } else { saw1 = true }
+                assert p.spells[slot].to_u64() == count
+                assert pcf_hand_atk(p, slot) == base_atk + count.to_i64()
+                assert (p.hand[1 - slot] >> 32) == PCF_KNIGHT
+            }
+        }
+        assert saw0 && saw1
+    }
+}
+
+test "copy_candidates::copied_hand_discount_uses_the_same_health_before_an_end_heal" {
+    let e = pcf_cc_base(PCF_MONKEY, [10954120])
+    assert e.state.step(1)
+    let _ = summon_via(mut e.state, 0, definition(10153110).packed, 0, true, 2)
+    drive(mut e.state)
+    e.state.players[0].hp = 11
+    assert e.state.step(0)
+    assert e.state.players[0].hp == 13
+    pcf_check_possible_cost(e, 1, 10954120, 7)
+}
+
+test "copy_candidates::the_copied_killing_blow_receives_the_owners_end_discount" {
+    let ids: [u64; 5] = [90014320, 10954120, 10954120, 10913310, 10913310]
+    let hps: [u64; 5] = [20, 12, 13, 19, 19]
+    let combos: [u64; 5] = [0, 0, 0, 2, 1]
+    let amts: [i64; 5] = [1, 1, 0, 1, 0]
+    for ci in 0..5 {
+        let id = ids[ci]
+        let e = pcf_cc_base(PCF_MONKEY, [id])
+        e.state.players[0].played = combos[ci]
+        e.state.players[0].hp = hps[ci]
+        assert e.state.step(1)
+        assert e.state.step(0)
+        let exp = (definition(id).packed & 127).to_i64() - amts[ci]
+        pcf_check_possible_cost(e, 1, id, exp)
+    }
+}
+
+test "copy_candidates::a_copied_hand_listener_observes_the_next_card_but_not_the_earlier_play" {
+    let e = pcf_cc_base(PCF_MONKEY, [10914120])
+    let idx = e.state.players[0].cards
+    e.state.entities += 1
+    e.state.players[0].hand[idx] = definition(10001120).packed
+    e.state.players[0].held[idx] = CardState { entity: e.state.entities.to_u32(), origin: 2 }
+    e.state.players[0].shown[idx] = 1
+    e.state.players[0].created[idx] = 1
+    e.state.players[0].cards += 1
+    assert e.state.step(1)
+    assert pcf_hand_cost(e.state.players[0], 1) == 9
+    assert e.state.step(1)
+    assert project_live(e.clone(), 1, 1).opp.copy_constraints.len() == 1
+    pcf_check_possible_cost(e.clone(), 1, 10914120, 8)
+    assert e.state.step(0)
+    pcf_check_possible_cost(e, 1, 10914120, 9)
+}
+
+test "copy_candidates::a_copied_opponent_super_evolution_listener_grants_storm_in_a_sample" {
+    let e = pcf_cc_base(PCF_MONKEY, [10303110])
+    assert e.state.step(1)
+    assert e.state.step(0)
+    let unit = summon_via(mut e.state, 1, definition(PCF_KNIGHT).packed, 0, true, 2)
+    drive(mut e.state)
+    let uslot = locate(e.state, unit)
+    assert uslot < 5
+    e.state.players[1].sep = 1
+    assert e.state.step(106 + uslot)
+    pcf_check_possible_storm(e, 1)
+}
+
+test "copy_candidates::the_copied_flowers_discount_applies_to_each_kind_of_evolution_once" {
+    for paid in 0..2 {
+        for sup in 0..2 {
+            let e = pcf_cc_base(PCF_MONKEY, [10612310])
+            assert e.state.step(1)
+            pcf_check_possible_cost(e.clone(), 1, 10612310, 5)
+            let unit = summon_via(mut e.state, 0, definition(PCF_KNIGHT).packed, 0, true, 2)
+            drive(mut e.state)
+            let uslot = locate(e.state, unit)
+            assert uslot == 1
+            if paid == 1 {
+                e.state.players[0].sep = 1
+                e.state.players[0].ep = 1
+                let offset: u64 = if sup == 1 { 106 } else { 40 }
+                assert e.state.step(offset + uslot)
+            } else {
+                advance_follower(mut e.state, 0, uslot, sup == 1, false)
+                schedule_events(mut e.state)
+                drive(mut e.state)
+            }
+            pcf_check_possible_cost(e, 1, 10612310, 4)
+        }
+    }
+}
+
+test "copy_candidates::a_set_cost_on_super_evolution_overrides_the_copies_earlier_discount" {
+    let e = pcf_cc_base(10802310, [10212120])
+    pcf_strengthen(mut e.state, 0, false)
+    assert e.state.step(1)
+    assert pcf_hand_cost(e.state.players[0], 0) == 0
+    let unit = summon_via(mut e.state, 0, definition(PCF_KNIGHT).packed, 0, true, 2)
+    drive(mut e.state)
+    let uslot = locate(e.state, unit)
+    assert uslot == 0
+    e.state.players[0].sep = 1
+    assert e.state.step(106 + uslot)
+    pcf_check_possible_cost(e, 1, 10212120, 1)
+}
+
+test "copy_candidates::an_evidence_amulet_swaps_only_the_detective_candidate_and_does_not_reveal_it" {
+    let spec = LiveSpec {
+        seed: 0,
+        turn: .Some(15),
+        first: 0,
+        me: LiveSide {
+            class_id: 2,
+            pp: 8,
+            max_pp: 8,
+            turns_started: 8,
+            hand: [PCF_MONKEY.to_i64()],
+            board: [LiveBoard { kind: "amulet", card: 90001210 }],
+            deck: [PCF_KNIGHT.to_i64(), PCF_KNIGHT.to_i64()],
+        },
+        opp: LiveSide {
+            class_id: 2,
+            turns_started: 7,
+            hand: [11024110, PCF_KNIGHT.to_i64()],
+            deck_count: 8,
+        },
+    }
+    let .Some(base) = build_live(spec) else {
+        assert false
+        return
+    }
+    let has_x = false
+    let has_y = false
+    let x = empty_lane()
+    let y = empty_lane()
+    for seed in 0..16 {
+        let e = base.clone()
+        seed_mt_in_place(mut e.state.random, seed)
+        assert e.state.step(1)
+        assert e.state.step(40)
+        let cid = e.state.players[0].hand[0] >> 32
+        if cid == PCF_KNIGHT {
+            has_x = true
+            x = e
+        } else if cid == 11024110 {
+            has_y = true
+            y = e
+        } else {
+            assert false
+        }
+    }
+    assert has_x && has_y
+    assert pcf_view_json(x.clone(), 1, 4) == pcf_view_json(y.clone(), 1, 4)
+    assert public_key(x.state, 1) == public_key(y.state, 1)
+    let sy = pcf_sig(y.state, 0, 0)
+    assert sy.1 == 7 && sy.2 == 5
+    let sx = pcf_sig(x.state, 0, 0)
+    let rebuilt_x = pcf_reload(x.clone(), 1, 8)
+    let saw = false
+    for seed in 0..32 {
+        let a = pcf_sample_empty(x.clone(), 1, seed)
+        let id = a.state.players[0].hand[0] >> 32
+        if id == 11024110 { saw = true }
+        let exp = if id == 11024110 { sy } else { sx }
+        let sa = pcf_sig(a.state, 0, 0)
+        let sb = pcf_sig(pcf_sample_empty(y.clone(), 1, seed).state, 0, 0)
+        let sc = pcf_sig(pcf_sample_empty(rebuilt_x.clone(), 0, seed).state, 1, 0)
+        assert sa.0 == exp.0 && sa.1 == exp.1 && sa.2 == exp.2 && sa.3 == exp.3 && sa.4 == exp.4
+        assert sb.0 == exp.0 && sb.1 == exp.1 && sb.2 == exp.2 && sb.3 == exp.3 && sb.4 == exp.4
+        assert sc.0 == exp.0 && sc.1 == exp.1 && sc.2 == exp.2 && sc.3 == exp.3 && sc.4 == exp.4
+    }
+    assert saw
+}
+
+test "copy_candidates::every_public_hand_listener_can_be_reconstructed_from_a_forced_copy" {
+    let hits: Vec<u64> = []
+    let sources: [u64; 4] = [PCF_MONKEY, 10631110, 10002120, 90001210]
+    for bi in 1..BOOK.len() {
+        let info = BOOK[bi]
+        let cid = info.packed >> 32
+        let ridx = info.reactions.to_u64()
+        while ridx != 0 {
+            let rule = REACTIONS[ridx]
+            if rule.zone == ZONE_HAND && rule.event != EV_CARD_DRAWN && rule.event != EV_CARD_FUSED && rule.event != EV_SPELLBOOSTED {
+                let hit = false
+                let e = pcf_cc_base(PCF_MONKEY, [cid])
+                assert e.state.step(1)
+                e.state.players[0].played = 3
+                e.state.players[0].hp = 12
+                let before = pcf_face(e.state, 0, 0)
+                for src in sources {
+                    let player: u64 = if rule.owner == WHO_OPPONENT_EVENT { 1 } else { 0 }
+                    let x = e.clone()
+                    let ev = captured(x.state, rule.event, player, object(REF_BOARD, player, 10005), src)
+                    if rule.event == EV_TURN_ENDED {
+                        ev.amount = x.state.players[player].hp.to_u16()
+                        ev.other = x.state.entities.to_u32()
+                    }
+                    enqueue_listeners(mut x.state, ev)
+                    drive(mut x.state)
+                    let got = pcf_face(x.state, 0, 0)
+                    if got.0 != before.0 || got.1 != before.1 || got.2 != before.2 || got.3 != before.3 || got.4 != before.4 || got.5 != before.5 {
+                        hit = true
+                    }
+                    pcf_check_possible_face(x, 1, got)
+                }
+                assert hit
+                if !hits.contains(cid) { hits.push(cid) }
+            }
+            if rule.more == 0 { break }
+            ridx += 1
+        }
+    }
+    assert hits.len() >= 23
+}
+
+test "copy_candidates::a_known_grant_and_an_unplaced_copy_leave_the_same_possible_names_in_either_order" {
+    let a = pcf_with_grant(10914120, 0)
+    let b = pcf_with_grant(10914120, 1)
+    assert pcf_view_json(a.clone(), 1, 8) == pcf_view_json(b.clone(), 1, 8)
+    assert public_key(a.state, 1) == public_key(b.state, 1)
+    assert project_live(a.clone(), 1, 8).opp.copy_constraints.len() == 1
+    let saw_plain = false
+    let saw_other = false
+    for seed in 0..32 {
+        let x = pcf_sample_empty(a.clone(), 1, seed)
+        let name = x.state.players[0].hand[0] >> 32
+        if name == 10001120 { saw_plain = true }
+        else if name == 10914120 { saw_other = true }
+        else { assert false }
+        assert name == (pcf_sample_empty(b.clone(), 1, seed).state.players[0].hand[0] >> 32)
+        if name == 10914120 {
+            assert pcf_hand_cost(x.state.players[0], 0) == 8
+        }
+    }
+    assert saw_plain && saw_other
+    let c = pcf_with_grant(10303110, 0)
+    assert pcf_view_json(a.clone(), 0, 8) == pcf_view_json(c.clone(), 0, 8)
+    assert public_key(a.state, 0) == public_key(c.state, 0)
+    assert pcf_view_json(pcf_sample_empty(a, 0, 21), 1, 5) == pcf_view_json(pcf_sample_empty(c, 0, 21), 1, 5)
+}
+
+// =========================================================================
+// SUITE 3: fusion_inference (8 tests)
+// =========================================================================
+
+test "fusion_inference::fusing_one_of_two_public_spells_cannot_identify_the_sacrifice" {
+    let subjects: [u64; 2] = [PCF_FUSER, PCF_SEPH]
+    for subject in subjects {
+        let a = pcf_fi_position([subject, PCF_TRUTH, PCF_MISSILE], [1, 2])
+        let b = a.clone()
+        pcf_fuse_slots(mut a.state, 0, [1])
+        pcf_fuse_slots(mut b.state, 0, [2])
+        assert !std.slice.eq(project_live(a.clone(), 0, 0).me.hand, project_live(b.clone(), 0, 0).me.hand)
+        pcf_fi_compare(a.clone(), b)
+        let saw_truth = false
+        let saw_missile = false
+        for seed in 0..64 {
+            let w = pcf_fi_sampled(a.clone(), 1, seed)
+            let p: view Player = w.state.players[0]
+            let material = pcf_seat_materials(w.state, 0)[0]
+            let other: u64 = 0
+            for i in 0..p.cards {
+                let cid = p.hand[i] >> 32
+                if cid != subject {
+                    other = cid
+                    break
+                }
+            }
+            let names: Vec<u64> = [other, material]
+            names.sort()
+            assert names[0] == PCF_TRUTH && names[1] == PCF_MISSILE
+            if material == PCF_TRUTH { saw_truth = true }
+            if material == PCF_MISSILE { saw_missile = true }
+        }
+        assert saw_truth && saw_missile
+    }
+}
+
+test "fusion_inference::public_generators_leave_lower_bounds_on_both_spell_counts" {
+    let base = pcf_fi_position([10931310, 10833110, PCF_SEPH], [])
+    for _ in 0..2 { assert base.state.step(1) }
+    let opp_h = project_live(base.clone(), 1, 0).opp.hand
+    assert opp_h.len() == 5 && opp_h[0] == PCF_TRUTH.to_i64() && opp_h[1] == PCF_TRUTH.to_i64() &&
+        opp_h[2] == PCF_TRUTH.to_i64() && opp_h[3] == PCF_MISSILE.to_i64() && opp_h[4] == PCF_MISSILE.to_i64()
+    let a = base.clone()
+    let b = base
+    pcf_fuse_slots(mut a.state, 0, [1])
+    pcf_fuse_slots(mut b.state, 0, [5])
+    pcf_fi_compare(a.clone(), b)
+    let known = project_live(a.clone(), 1, 0).opp.hand
+    known.sort()
+    let exp_known: [i64; 4] = [PCF_TRUTH.to_i64(), PCF_TRUTH.to_i64(), PCF_SEPH.to_i64(), PCF_MISSILE.to_i64()]
+    assert std.slice.eq(known, exp_known)
+    let exp_whole: [u64; 6] = [PCF_TRUTH, PCF_TRUTH, PCF_TRUTH, PCF_SEPH, PCF_MISSILE, PCF_MISSILE]
+    for seed in 0..48 {
+        let w = pcf_fi_sampled(a.clone(), 1, seed)
+        let whole: Vec<u64> = []
+        for i in 0..w.state.players[0].cards { whole.push(w.state.players[0].hand[i] >> 32) }
+        for cid in pcf_seat_materials(w.state, 0) { whole.push(cid) }
+        whole.sort()
+        assert std.slice.eq(whole, exp_whole)
+    }
+}
+
+test "fusion_inference::spending_a_public_or_unidentified_card_does_not_locate_the_fuser" {
+    let a = pcf_fi_position([PCF_TRUTH, PCF_FUSER, PCF_FILLER], [0])
+    let b = a.clone()
+    pcf_fuse_slots(mut a.state, 1, [0])
+    pcf_fuse_slots(mut b.state, 1, [2])
+    pcf_fi_compare(a.clone(), b)
+    let saw_truth = false
+    let saw_other = false
+    for seed in 0..64 {
+        let w = pcf_fi_sampled(a.clone(), 1, seed)
+        let p: view Player = w.state.players[0]
+        let material = pcf_seat_materials(w.state, 0)[0]
+        let hand_truth: u64 = 0
+        for i in 0..p.cards { if (p.hand[i] >> 32) == PCF_TRUTH { hand_truth += 1 } }
+        assert hand_truth + bit_if(material == PCF_TRUTH, 1) == 1
+        if material == PCF_TRUTH { saw_truth = true } else { saw_other = true }
+    }
+    assert saw_truth && saw_other
+}
+
+test "fusion_inference::a_visible_subject_is_not_a_hand_position" {
+    let a = pcf_fi_position([PCF_FILLER, PCF_FUSER, PCF_FILLER], [])
+    let b = a.clone()
+    pcf_fuse_slots(mut a.state, 1, [0])
+    pcf_fuse_slots(mut b.state, 1, [2])
+    pcf_fi_compare(a.clone(), b)
+    let saw0 = false
+    let saw1 = false
+    for seed in 0..64 {
+        let w = pcf_fi_sampled(a.clone(), 1, seed)
+        let pos: u64 = 9
+        for i in 0..w.state.players[0].cards {
+            if (w.state.players[0].hand[i] >> 32) == PCF_FUSER {
+                pos = i
+                break
+            }
+        }
+        assert pos < 2
+        if pos == 0 { saw0 = true } else { saw1 = true }
+    }
+    assert saw0 && saw1
+}
+
+test "fusion_inference::every_fusion_preserves_the_union_of_shown_cards_across_material_choices" {
+    let subjects: Vec<u64> = []
+    for i in 1..BOOK.len() {
+        if BOOK[i].fusion != 0 { subjects.push(BOOK[i].packed >> 32) }
+    }
+    subjects.sort()
+    assert subjects.len() >= 13
+    for subject in subjects {
+        let subj_tok = token(subject).to_u16()
+        let form = FUSIONS[BOOK[subj_tok.to_u64()].fusion.to_u64()]
+        let candidates: Vec<u64> = []
+        for i in 1..BOOK.len() {
+            if match_entry(form.filter, BOOK[i].packed) {
+                candidates.push(BOOK[i].packed >> 32)
+            }
+        }
+        candidates.sort()
+        let first = candidates[0]
+        let last = candidates[candidates.len() - 1]
+        let original = pcf_fi_position([subject, first, last, first], [0, 1, 2, 3])
+        let expected: Vec<u64> = [first, last, first]
+        expected.sort()
+        let seen_lens: Vec<u64> = []
+        let seen_res: Vec<u64> = []
+        let seen_pub: Vec<str> = []
+        let choice_sets: Vec<Vec<u64>> = [[1], [2], [3], [1, 2], [2, 1], [3, 1], [1, 3]]
+        for choices in choice_sets {
+            let e = original.clone()
+            pcf_fuse_slots(mut e.state, 0, choices)
+            let result = e.state.players[0].hand[0] >> 32
+            let public_json = pcf_view_json(e.clone(), 1, 0)
+            let matched = false
+            for k in 0..seen_lens.len() {
+                if seen_lens[k] == choices.len() && seen_res[k] == result {
+                    assert public_json == seen_pub[k]
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                seen_lens.push(choices.len())
+                seen_res.push(result)
+                seen_pub.push(public_json.clone())
+            }
+            let rebuilt = pcf_reload(e, 1, 0)
+            for seed in 0..8 {
+                let w = pcf_fi_sampled(rebuilt.clone(), 0, seed)
+                let p: view Player = w.state.players[1]
+                let actual: Vec<u64> = []
+                let fhead: u16 = 0
+                for i in 0..p.cards {
+                    if p.held[i].fusion == 0 { actual.push(p.hand[i] >> 32) }
+                    else { fhead = p.held[i].fusion }
+                }
+                let used = pcf_seat_materials(w.state, 1)
+                for cid in used { actual.push(cid) }
+                actual.sort()
+                assert std.slice.eq(actual, expected)
+                let tr = fusion_result(w.state, fhead, subj_tok, form)
+                let got_res = if tr.card != 0 { BOOK[tr.card.to_u64()].packed >> 32 } else { subject }
+                assert got_res == result
+                assert pcf_view_json(w, 0, 0) == public_json
+            }
+        }
+    }
+}
+
+test "fusion_inference::a_second_sacrifice_must_not_reuse_a_previously_consumed_token" {
+    let a = pcf_fi_position([PCF_FUSER, PCF_SEPH, PCF_MISSILE, PCF_TRUTH, PCF_FILLER], [0, 1, 2, 3, 4])
+    let b = a.clone()
+    pcf_fuse_slots(mut a.state, 0, [2])
+    pcf_fuse_slots(mut b.state, 0, [3])
+    pcf_fuse_slots(mut a.state, 1, [2])
+    pcf_fuse_slots(mut b.state, 1, [2])
+    pcf_fi_compare(a.clone(), b)
+    let expected: Vec<u64> = [PCF_FUSER, PCF_SEPH, PCF_MISSILE, PCF_TRUTH, PCF_FILLER]
+    expected.sort()
+    for seed in 0..16 {
+        let world = pcf_fi_sampled(a.clone(), 1, seed)
+        let all: Vec<u64> = []
+        for i in 0..world.state.players[0].cards { all.push(world.state.players[0].hand[i] >> 32) }
+        for cid in pcf_seat_materials(world.state, 0) { all.push(cid) }
+        all.sort()
+        assert std.slice.eq(all, expected)
+    }
+}
+
+test "fusion_inference::the_known_and_drawn_versions_of_the_same_unfused_subject_are_indistinguishable" {
+    let a = pcf_fi_position([11074110, 90001210, 11074110], [0, 1])
+    let b = a.clone()
+    pcf_fuse_slots(mut a.state, 0, [1])
+    pcf_fuse_slots(mut b.state, 2, [1])
+    pcf_fi_compare(a, b)
+}
+
+test "fusion_inference::a_non_eligible_public_follower_cannot_become_an_amulet_material" {
+    let a = pcf_fi_position([11072310, 90001210, PCF_FILLER, 10001210], [1, 2, 3])
+    let b = a.clone()
+    pcf_fuse_slots(mut a.state, 0, [1])
+    pcf_fuse_slots(mut b.state, 0, [3])
+    pcf_fi_compare(a.clone(), b)
+    let exp_amulets: [u64; 2] = [10001210, 90001210]
+    for seed in 0..32 {
+        let w = pcf_fi_sampled(a.clone(), 1, seed)
+        let p: view Player = w.state.players[0]
+        let has_known_filler = for i in 0..p.cards {
+            if (p.hand[i] >> 32) == PCF_FILLER && (p.shown[i]!=0) { break true }
+        } else { false }
+        assert has_known_filler
+        let amulets: Vec<u64> = []
+        for i in 0..p.cards {
+            let cid = p.hand[i] >> 32
+            if definition(cid).category == CARD_AMULET { amulets.push(cid) }
+        }
+        for cid in pcf_seat_materials(w.state, 0) { amulets.push(cid) }
+        amulets.sort()
+        assert std.slice.eq(amulets, exp_amulets)
+    }
+}

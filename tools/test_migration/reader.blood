@@ -1,0 +1,617 @@
+namespace swb
+
+// Each scenario contains unsigned little-endian words in the schema below.
+// Only load_position() installs state. The expected values following each
+// command are read-only assertions, including when a choice pauses a turn.
+priv struct PortProbe {
+    words:Vec<u64>
+    at:u64=0
+    failed:u64=0
+    got:u64=0
+    wanted:u64=0
+}
+
+priv fn PortProbe.get(mut cur:PortProbe) ->u64 {
+    let n=cur.words[cur.at]
+    cur.at+=1
+    n
+}
+
+priv fn PortProbe.match_word(mut cur:PortProbe,n:u64) {
+    let expected=cur.get()
+    if cur.failed==0 && n!=expected {
+        cur.failed=cur.at
+        cur.got=n
+        cur.wanted=expected
+    }
+}
+
+priv fn port_seed(mut r:PortProbe) ->Mt {
+    let code=r.get()
+    let mt=Mt {}
+    if code==0 {
+        for j in 0..624 { mt.words[j]=r.get().to_u32() }
+    } else {
+        mt=SeedTable.new().seed(r.get())
+        for _ in 1..code {
+            mt.cursor=624
+            mt.next()
+        }
+    }
+    mt.cursor=r.get()
+    mt
+}
+
+priv fn port_card(id:u64,low:u64) ->u64 {
+    let info=definition(id)
+    assert info.packed>>32==id
+    ((info.packed>>21)<<21) | low
+}
+
+priv fn port_crystal(id:u64) ->u8 {
+    let k=definition(id).modes.to_u64()
+    while k!=0 {
+        if FORMS[k].kind==MODE_CRYSTALLIZE { return byte(k) }
+        if FORMS[k].more==0 { break }
+        k+=1
+    }
+    0
+}
+
+// Resolve grants by their structure, never by a compiler-specific pc.
+priv fn port_grant(code:u64) ->u16 {
+    if code==0 { return 0 }
+    for j in 1..PROGRAM.len() {
+        let g=PROGRAM[j]
+        if g.body==0 || (g.kind!=OP_GRANT_LAST_WORDS && g.kind!=OP_GRANT_TURN_END_ABILITY) { continue }
+        let op=PROGRAM[g.body.to_u64()]
+        if code==1 && op.kind==OP_DRAW && op.target==T_OWN_LEADER && op.amount==1 && op.more==0 { return g.body }
+        if code==2 && op.kind==OP_DAMAGE_LEADER && op.target==T_ENEMY_LEADER && op.amount==2 && op.more==0 { return g.body }
+        if code==3 && op.kind==OP_DAMAGE_LEADER && op.target==T_OWN_LEADER && op.amount==1 && op.more!=0 {
+            let next=PROGRAM[g.body.to_u64()+1]
+            if next.kind==OP_DAMAGE_UNIT && next.target==T_SELF && next.amount==2 { return g.body }
+        }
+    }
+    assert false
+    0
+}
+
+priv fn port_hand(mut p:Player,mut r:PortProbe,turn:u64) {
+    p.cards=r.get()
+    for j in 0..p.cards {
+        let id=r.get()
+        let h=CardState {entity:r.get().to_u32()}
+        let word=port_card(id,r.get())
+        let info=definition(id)
+        let flags=r.get()
+        p.created[j]=(flags&1)!=0
+        p.shown[j]=(flags&2)!=0
+        h.flags=byte(flags>>2)
+        p.spells[j]=byte(r.get())
+        p.boosts[j]=byte(r.get())
+        h.gauge=byte(r.get())
+        h.fused_at=byte(r.get())
+        h.ability=r.get().to_u16()
+        let removed=r.get()
+        h.last=port_grant(r.get())
+        h.reset_at=byte(r.get())
+        h.baseline=(r.get().to_i64()-255).to_i16()
+        h.progress=r.get().to_u16()
+        if r.get()!=0 { h.activated=byte(turn) }
+        let delta=if (info.traits&PASS_SPELLBOOST_COST_REDUCTION)!=0 { p.spells[j].to_i64() } else { 0 }
+        h.cost=((word&127).to_i64()-(info.packed&127).to_i64()+delta).to_i16()
+        h.atk=(((word>>14)&127).to_i64()-((info.packed>>14)&127).to_i64()).to_i16()
+        h.hp=(((word>>7)&127).to_i64()-((info.packed>>7)&127).to_i64()).to_i16()
+        p.held[j]=h
+        p.hand[j]=word
+        if hand_listener(id) { p.hand_watch+=1 }
+        assert removed==0
+    }
+}
+
+priv fn port_board(mut p:Player,mut r:PortProbe,turn:u64) {
+    p.count=r.get()
+    p.history.auxiliary=p.count
+    for j in 0..p.count {
+        let id=r.get()
+        let u=Unit {id,serial:(j+1).to_u32(),entity:r.get().to_u32(),listens:byte(definition(id).reactions.to_u64())}
+        u.generated=r.get()!=0
+        let a=Permanent {amulet:r.get()!=0}
+        if u.listens!=0 { p.listeners+=1 }
+        if a.amulet {
+            u.remaining=0
+            a.countdown=byte(r.get())
+            a.earth=byte(r.get())
+            a.clues=byte(r.get())
+            u.entered=byte(r.get())
+            a.used_at=byte(r.get())
+            if r.get()!=0 { a.crystal=port_crystal(id) }
+        } else {
+            u.attack=r.get()
+            u.hp=r.get()
+            u.max_hp=r.get()
+            u.capacity=byte(r.get())
+            u.remaining=byte(r.get())
+            u.spent=u.remaining==0
+            let flags=r.get()
+            u.ready=(flags&1)!=0
+            u.rush=(flags&2)!=0
+            if (flags&4)!=0 { u.entered=byte(turn) }
+            u.evolved=(flags&8)!=0
+            u.super=(flags&16)!=0
+            a.immune=(flags&64)!=0
+            a.no_last=(flags&128)!=0
+            a.silenced=(flags&256)!=0
+            u.super_at=byte(r.get())
+            u.kw=r.get()
+            u.given=r.get().to_u16()
+            a.retired_keywords=r.get().to_u16()
+            let shield=r.get()
+            if shield==0 { u.kw=u.kw&447 }
+            else { u.spare=byte(shield-1)
+                u.kw=u.kw|64 }
+            if (flags&32)==0 { u.kw=u.kw&495 }
+            let destroy=r.get()
+            let banish=r.get()
+            if destroy+banish!=0 {
+                a.leave=if banish!=0 { 1 } else { 2 }
+                a.leave_timing=if (destroy+banish)==1 { WHEN_OWNER_TURN } else { WHEN_OPPONENT_TURN }
+            }
+            a.ban=byte(r.get())
+            a.minus=r.get().to_u16()
+            a.expires_now=r.get().to_u16()
+            a.expires_later=r.get().to_u16()
+            u.given=u.given|a.expires_now|a.expires_later
+            a.buff_now=(r.get().to_i64()-128).to_i16()
+            a.buff_later=(r.get().to_i64()-128).to_i16()
+            a.life_now=(r.get().to_i64()-128).to_i16()
+            a.life_later=(r.get().to_i64()-128).to_i16()
+            a.life_start=(r.get().to_i64()-128).to_i16()
+            a.start_owner=byte(r.get())
+            a.last=port_grant(r.get())
+            a.turn_end=port_grant(r.get())
+            a.turn_timing=byte(r.get())
+            a.random_a=byte(r.get())
+            a.random_b=byte(r.get())
+        }
+        a.progress=r.get().to_u16()
+        if r.get()!=0 { a.activated=byte(turn) }
+        p.board[j]=u
+        p.perm[j]=a
+    }
+}
+
+priv fn port_leaders(mut p:Player,mut r:PortProbe,turn:u64) {
+    let faiths=r.get()
+    p.emblems=r.get()
+    p.nleader=faiths+p.emblems
+    for i in 0..faiths {
+        let id=r.get()
+        let a=LeaderObject {cid:id.to_u32(),faith:definition(id).faith,order:(i+1).to_u16()}
+        a.entity=r.get().to_u32()
+        a.progress=r.get().to_u16()
+        a.bonus=byte(r.get())
+        a.stacks=byte(r.get())
+        if a.stacks!=0 {
+            for j in 1..PROGRAM.len() {
+                let op=PROGRAM[j]
+                if op.kind==OP_GRANT_FAITH_ABILITY && op.faith==a.faith {
+                    a.grant=op.body
+                    a.ability=op.variant
+                    break
+                }
+            }
+        }
+        p.leader[i]=a
+    }
+    for i in faiths..p.nleader {
+        let k=r.get()
+        let a=LeaderObject {cid:r.get().to_u32(),definition:byte(k),order:(i+1).to_u16()}
+        a.entity=r.get().to_u32()
+        a.countdown=byte(r.get())
+        a.before=byte(r.get())
+        a.progress=r.get().to_u16()
+        a.second=r.get().to_u16()
+        let used=r.get()
+        if (used&1)!=0 { a.activated=byte(turn) }
+        if (used&2)!=0 { a.used_second=byte(turn) }
+        a.random_a=byte(r.get())
+        a.random_b=byte(r.get())
+        p.leader[i]=a
+    }
+}
+
+priv fn port_materials(mut g:Battle,mut p:Player,mut r:PortProbe,s:u64) {
+    let n=r.get()
+    for _ in 0..n {
+        let m=Material {token:book_index(r.get()).to_u16(),seat:byte(s)}
+        m.entity=r.get().to_u16()
+        let target=r.get().to_u32()
+        m.parent=book_index(r.get()).to_u16()
+        m.known=r.get()!=0
+        for i in 0..p.cards {
+            if p.held[i].entity==target {
+                m.prev=p.held[i].fusion
+                p.held[i].fusion=(g.materials.size+1).to_u16()
+            }
+        }
+        for i in 0..p.count {
+            if p.board[i].entity==target {
+                m.prev=p.perm[i].fusion
+                p.perm[i].fusion=(g.materials.size+1).to_u16()
+            }
+        }
+        g.materials.rows[g.materials.size]=m
+        g.materials.size+=1
+    }
+}
+
+priv fn port_reference(g:Battle,e:u32) ->u32 {
+    if e==0 { return 0 }
+    for s in 0..2 {
+        let p=g.players[s]
+        for j in 0..p.count {
+            if p.board[j].entity==e { return at_board(g,s,j) }
+        }
+        for j in 0..p.cards {
+            if p.held[j].entity==e { return hand_ref(p,s,j) }
+        }
+        for j in 0..p.nleader {
+            if p.leader[j].entity==e {
+                return object(if p.leader[j].faith==0 { REF_EMBLEM } else { REF_FAITH },s,e)
+            }
+        }
+    }
+    0
+}
+
+// Some Rust setup helpers install a follower, an emblem or a damage batch
+// without settling it. Preserve that queue until the first real command.
+priv fn port_notices(mut g:Battle,mut r:PortProbe) {
+    let count=r.get()
+    for _ in 0..count {
+        let kind=byte(r.get())
+        let s=r.get()
+        let source=port_reference(g,r.get().to_u32())
+        let target=port_reference(g,r.get().to_u32())
+        let amount=r.get()
+        let id=r.get()
+        let stamp=r.get()
+        if id==0 { id=subject_id(g,source) }
+        let ev=captured(g,kind,s,source,id)
+        ev.target=target
+        ev.amount=amount.to_u16()
+        if kind==EV_FOLLOWER_EVOLVED { ev.flags=ev.flags|SIGNAL_EVOLVE }
+        if stamp!=0 { ev.stamp=stamp.to_u16() }
+        deliver(mut g,ev)
+    }
+}
+
+priv fn port_history(mut p:Player,mut r:PortProbe,turn:u64) {
+    let grave=r.get()
+    for _ in 0..grave {
+        let id=r.get()
+        let e=r.get()
+        let cause=r.get()
+        let generated=r.get()!=0
+        bury(mut p.history,id,cause,generated,e.to_u32())
+    }
+    p.used_shadows=p.history.arrivals
+    p.history.dead=r.get()
+    for j in 0..p.history.dead {
+        let id=r.get()
+        let when=r.get()
+        let reason=r.get()
+        p.history.casualties[j&255]=LedgerEntry {token:book_index(id).to_u16(),turn:byte(when),source:byte(reason),kind:CARD_FOLLOWER}
+    }
+    p.history.lost=r.get()
+    for j in 0..p.history.lost {
+        let id=r.get()
+        let when=r.get()
+        let reason=r.get()
+        let mode=if r.get()!=0 { port_crystal(id) } else { 0 }
+        p.history.shrines[j&63]=LedgerEntry {token:book_index(id).to_u16(),turn:byte(when),flags:byte(reason-1),kind:mode,source:byte(r.get())}
+    }
+    let entered=r.get()
+    for _ in 0..entered {
+        let id=r.get()
+        let when=r.get()
+        let play=r.get()!=0
+        entry(mut p.history,id,play,when)
+    }
+    let plays=r.get()
+    for _ in 0..plays {
+        let id=r.get()
+        let cost=r.get()
+        record_play(mut p.history,(id<<32)|cost,turn)
+    }
+    p.history.banished=r.get()
+    for i in 0..p.history.banished {
+        p.history.exile[i&15]=book_index(r.get()).to_u16()
+    }
+    for kind in 1..4 {
+        let n=r.get()
+        for _ in 0..n { record_use(mut p,byte(kind),definition(r.get()).name) }
+        if kind==3 { p.history.activation_count=n }
+    }
+}
+
+priv fn port_load(mut r:PortProbe) ->Battle {
+    let turn=r.get()
+    let first=r.get()
+    let active=r.get()
+    let g=Battle {turn,first,players:[Player {},Player {}],deck:[0;80],entities:r.get(),seeded:true}
+    g.alternate_start=g.active()!=active
+    g.random=port_seed(mut r)
+    g.tape.enabled=true
+    for s in 0..2 {
+        let p=Player {}
+        p.class_id=r.get()
+        p.hp=r.get()
+        p.max_hp=r.get()
+        p.mana=r.get()
+        p.maximum=r.get()
+        p.ep=r.get()
+        p.sep=r.get()
+        p.turns=r.get()
+        p.evolved_count=r.get()
+        p.played=r.get()
+        p.attacks=r.get()
+        p.destroyed=r.get()
+        p.rally=r.get()
+        p.face_count=r.get()
+        p.previous_face=r.get()
+        p.face=p.face_count!=0
+        p.last_face=p.previous_face!=0
+        p.uses=r.get()
+        p.barrier=r.get()
+        p.bonus_shadows=r.get()
+        let flags=r.get()
+        p.bonus=(flags&1)!=0
+        p.pending=(flags&2)!=0
+        p.evolved=(flags&4)!=0
+        p.super_used=(flags&8)!=0
+        p.won_empty=r.get()!=0
+        p.paid=r.get()!=0
+        let damage=r.get()
+        for _ in 0..damage {
+            let kind=r.get()
+            let count=r.get()
+            if kind==1 { p.prevented=true
+                p.protected_until=byte(turn) }
+            else if kind==2 { p.damage_reduction+=count }
+            else { p.damage_bonus+=count }
+        }
+        p.left=r.get()
+        let n:u64=0
+        while n<p.left {
+            let count=r.get()
+            let id=r.get()
+            let word=port_card(id,r.get())
+            let boost=byte(r.get())
+            for i in n..n+count {
+                if i<40 { g.deck[40*s+i]=word } else { p.spill[i-40]=word }
+                p.boosts_deck[i]=boost
+            }
+            n+=count
+        }
+        port_hand(mut p,mut r,turn)
+        port_board(mut p,mut r,turn)
+        port_leaders(mut p,mut r,turn)
+        port_materials(mut g,mut p,mut r,s)
+        port_history(mut p,mut r,turn)
+        g.players[s]=p
+        build_bag(mut g,s)
+    }
+    port_notices(mut g,mut r)
+    g
+}
+
+priv fn port_mask(mut r:PortProbe,g:Battle) {
+    let mask=g.mask()
+    r.match_word(mask.lo)
+    r.match_word(mask.hi)
+}
+
+priv fn port_zone(mut r:PortProbe,g:Battle,s:u64) {
+    let p=g.players[s]
+    r.match_word(p.class_id)
+    r.match_word(p.hp)
+    r.match_word(p.max_hp)
+    r.match_word(p.mana)
+    r.match_word(p.maximum)
+    r.match_word(p.ep)
+    r.match_word(p.sep)
+    r.match_word(p.turns)
+    r.match_word(p.evolved_count)
+    r.match_word(p.played)
+    r.match_word(p.attacks)
+    r.match_word(p.destroyed)
+    r.match_word(p.rally)
+    r.match_word(p.face_count)
+    r.match_word(p.previous_face)
+    r.match_word(p.uses)
+    r.match_word(p.barrier)
+    r.match_word(shadows(p))
+    r.match_word(bit_if(p.bonus,1) | bit_if(p.pending,2) | bit_if(p.evolved,4) | bit_if(p.super_used,8))
+    r.match_word(p.left)
+    if r.failed!=0 { return }
+    for j in 0..p.left {
+        let card=deck_at(g,s,j)
+        r.match_word(card>>32)
+        r.match_word(card&2097151)
+        r.match_word(p.boosts_deck[j].to_u64())
+    }
+    r.match_word(p.cards)
+    if r.failed!=0 { return }
+    for j in 0..p.cards {
+        let h=p.held[j]
+        r.match_word(p.hand[j]>>32)
+        r.match_word(p.hand[j]&2097151)
+        r.match_word(bit_if(p.created[j],1) | bit_if(p.shown[j],2) | ((h.flags.to_u64()&3)<<2))
+        r.match_word(p.spells[j].to_u64())
+        r.match_word(p.boosts[j].to_u64())
+        r.match_word(h.gauge.to_u64())
+        r.match_word(h.ability.to_u64())
+        r.match_word(bit_if(h.last!=0,1))
+    }
+    r.match_word(p.count)
+    if r.failed!=0 { return }
+    for j in 0..p.count {
+        let u=p.board[j]
+        let a=p.perm[j]
+        r.match_word(u.id)
+        r.match_word(bit_if(a.amulet,1))
+        if r.failed!=0 { return }
+        if a.amulet {
+            r.match_word(a.countdown.to_u64())
+            r.match_word(a.earth.to_u64())
+            r.match_word(a.clues.to_u64())
+            r.match_word(bit_if(a.crystal!=0,1))
+            r.match_word(bit_if(a.used_at.to_u64()==g.turn,1))
+        } else {
+            r.match_word(u.attack)
+            r.match_word(u.hp)
+            r.match_word(u.max_hp)
+            r.match_word(u.capacity.to_u64())
+            r.match_word(u.remaining.to_u64())
+            r.match_word(bit_if(u.ready,1) | bit_if(u.rush,2) | bit_if(u.entered!=0,4) | bit_if(u.evolved,8) |
+                bit_if(u.super,16) | bit_if((u.kw&16)!=0,32) | bit_if(a.immune,64) | bit_if(a.no_last,128) | bit_if(a.silenced,256))
+            r.match_word(unit_keywords(p,j).to_u64()&511)
+            r.match_word(bit_if((u.kw&64)!=0,1)+u.spare.to_u64())
+            r.match_word(bit_if(a.last!=0,1))
+            r.match_word(bit_if(a.turn_end!=0,1))
+        }
+    }
+    r.match_word(p.nleader-p.emblems)
+    r.match_word(p.emblems)
+    if r.failed!=0 { return }
+    for j in 0..p.nleader {
+        let a=p.leader[j]
+        if a.faith!=0 {
+            r.match_word(a.cid.to_u64())
+            r.match_word(a.progress.to_u64())
+            r.match_word(a.bonus.to_u64())
+            r.match_word(a.stacks.to_u64())
+        }
+    }
+    for j in 0..p.nleader {
+        let a=p.leader[j]
+        if a.faith==0 {
+            r.match_word(a.cid.to_u64())
+            r.match_word(a.definition.to_u64())
+            r.match_word(a.countdown.to_u64())
+            r.match_word(a.progress.to_u64())
+            r.match_word(a.second.to_u64())
+        }
+    }
+    let h=p.history
+    r.match_word(h.gy)
+    if r.failed!=0 { return }
+    for j in 0..h.gy { r.match_word(BOOK[h.cemetery[j&255].token.to_u64()].packed>>32) }
+    r.match_word(h.dead)
+    if r.failed!=0 { return }
+    for j in 0..h.dead { r.match_word(BOOK[h.casualties[j&255].token.to_u64()].packed>>32) }
+    r.match_word(h.lost)
+    if r.failed!=0 { return }
+    for j in 0..h.lost { r.match_word(BOOK[h.shrines[j&63].token.to_u64()].packed>>32) }
+    r.match_word(h.entered)
+    if r.failed!=0 { return }
+    for j in 0..h.entered { r.match_word(BOOK[h.followers[j&255].to_u64()].packed>>32) }
+    r.match_word(h.banished)
+    if r.failed!=0 { return }
+    for j in (h.banished-std.num.min(h.banished,16))..h.banished {
+        r.match_word(BOOK[h.exile[j&15].to_u64()].packed>>32)
+    }
+    r.match_word(h.plays)
+    r.match_word(h.costs)
+    r.match_word(h.last_price.to_u64())
+}
+
+priv fn port_events(mut r:PortProbe,g:Battle) {
+    r.match_word(g.tape.size)
+    if r.failed!=0 { return }
+    for j in 0..g.tape.size {
+        let word=g.tape.words[j]
+        if (j&1)==0 {
+            let kind=word&255
+            let arg=word>>33
+            if kind==7 && arg!=0 { word-=1 }
+            if kind==19 { word=(word&8589934591)|((arg&2)<<33) }
+            if kind==33 && arg==3 { word=word&8589934591 }
+        }
+        r.match_word(word)
+    }
+}
+
+priv fn port_step(mut r:PortProbe,mut g:Battle) {
+    port_mask(mut r,g)
+    let action=r.get()
+    if r.failed!=0 || action==113 { return }
+    g.tape.size=0
+    let ok=if action==112 { cancel_extra_pp(mut g) } else { g.step(action) }
+    if g.winner!=2 { note(mut g,23,g.active(),0,0,g.winner,0) }
+    r.match_word(bit_if(ok,1))
+    r.match_word(g.turn)
+    r.match_word(g.active())
+    r.match_word(decide(g))
+    r.match_word(g.winner)
+    r.match_word(g.random.cursor)
+    port_mask(mut r,g)
+    r.match_word(g.request.count)
+    if r.failed!=0 { return }
+    if g.request.count!=0 {
+        let q=g.request
+        r.match_word(q.kind.to_u64())
+        r.match_word(q.need.to_u64())
+        r.match_word(q.selected.to_u64())
+        r.match_word(q.seat.to_u64())
+        if r.failed!=0 { return }
+        if q.kind==SELECT_BOARD || q.kind==SELECT_HAND {
+            for i in 0..q.count { r.match_word(q.options[i].to_u64()) }
+        }
+    } else if g.winner==2 {
+        assert g.flow.top==0 && g.flow.written==g.flow.read && g.deferred.size==0
+    }
+    for s in 0..2 {
+        if r.failed!=0 { return }
+        port_zone(mut r,g,s)
+    }
+    if r.failed==0 { port_events(mut r,g) }
+}
+
+priv fn port_read(mut r:PortProbe) ->bool {
+    let g=port_load(mut r)
+    let count=r.get()
+    assert count>0
+    for _ in 0..count {
+        port_step(mut r,mut g)
+        if r.failed!=0 { return false }
+    }
+    true
+}
+
+// Production builds never include these fixture blobs or their decoder.
+// Compression is per test. Filtering to a single case also isolates decoding.
+priv fn port_check(text:str) ->bool fails { std.Malformed, std.compress.deflate.Error } {
+    let compressed=std.enc.base64_decode_vec(text,.Standard)?
+    let raw=std.compress.deflate.inflate_zlib(compressed,std.compress.deflate.Options.default())?
+    let words=raw.len()/8
+    assert words!=0 && words*8==raw.len()
+    let r=PortProbe {words:Vec.with_capacity<u64>(words)}
+    for i in 0..words {
+        let n:u64=0
+        for j in 0..8 { n=n | (raw[8*i+j].to_u64()<<(8*j)) }
+        r.words.push(n)
+    }
+    let count=r.get()
+    assert count>0
+    for _ in 0..count {
+        if !port_read(mut r) {
+            assert r.wanted==r.got
+            return false
+        }
+    }
+    assert r.at==r.words.len()
+    true
+}

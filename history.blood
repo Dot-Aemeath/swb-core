@@ -1,0 +1,142 @@
+namespace swb
+
+// Only the most recent observation windows are stored here. Totals survive
+// wraparound. The low 16 bits hold the V2 token, followed by flags and turn.
+@repr(C)
+priv struct History {
+    // Observation windows stay fixed. The public snapshot additionally
+    // needs earlier event order and the price of each individual play.
+    initial:u16=0
+    snapshots:[u32;128]=[0;128]
+    arrival_details:[u16;256]=[0;256]
+    played_costs:[u8;256]=[0;256]
+    action_tokens:[u16;128]=[0;128]
+    prior_deaths:[u16;64]=[0;64]
+    events: [u32; 40] = [0; 40]
+    graves: [u32; 32] = [0; 32]
+    deaths: [u32; 8] = [0; 8]
+    entries: [u32; 8] = [0; 8]
+    followers: [u16;256] = [0;256]
+    reanimated_deaths: [u8;256] = [0;256]
+    casualties: [LedgerEntry;256] = [LedgerEntry {};256]
+    cemetery: [LedgerEntry;256] = [LedgerEntry {};256]
+    actions: [u16;128] = [0;128]
+    prices: u64 = 0
+    logs: u64 = 0
+    gy: u64 = 0
+    arrivals:u64=0
+    dead: u64 = 0
+    entered: u64 = 0
+    auxiliary: u64 = 0
+    lost: u64 = 0
+    banished:u64=0
+    public_exile:[u32;8]=[0;8]
+    exile_count:u64=0
+    tutor_count:u64=0
+    tutors:[Tutor;16]=[Tutor {};16]
+    deck_step:u16=0
+    changes:[DeckChange;128]=[DeckChange {};128]
+    nchanges:u16=0
+    truncated:u8=0
+    revealed:[u16;40]=[0;40]
+    reveals:u8=0
+    return_names:[u16;64]=[0;64]
+    nreturns:u8=0
+    fusion_links:u8=0
+    discounts:[u8;9]=[0;9]
+    ndiscounts:u8=0
+    draw_group:u8=0
+    exile:[u16;16]=[0;16]
+    shrines: [LedgerEntry;64] = [LedgerEntry {};64]
+    activation_count:u64=0
+    last_price:u8=0
+    plays: u64 = 0
+    costs: u64 = 0
+    artifacts: u64 = 0
+    subjects:u8=0
+    drache:u8=0
+}
+
+priv fn packed(id: u64, flags: u64, turn: u64) -> u32 {
+    (token(id) | (flags << 16) | (turn << 24)).to_u32()
+}
+
+priv fn log_card(mut h: History, id: u64, kind: u64, turn: u64) {
+    if kind == 3 && id < 90000000 { return }
+    let event=packed(id,kind,turn)
+    h.snapshots[h.logs&127]=event
+    h.events[h.logs % 40]=event
+    h.logs += 1
+}
+
+priv fn record_play(mut h: History, card: u64, turn: u64) {
+    log_card(mut h, card >> 32, 1, turn)
+    h.plays += 1
+    let cost = card & 127
+    h.last_price=byte(cost)
+    h.played_costs[(h.plays-1)&255]=h.last_price
+    if cost < 64 { h.prices=h.prices | (1<<cost) }
+    if cost >= 1 && cost <= 8 { h.costs = h.costs | (1 << (cost-1)) }
+}
+
+priv fn entry(mut h: History, id: u64, played: bool, turn: u64) {
+    h.entries[h.entered & 7] = packed(id, if played { 33 } else { 2 }, turn)
+    h.followers[h.entered&255]=book_index(id).to_u16()
+    h.arrival_details[h.entered&255]=(h.entries[h.entered&7]>>16).to_u16()
+    h.entered += 1
+    if id == 90071130 { h.artifacts = h.artifacts | 1 }
+    if id == 90071140 { h.artifacts = h.artifacts | 2 }
+    if id == 90071150 { h.artifacts = h.artifacts | 4 }
+    if id == 90071160 { h.artifacts = h.artifacts | 8 }
+    if id == 10931110 && h.subjects<5 { h.subjects+=1 }
+    if id == 10844110 && h.drache<255 { h.drache+=1 }
+    if id == 90072110 { h.artifacts = h.artifacts | 16 }
+    if id == 90072120 { h.artifacts = h.artifacts | 32 }
+    if id == 90073110 { h.artifacts = h.artifacts | 64 }
+    if id == 90073120 { h.artifacts = h.artifacts | 128 }
+    if id == 90074150 { h.artifacts = h.artifacts | 1024 }
+    if id == 90073130 { h.artifacts = h.artifacts | 256 }
+    if id == 90074110 { h.artifacts = h.artifacts | 512 }
+}
+
+priv fn origin_bits(id: u64, generated: bool) -> u64 {
+    bit_if(id >= 90000000, 16) | bit_if(generated, 32)
+}
+
+priv fn bury(mut h: History, id: u64, reason: u64, generated: bool, entity:u32) {
+    let flags = reason | origin_bits(id, generated) | (definition(id).category.to_u64()<<6)
+    h.graves[h.gy & 31] = packed(id, flags, 0)
+    h.arrivals+=1
+    h.cemetery[h.gy&255]=LedgerEntry {token:book_index(id).to_u16(),flags:byte(flags),entity:entity.to_u16(),source:byte(reason)}
+    h.gy += 1
+}
+
+priv fn depart(mut p: Player, u: Unit, reason: u64, turn: u64, reanimated:u8=0) {
+    bury(mut p.history, u.id, reason, (u.generated!=0), u.entity)
+    flag_arrival(mut p.history,(u.concealed!=0),false,(u.source_token!=0))
+    let flags = (reason-1) | origin_bits(u.id, (u.generated!=0)) | bit_if((u.concealed!=0),64) | bit_if((u.source_token!=0),128)
+    p.history.deaths[p.history.dead & 7] = packed(u.id, flags, turn)
+    p.history.reanimated_deaths[p.history.dead&255]=reanimated
+    p.history.casualties[p.history.dead&255]=LedgerEntry {token:book_index(u.id).to_u16(),turn:byte(turn),source:byte(reason),kind:CARD_FOLLOWER,entity:u.entity.to_u16(),flags:byte(flags)}
+    p.history.dead += 1
+    p.destroyed += 1
+}
+
+// Only departures from a public zone expose a banished identity. Private
+// exiles still advance the aggregate counters, never the visible history.
+priv fn public_banish(mut h:History,id:u64,reason:u8) {
+    let causes:[u8;10]=[0,1,2,0,15,3,4,5,7,6]
+    let code=if reason<10 { causes[reason.to_u64()] } else { 15 }
+    let tok=token(id)+1
+    let flags=code.to_u64() | 16 | (definition(id).category.to_u64()<<5)
+    h.public_exile[h.exile_count&7]=(tok | (flags<<16)).to_u32()
+    h.exile_count+=1
+}
+
+priv fn flag_arrival(mut h:History,concealed:bool,transformed:bool,inherited:bool) {
+    if (!concealed && !transformed && !inherited) || h.gy==0 { return }
+    let i=h.gy-1
+    let status=bit_if(concealed,1) | bit_if(transformed,2) | bit_if(inherited,4)
+    h.cemetery[i&255].kind=byte(status)
+    h.graves[i&31]=h.graves[i&31] | (status.to_u32()<<24)
+}

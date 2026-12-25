@@ -1,0 +1,220 @@
+namespace swb
+
+priv const PORT_BAHAMUT:u64=10804110
+priv const PORT_NACREHEIM:u64=11003210
+priv const PORT_CLUE:u64=90001210
+
+priv fn port_synthetic_crest(mut g:Battle,code:u8) {
+    let slot=g.players[0].nleader
+    let f=Frame {seat:0,id:10001130}
+    manage_emblem(mut g,f,Instruction {kind:OP_GAIN_EMBLEM,emblem:code},0)
+    assert g.players[0].nleader==slot+1
+    g.players[0].leader[slot].cid=10001130
+    drive(mut g)
+}
+
+priv fn port_bahamut_option(g:Battle,emblems:bool) ->u64 {
+    let r=g.request
+    assert r.kind==SELECT_MODE && r.id==PORT_BAHAMUT
+    for i in 0..r.count {
+        let first=BRANCHES[r.objects[i].to_u64()].body
+        if (PROGRAM[first.to_u64()].kind==OP_REMOVE_ALL_EMBLEMS)==emblems { return 45+i }
+    }
+    assert false
+    112
+}
+
+priv fn port_token(mut g:Battle,s:u64,id:u64) ->u32 {
+    let result=summon_via(mut g,s,definition(id).packed,0,true,0)
+    assert result!=0
+    result
+}
+
+test "play_trigger_ordering::spell_play_listener_waits_for_whole_spell_text" {
+    let g=port_lethal(65)
+    port_synthetic_crest(mut g,port_emblem_code(999913))
+    port_token(mut g,0,10001130)
+    let hp=g.players[1].hp
+    port_cast(mut g,10052310)
+    assert g.request.count>0 && g.players[1].hp==hp
+    assert g.step(45) && g.request.count==0 && g.players[1].hp==hp-1
+}
+
+test "play_trigger_ordering::follower_play_listener_fires_after_fanfare" {
+    let g=port_lethal(66)
+    port_synthetic_crest(mut g,port_emblem_code(999913))
+    place(mut g,1,10001130)
+    let hp=g.players[1].hp
+    port_cast(mut g,PORT_BAHAMUT)
+    assert g.request.count>0 && g.players[1].hp==hp
+    assert g.step(port_bahamut_option(g,false))
+    for _ in 0..8 { if g.request.count==0 { break }
+        assert g.step(45) }
+    assert g.request.count==0 && g.players[1].hp==hp-1
+}
+
+test "play_trigger_ordering::bahamut_banishing_play_and_summon_emblems_prevents_their_triggers" {
+    let g=port_lethal(61)
+    port_crest(mut g,0,10724110)
+    port_synthetic_crest(mut g,port_emblem_code(999912))
+    let hp=g.players[1].hp
+    let hand=g.players[0].cards
+    port_cast(mut g,PORT_BAHAMUT)
+    assert g.request.count>0 && g.players[1].hp==hp && g.players[0].cards==hand
+    assert g.step(port_bahamut_option(g,true))
+    assert g.request.count==0 && g.players[0].emblems==0
+    assert g.players[1].hp==hp && g.players[0].cards==hand
+}
+
+test "play_trigger_ordering::prune_departed_keeps_deferred_event_board_ref_alive" {
+    let g=port_lethal(62)
+    port_crest(mut g,0,10724110)
+    drive(mut g)
+    port_cast(mut g,PORT_BAHAMUT)
+    assert g.request.count!=0 && port_waiting(g,JOB_PLAYED,0)
+    let source=g.played.source
+    assert g.played.cid.to_u64()==PORT_BAHAMUT && locate(g,source)==0
+    detach(mut g.players[0],0)
+    assert locate(g,source)==5 && g.played.source==source
+    assert g.step(port_bahamut_option(g,false))
+    port_boundary(g)
+}
+
+test "play_trigger_ordering::multi_op_amulet_defers_play_events_across_all_fanfare_ops" {
+    let g=port_lethal(63)
+    place(mut g,0,10503210)
+    place(mut g,1,10001130)
+    g.trace.enabled=1
+    port_cast(mut g,10663210)
+    assert g.request.count>0 && port_waiting(g,JOB_PLAYED,0)
+    assert g.played.kind==EV_CARD_PLAYED && g.played.category==CARD_AMULET
+    assert port_rule_count(g,EV_CARD_PLAYED)==0 && port_rule_count(g,EV_AMULET_ENTERED)==0
+    assert g.step(45)
+    assert port_rule_count(g,EV_CARD_PLAYED)==1 && port_rule_count(g,EV_AMULET_ENTERED)==1
+    port_boundary(g)
+}
+
+test "play_trigger_ordering::faith_ability_granted_during_fanfare_does_not_retroactively_fire_on_played_follower" {
+    let cards:[u64;80]=[definition(10001130).packed;80]
+    for i in 0..40 { cards[i]=definition(10614120).packed }
+    let g=port_opened(cards,64,0,2,2)
+    g.players[0].mana=10
+    g.players[0].maximum=10
+    assert g.players[0].nleader>0 && g.players[0].leader[0].faith!=0
+    let first=enter_card(mut g,0,definition(10001130).packed,0,false,true,0)
+    announce(mut g,EV_FOLLOWER_SUMMONED,0,first,10001130)
+    let saved=g.flow.emitted[(g.flow.written-1)&63]
+    assert saved.source==first && saved.abilities==0
+    g.players[0].leader[0].stacks=1
+    g.players[0].leader[0].ability=3
+    g.players[0].leader[0].grant=port_single_op(OP_DAMAGE_LEADER,T_ENEMY_LEADER,5)
+    let hp=g.players[1].hp
+    drive(mut g)
+    assert g.players[1].hp==hp
+    port_token(mut g,0,10001130)
+    drive(mut g)
+    assert g.players[1].hp==hp-5
+}
+
+test "play_trigger_ordering::second_nacreheim_clue_amulet_runs_banished_trigger_and_does_not_strand_effect_stack" {
+    let g=port_lethal(68)
+    g.players[0].hp=15
+    port_cast(mut g,PORT_NACREHEIM)
+    assert g.players[0].hp==15 && g.flow.top==0
+    port_cast(mut g,PORT_NACREHEIM)
+    let p=g.players[0]
+    assert p.hp==17 && p.count==1 && p.perm[0].clues==2
+    assert p.history.banished==1 && p.history.exile[0].to_u64()==book_index(PORT_NACREHEIM)
+    port_boundary(g)
+    for s in 0..2 {
+        let obj=port_token(mut g,s,10001130)
+        mark_dead(mut g,s,locate(g,obj),3)
+    }
+    port_settle_damage(mut g)
+    assert g.deferred.size==0 && g.step(0) && g.active()==1
+}
+
+priv fn port_cross_examination(seed:u64,id:u64,n:u64) ->Battle {
+    let g=port_lethal(seed)
+    g.players[0].hp=15
+    port_cast(mut g,PORT_CLUE)
+    port_cast(mut g,id)
+    assert g.step(40)
+    assert g.players[0].board[0].id==id && g.players[0].perm[0].clues==1
+    for _ in 0..n { port_token(mut g,0,10001130) }
+    assert g.players[0].count==n+1
+    port_cast(mut g,11023310)
+    let p=g.players[0]
+    assert p.count==4 && p.perm[unit_slot(p,PORT_CLUE)].clues==2
+    assert (unit_slot(p,11021110)!=5)==(n==2)
+    port_boundary(g)
+    g
+}
+
+test "play_trigger_ordering::no_life_cross_examination_4_board_with_existing_clue_blocks_newsie" {
+    let full=port_cross_examination(71,PORT_CLUE,3)
+    let room=port_cross_examination(72,PORT_CLUE,2)
+    assert unit_slot(full.players[0],11021110)==5 && unit_slot(room.players[0],11021110)<5
+}
+
+test "play_trigger_ordering::no_life_cross_examination_4_board_with_nacreheim_blocks_newsie_and_runs_banished_heal" {
+    let g=port_cross_examination(73,PORT_NACREHEIM,3)
+    let p=g.players[0]
+    assert p.hp==17 && p.history.banished>=1
+    let found=false
+    for j in 0..p.history.banished { if p.history.exile[j].to_u64()==book_index(PORT_NACREHEIM) { found=true } }
+    assert found
+}
+
+test "play_trigger_ordering::earth_sigil_amulet_with_fanfare_merges_after_fanfare_draws" {
+    let g=port_lethal(74)
+    port_cast(mut g,90031210)
+    assert g.players[0].perm[0].earth==1
+    g.tape.size=0
+    port_cast(mut g,10031210)
+    let draw=tape_index(g,3,false)
+    let merged=tape_index(g,33,false)
+    assert draw<merged && merged<g.tape.size && g.tape.words[merged]>>33==2
+    port_board_order(g.players[0],[10031210])
+    assert g.players[0].perm[0].earth==2 && g.flow.top==0
+}
+
+test "play_trigger_ordering::playing_clue_from_hand_on_4_board_merges_and_triggers_nocturne_listener" {
+    let g=port_lethal(75)
+    port_token(mut g,0,11054110)
+    port_cast(mut g,PORT_CLUE)
+    for _ in 0..2 { port_token(mut g,0,10001130) }
+    assert g.players[0].count==4
+    port_cast(mut g,PORT_CLUE)
+    let p=g.players[0]
+    assert p.perm[unit_slot(p,PORT_CLUE)].clues==2
+    assert unit_slot(p,90051110)!=5 && p.count==5 && g.flow.top==0
+}
+
+test "play_trigger_ordering::sephie_emblem_gives_storm_to_leftmost_test_subject_on_batch_summon" {
+    let history:[u64;4]=[0,4,6,0]
+    for i in 0..4 {
+        let g=port_lethal(81+i)
+        port_crest(mut g,0,10934110)
+        for _ in 0..history[i] { entry(mut g.players[0].history,10931110,false,g.turn) }
+        if i<2 { port_cast(mut g,10934110) }
+        else if i==2 {
+            give(mut g,0,10932110)
+            use_card(mut g,10932110,true)
+        } else {
+            port_cast(mut g,10931110)
+            port_cast(mut g,10931110)
+        }
+        let n:u64=0
+        let p=g.players[0]
+        for j in 0..p.count {
+            let u=p.board[j]
+            if u.id!=10931110 { continue }
+            assert ((u.kw&1)!=0)==(n==0)
+            if i==1 { assert u.attack==2+3*n && u.hp==2+3*n }
+            if i==2 { assert u.attack==5 && u.hp==5 && (u.kw&4)!=0 }
+            n+=1
+        }
+        assert n==if i==2 { 3 } else { 2 }
+    }
+}

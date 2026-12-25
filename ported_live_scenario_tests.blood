@@ -1,0 +1,1647 @@
+namespace swb
+
+// Ported faithful tests for:
+//   - snapshot_limits.rs (7 tests)
+//   - compact_crystallize.rs (5 tests)
+//   - scenario_rules.rs (5 tests)
+//   - live_rule_state.rs (44 tests)
+// Total: 61 tests. All file-local helpers are prefixed with pls_.
+
+priv fn pls_build(spec: LiveSpec) -> Lane {
+    let .Some(l) = build_live(spec) else {
+        assert false
+        return empty_lane()
+    }
+    l
+}
+
+priv fn pls_decode(raw: str) -> Lane {
+    let .Some(l) = decode_live(raw, false) else {
+        assert false
+        return empty_lane()
+    }
+    l
+}
+
+priv fn pls_reload(lane: Lane) -> Lane {
+    let spec = project_live(lane, 0, 29)
+    let wire = ""
+    emit_LiveSpec(spec, mut wire)
+    pls_decode(wire)
+}
+
+priv fn pls_view_build(lane: Lane, viewer: u64, seed: u64) -> Lane {
+    let spec = project_live(lane, viewer, seed)
+    let wire = ""
+    emit_LiveSpec(spec, mut wire)
+    pls_decode(wire)
+}
+
+priv fn pls_live_position(hand: [i64]) -> Lane {
+    let me = LiveSide {
+        class_id: 7,
+        hp: 20,
+        pp: 10,
+        max_pp: 10,
+        turns_started: 8,
+        extra_pp_available: .Some(true),
+    }
+    for c in hand { me.hand.push(c) }
+    me.deck.push(10001110)
+    me.deck.push(10001110)
+    let opp = LiveSide {
+        class_id: 4,
+        hp: 20,
+        turns_started: 8,
+        deck_count: 20,
+        hand_hidden: 4,
+    }
+    pls_build(LiveSpec { first: 1, turn: .Some(16), me, opp })
+}
+
+priv fn pls_sl_position() -> LiveSpec {
+    let me = LiveSide {
+        class_id: 3,
+        pp: 10,
+        max_pp: 10,
+        turns_started: 10,
+    }
+    for _ in 0..9 { me.hand.push(10001130) }
+    for _ in 0..5 {
+        me.board.push(LiveBoard { kind: "unit", card: 10001130, atk: 4, hp: 5, can_attack: .Some(true) })
+    }
+    let opp = LiveSide {
+        class_id: 7,
+        turns_started: 9,
+        deck_count: 10,
+        hand_hidden: 8,
+    }
+    opp.hand.push(90071110)
+    opp.known_hand.push(LiveKnownHand { slot: 6, card: 90071110 })
+    for _ in 0..5 {
+        opp.board.push(LiveBoard { kind: "unit", card: 10001130, atk: 4, hp: 5, can_attack: .Some(true) })
+    }
+    LiveSpec { turn: .Some(19), first: 0, me, opp }
+}
+
+priv fn pls_crystal_game(hand: [i64]) -> Lane {
+    let me = LiveSide {
+        class_id: 6,
+        hp: 17,
+        pp: 8,
+        max_pp: 8,
+        turns_started: 8,
+    }
+    for c in hand { me.hand.push(c) }
+    for _ in 0..3 { me.deck.push(10001110) }
+    let opp = LiveSide {
+        class_id: 6,
+        hp: 18,
+        turns_started: 7,
+        deck_count: 8,
+    }
+    pls_build(LiveSpec { turn: .Some(15), first: 0, me, opp })
+}
+
+priv fn pls_probe_position(board: Vec<ProbeUnit>, hand: [i64]) -> Lane {
+    let me = ProbeSide {
+        class_id: 7,
+        pp: 10,
+        evo: 1,
+        super_evo: 1,
+        board: board.clone(),
+    }
+    for c in hand { me.hand.push(c) }
+    let opp = ProbeSide { class_id: 4 }
+    opp.board.push(ProbeUnit { atk: 1, hp: 1 })
+    let .Some(l) = build_probe(ProbeSpec { turn: 13, me, opp }) else {
+        assert false
+        return empty_lane()
+    }
+    l
+}
+
+priv fn pls_legal_list(g: Battle) -> Vec<u64> {
+    let m = g.mask()
+    let out: Vec<u64> = []
+    for a in 0..112 {
+        if m.contains(a) { out.push(a) }
+    }
+    out
+}
+
+priv fn pls_eq_u64(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn pls_crystallize_mode(cid: u64) -> u8 {
+    let i = definition(cid).modes.to_u64()
+    while i != 0 {
+        let form = FORMS[i]
+        if form.kind == MODE_CRYSTALLIZE { return byte(i) }
+        if form.more == 0 { break }
+        i += 1
+    }
+    0
+}
+
+priv fn pls_special_action(g: Battle, s: u64, slot: u64, mode_kind: u8) -> u64 {
+    let offers = play_choices(g, s, slot)
+    for k in 0..offers.count.to_u64() {
+        let m = offers.special[k]
+        if m != FORM_FUSION && FORMS[m.to_u64()].kind == mode_kind {
+            return 79 + 3 * slot + k
+        }
+    }
+    112
+}
+
+priv fn pls_play(mut lane: Lane) {
+    assert lane.state.step(1)
+    assert lane.state.request.count == 0
+}
+
+priv fn pls_end(mut lane: Lane) {
+    assert lane.state.step(0)
+}
+
+priv fn pls_summon(mut lane: Lane, s: u64, card: u64) -> u32 {
+    let obj = enter_card(mut lane.state, s, definition(card).packed, 0, false, false, 0)
+    if obj != 0 {
+        let h = (lane.state.players[s].history.entered - 1) & 7
+        let shown = packed(card, 2, lane.state.turn)
+        lane.state.players[s].history.entries[h] = shown
+        lane.state.players[s].history.arrival_details[(lane.state.players[s].history.entered - 1) & 255] = (shown >> 16).to_u16()
+    }
+    obj
+}
+
+priv fn pls_choose_object(mut lane: Lane, obj: u32) {
+    assert lane.state.request.count > 0
+    for k in 0..lane.state.request.count {
+        if lane.state.request.objects[k] == obj {
+            assert lane.state.step(45 + k)
+            return
+        }
+    }
+    assert false
+}
+
+priv fn pls_effect_destroy(mut lane: Lane, owner: u64, slot: u64, dealer: u64) -> bool {
+    if slot >= lane.state.players[owner].count { return false }
+    let obj = at_board(lane.state, owner, slot)
+    execute_effect(mut lane.state, Frame { seat: byte(dealer) }, Instruction { kind: OP_DESTROY, target: T_ENEMY_UNIT }, obj)
+    let dead = lane.state.players[owner].board[slot].hp == 0
+    finish_damage(mut lane.state)
+    drive(mut lane.state)
+    dead
+}
+
+priv fn pls_hit_leader(mut lane: Lane, target: u64) -> u64 {
+    leader_hit(mut lane.state, 1 - target, target, 1, false)
+}
+
+priv fn pls_has_lethal(g: Battle, me: u64, budget: u64) -> bool {
+    let even = make_search_stack(2)
+    let odd = make_search_stack(2)
+    let seen = SeenSet {}
+    let path: [u64; 32] = [0; 32]
+    let res = find_lethal_battle(g, me, budget, BurstSet {}, false, mut even, mut odd, mut seen, mut path)
+    res.0 > 0
+}
+
+priv fn pls_v3(g: Battle, viewer: u64) -> [u8; 1024] {
+    let buf: [u8; 1024] = [0; 1024]
+    assert checked_observation(g, viewer.to_i64(), 3, mut buf)
+    buf
+}
+
+priv fn pls_v4(g: Battle, viewer: u64) -> [u8; 1792] {
+    let buf: [u8; 1792] = [0; 1792]
+    assert checked_observation(g, viewer.to_i64(), 4, mut buf)
+    buf
+}
+
+priv fn pls_check_leader_damage_obs(g: Battle, target: u64, delta: i64, protected: bool) {
+    for viewer in 0..2 {
+        let side: u64 = if target != viewer { 1 } else { 0 }
+        let compact = pls_v3(g, viewer)
+        let full = pls_v4(g, viewer)
+        let offset = 49 + side * 2
+        let expected_red: u8 = if delta < 0 { (-delta).to_u8() } else { 0 }
+        let expected_prot: u8 = if protected { 0 } else { 255 }
+        assert full[offset] == expected_red && full[offset + 1] == expected_prot
+        let expected_bonus: u8 = if delta > 0 { delta.to_u8() } else { 0 }
+        assert full[1663 + side] == expected_bonus
+        let exists: u8 = if delta != 0 || protected { 1 } else { 0 }
+        assert ((compact[1023] >> (3 + side).to_u8()) & 1) == exists
+        assert ((full[31] >> (3 + side).to_u8()) & 1) == exists
+        let clamped = if delta < -4 { -4 } else if delta > 3 { 3 } else { delta }
+        let bits: u8 = ((clamped + 8).to_u8() & 7) | (if protected { 8 } else { 0 })
+        assert ((compact[303] >> (4 * side).to_u8()) & 15) == bits
+    }
+}
+
+priv fn pls_can_attack_leader(p: Player, j: u64) -> bool {
+    let u = p.board[j]
+    let a = p.perm[j]
+    (a.amulet==0) && (u.ready!=0) && (u.rush==0) && u.remaining > 0 && a.ban == 0 && a.ban_leader == 0 &&
+        ((a.silenced!=0) || (definition(u.id).traits & PASS_CANNOT_ATTACK) == 0)
+}
+
+priv fn pls_can_attack_units(p: Player, j: u64) -> bool {
+    let u = p.board[j]
+    let a = p.perm[j]
+    (a.amulet==0) && (u.ready!=0) && u.remaining > 0 && a.ban == 0 && a.ban_units == 0 &&
+        ((a.silenced!=0) || (definition(u.id).traits & PASS_CANNOT_ATTACK) == 0)
+}
+
+priv fn pls_target_enemy(spell: i64) -> Lane {
+    let spec = project_live(pls_live_position([spell]), 0, 1)
+    spec.opp.board.push(LiveBoard { kind: "unit", card: 10002120, atk: 10, hp: 10 })
+    let lane = pls_build(spec)
+    assert lane.state.step(1)
+    if lane.state.request.count > 0 { assert lane.state.step(45) }
+    lane
+}
+
+priv fn pls_faith_position(id: str, hand: [i64]) -> Lane {
+    let spec = project_live(pls_live_position(hand), 0, 1)
+    spec.me.faiths.push(LiveFaith { id: id.clone(), value: 10 })
+    let lane = pls_build(spec)
+    pls_play(mut lane)
+    lane
+}
+
+priv fn pls_popcount_u8(x: u8) -> u64 {
+    let n: u64 = 0
+    let v = x.to_u64()
+    while v != 0 {
+        n += v & 1
+        v = v >> 1
+    }
+    n
+}
+
+priv fn pls_board_wire(board: [LiveBoard]) -> str {
+    let out = "["
+    for i in 0..board.len() {
+        if i != 0 { out.push(",") }
+        emit_LiveBoard(board[i], mut out)
+    }
+    out.push("]")
+    out
+}
+
+// =========================================================================
+// snapshot_limits.rs (7 tests)
+// =========================================================================
+
+test "snapshot_limits::a_sixth_attacker_would_alias_the_first_evolve_action" {
+    let s = pls_sl_position()
+    let e = pls_build(s)
+    assert (e.state.players[1].hand[6] >> 32) == 90071110
+    assert e.state.players[1].cards == 9
+    let m = e.state.mask()
+    for a in 0..112 {
+        if m.contains(a) {
+            let copy = e.clone()
+            assert copy.state.step(a)
+        }
+    }
+    for me in 0..2 {
+        let bad = s.clone()
+        if me == 0 {
+            let item = bad.me.board[0].clone()
+            bad.me.board.push(item)
+        } else {
+            let item = bad.opp.board[0].clone()
+            bad.opp.board.push(item)
+        }
+        assert build_live(bad) is .None
+    }
+}
+
+test "snapshot_limits::count_known_cards_once_and_reject_a_tenth_hand_slot" {
+    let s = pls_sl_position()
+    s.opp.hand.clear()
+    assert pls_build(s).state.players[1].cards == 9
+    for me in 0..2 {
+        let bad = s.clone()
+        if me == 0 { bad.me.hand.push(10001130) }
+        else { bad.opp.hand_hidden += 1 }
+        assert build_live(bad) is .None
+    }
+}
+
+test "snapshot_limits::behavioural_probes_have_the_same_slot_bounds" {
+    let cases_n: [u64; 3] = [9, 10, 9]
+    let cases_m: [u64; 3] = [5, 5, 6]
+    let allowed: [bool; 3] = [true, false, false]
+    for side in 0..2 {
+        for c in 0..3 {
+            let n = cases_n[c]
+            let m = cases_m[c]
+            let me = ProbeSide { class_id: 7 }
+            let opp = ProbeSide { class_id: 4 }
+            if side == 0 {
+                for _ in 0..n { me.hand.push(10001130) }
+                for _ in 0..m { me.board.push(ProbeUnit { card: .Some(10001130), atk: 4, hp: 5, can_attack: true }) }
+            } else {
+                for _ in 0..n { opp.hand.push(10001130) }
+                for _ in 0..m { opp.board.push(ProbeUnit { card: .Some(10001130), atk: 4, hp: 5, can_attack: true }) }
+            }
+            let ok = build_probe(ProbeSpec { turn: 13, me, opp }) is .Some(_)
+            assert ok == allowed[c]
+        }
+    }
+}
+
+test "snapshot_limits::emblems_and_faith_share_five_slots_but_not_across_players" {
+    let s = pls_sl_position()
+    s.me.faiths.push(LiveFaith { id: "eld_crystals" })
+    s.me.emblems.push(LiveEmblem { id: "lhynkal_wandering_fool" })
+    s.opp.faiths.push(LiveFaith { id: "eld_crystals" })
+    s.opp.emblems.push(LiveEmblem { id: "lhynkal_wandering_fool" })
+    assert build_live(s) is .Some(_)
+    for me in 0..2 {
+        for dup in 0..3 {
+            let bad = s.clone()
+            if dup == 0 {
+                if me == 0 { bad.me.emblems.push(LiveEmblem { id: "lhynkal_wandering_fool" }) }
+                else { bad.opp.emblems.push(LiveEmblem { id: "lhynkal_wandering_fool" }) }
+            } else if dup == 1 {
+                if me == 0 { bad.me.faiths.push(LiveFaith { id: "eld_crystals" }) }
+                else { bad.opp.faiths.push(LiveFaith { id: "eld_crystals" }) }
+            } else {
+                let five: Vec<LiveEmblem> = []
+                for k in 1..=5 { five.push(LiveEmblem { id: live_crest_name(k) }) }
+                if me == 0 { bad.me.emblems = five }
+                else { bad.opp.emblems = five }
+                let full = bad.clone()
+                if me == 0 {
+                    let _ = full.me.emblems.pop() catch { NotFound { .. } => LiveEmblem { id: "" } }
+                } else {
+                    let _ = full.opp.emblems.pop() catch { NotFound { .. } => LiveEmblem { id: "" } }
+                }
+                let e = pls_build(full)
+                let data = project_live(e, 0, 5)
+                if me == 0 {
+                    assert data.me.emblems.len() == 4 && data.me.faiths.len() == 1
+                } else {
+                    assert data.opp.emblems.len() == 4 && data.opp.faiths.len() == 1
+                }
+            }
+            assert build_live(bad) is .None
+        }
+    }
+}
+
+test "snapshot_limits::amulets_cannot_be_counted_as_follower_entries_in_partial_histories" {
+    let s = pls_sl_position()
+    s.opp.entered.push(90071140)
+    s.opp.entered.push(90071210)
+    assert build_live(s) is .None
+}
+
+test "snapshot_limits::contradictory_public_slots_never_silently_reorder_a_hand" {
+    let s = pls_sl_position()
+    let bad = s.clone()
+    bad.opp.known_hand[0].slot = 9
+    assert build_live(bad) is .None
+    bad = s.clone()
+    bad.opp.known_hand[0].card = 10001130
+    assert build_live(bad) is .None
+    bad = s.clone()
+    bad.opp.hand.clear()
+    bad.opp.hand_hidden = 7
+    bad.opp.known_hand.push(LiveKnownHand { slot: 6, card: 10001130 })
+    assert build_live(bad) is .None
+    bad.opp.known_hand[1].slot = 2
+    let e = pls_build(bad)
+    let known_slots: Vec<u64> = []
+    let known_ids: Vec<u64> = []
+    for i in 0..e.state.players[1].cards {
+        if (e.state.players[1].shown[i]!=0) {
+            known_slots.push(i)
+            known_ids.push(e.state.players[1].hand[i] >> 32)
+        }
+    }
+    assert pls_eq_u64(known_slots, [2, 6])
+    assert pls_eq_u64(known_ids, [10001130, 90071110])
+    bad = s
+    bad.me.known_hand.push(LiveKnownHand { slot: 3, card: 90071110 })
+    assert build_live(bad) is .None
+    bad.me.known_hand[0].card = 10001130
+    assert (pls_build(bad).state.players[0].shown[3]!=0)
+}
+
+test "snapshot_limits::an_invalid_turn_owner_clock_or_duration_cannot_enter_search" {
+    let s = pls_sl_position()
+    let bad_firsts: [i64; 2] = [-1, 2]
+    for first in bad_firsts {
+        let bad = s.clone()
+        bad.first = first
+        assert build_live(bad) is .None
+    }
+    let bad_turns: [i64; 3] = [-1, 0, 9223372036854775807]
+    for turn in bad_turns {
+        let bad = s.clone()
+        bad.turn = .Some(turn)
+        assert build_live(bad) is .None
+    }
+    let ov = s
+    ov.turn = .None
+    ov.me.turns_started = 9223372036854775807
+    assert build_live(ov) is .None
+
+    let durs: [str; 6] = [
+        "until_end_of_turn",
+        "until_end_of_turn",
+        "until_end_of_turn",
+        "until_end_of_opponent_turn",
+        "permanent",
+        "permanent",
+    ]
+    let seats: [Option<i64>; 6] = [.None, .Some(2), .Some(0), .Some(1), .Some(0), .None]
+    let valids: [bool; 6] = [false, false, true, true, false, true]
+    for idx in 0..6 {
+        let dur = durs[idx]
+        let seat = seats[idx]
+        let valid = valids[idx]
+        let me = LiveSide { class_id: 3 }
+        me.hand.push(10001130)
+        let hi = LiveHand {}
+        hi.cost_modifiers.push(WireCost {
+            value: LiveCost { mode: "subtract", amount: 2 },
+            duration: dur.clone(),
+            expires_for_player: seat,
+        })
+        me.hand_info.push(hi)
+        let opp = LiveSide { class_id: 7 }
+        let spec = LiveSpec { first: 0, turn: .Some(3), me, opp }
+        let built = build_live(spec)
+        assert (built is .Some(_)) == valid
+        if built is .Some(e) {
+            assert (e.state.players[0].hand[0] & 127) == 2
+            let projected = project_live(e, 0, 17)
+            let m = projected.me.hand_info[0].cost_modifiers[0]
+            assert m.duration == dur
+            assert m.expires_for_player == seat
+            let wire = ""
+            emit_WireCost(m, mut wire)
+            assert !wire.contains("lifetime")
+        }
+    }
+}
+
+// =========================================================================
+// compact_crystallize.rs (5 tests)
+// =========================================================================
+
+test "compact_crystallize::the_amulet_does_not_have_the_crusaders_follower_aura" {
+    let cids: [i64; 5] = [10663110, 10661110, 10962120, 10952110, 10662110]
+    let banishes: [i64; 3] = [10701310, 10443310, 10204110]
+    for cid in cids {
+        let e = pls_crystal_game([cid])
+        let mode = pls_crystallize_mode(cid.to_u64())
+        assert mode != 0
+        e.state.players[0].mana = FORMS[mode.to_u64()].cost.to_u64()
+        let act = pls_special_action(e.state, 0, 0, MODE_CRYSTALLIZE)
+        assert act < 112 && e.state.step(act)
+        pls_end(mut e)
+        let snapshot = project_live(e, 1, 8)
+        for banish in banishes {
+            let snap = snapshot.clone()
+            snap.me.hand.clear()
+            snap.me.hand.push(banish)
+            snap.me.hand_info.clear()
+            snap.me.pp = 9
+            snap.me.max_pp = 9
+            let ready = pls_build(snap)
+            assert ready.state.mask().contains(1)
+            assert ready.state.step(1)
+            if ready.state.request.count > 0 {
+                let first_choice = pls_legal_list(ready.state)[0]
+                assert ready.state.step(first_choice)
+            }
+            assert ready.state.request.count == 0
+            assert ready.state.players[1].count == 0
+            if banish == 10443310 {
+                assert (ready.state.players[0].hand[0] >> 32).to_i64() == cid
+                assert definition(cid.to_u64()).category == CARD_FOLLOWER
+            }
+        }
+    }
+}
+
+test "compact_crystallize::genuine_aura_protects_the_follower_and_the_ring" {
+    let items: [LiveBoard; 2] = [
+        LiveBoard { kind: "unit", card: 10663110, atk: 3, hp: 3 },
+        LiveBoard { kind: "amulet", card: 90064210, countdown: .Some(1) },
+    ]
+    for i in 0..2 {
+        let e = pls_crystal_game([10701310, 10443310])
+        let spec = project_live(e, 0, 7)
+        spec.opp.board.clear()
+        spec.opp.board.push(items[i].clone())
+        let built = pls_build(spec)
+        let m = built.state.mask()
+        assert !m.contains(1) && !m.contains(2)
+    }
+}
+
+test "compact_crystallize::a_crystal_can_expire_then_be_resummoned_after_two_snapshot_round_trips" {
+    let cids: [i64; 5] = [10661110, 10962120, 10952110, 10662110, 10663110]
+    for cid in cids {
+        let env = pls_crystal_game([cid, 10664110])
+        let mode = pls_crystallize_mode(cid.to_u64())
+        assert mode != 0
+        let form = FORMS[mode.to_u64()]
+        env.state.players[0].mana = form.cost.to_u64()
+        let act = pls_special_action(env.state, 0, 0, MODE_CRYSTALLIZE)
+        assert act < 112 && env.state.mask().contains(act)
+        assert env.state.step(act)
+        let snap = project_live(env, 0, 7)
+        assert snap.me.board[0].kind == "amulet"
+        assert snap.me.board[0].play_mode_id is .Some(pm) && pm == "crystallize_${form.cost}"
+        snap.me.board[0].play_mode_id = .None
+        snap.me.board[0].countdown = .Some(1)
+        let from_live = pls_build(snap)
+        pls_end(mut from_live)
+        pls_end(mut from_live)
+        assert (from_live.state.players[0].perm[0].amulet==0)
+        assert from_live.state.players[0].board[0].id.to_i64() == cid
+        let copy = pls_view_build(from_live, 0, 7)
+        assert copy.state.players[0].history.dead == 0
+        assert copy.state.players[0].history.lost == 1
+        let rec = copy.state.players[0].history.shrines[0]
+        assert rec.kind == mode
+        assert FORMS[rec.kind.to_u64()].cost == form.cost
+        assert rec.source == form.countdown
+        assert copy.state.step(1)
+        let last = copy.state.players[0].count - 1
+        assert (copy.state.players[0].perm[last].amulet!=0)
+        assert copy.state.players[0].board[last].id.to_i64() == cid
+        assert copy.state.players[0].perm[last].crystal == mode
+        assert board_price(copy.state.players[0], last) == form.cost.to_u64()
+        assert copy.state.players[0].perm[last].countdown == form.countdown
+    }
+}
+
+test "compact_crystallize::both_seats_keep_the_crystal_cost_even_when_the_current_countdown_is_omitted_or_extended" {
+    let e = pls_crystal_game([])
+    let s = project_live(e, 0, 0)
+    let supplied_list: [Option<i64>; 3] = [.None, .Some(1), .Some(7)]
+    for supplied in supplied_list {
+        let a = LiveBoard { kind: "amulet", card: 10663110, countdown: supplied }
+        s.me.board.clear()
+        s.opp.board.clear()
+        s.me.board.push(a.clone())
+        s.opp.board.push(a)
+        let built = pls_build(s)
+        let expected_cd = supplied ?? 3
+        for pi in 0..2 {
+            assert (built.state.players[pi].perm[0].amulet!=0)
+            assert board_price(built.state.players[pi], 0) == 1
+            assert live_clock_value(built.state.players[pi].perm[0].countdown) == .Some(expected_cd)
+        }
+    }
+}
+
+test "compact_crystallize::explicit_modes_are_checked_against_the_card_and_ordinary_amulets_stay_ordinary" {
+    let e = pls_crystal_game([])
+    let s = project_live(e, 0, 0)
+    let bad_cards: [i64; 3] = [10663110, 10672110, 10662210]
+    let bad_modes: [str; 3] = ["crystallize_2", "accelerate_3", "crystallize_1"]
+    for i in 0..3 {
+        s.opp.board.clear()
+        s.opp.board.push(LiveBoard { kind: "amulet", card: bad_cards[i], play_mode_id: .Some(bad_modes[i].clone()) })
+        assert build_live(s) is .None
+    }
+    s.opp.board.clear()
+    s.opp.board.push(LiveBoard { kind: "amulet", card: 10662210 })
+    let built = pls_build(s)
+    assert (built.state.players[1].perm[0].amulet!=0)
+    assert built.state.players[1].perm[0].crystal == 0
+    assert live_clock_value(built.state.players[1].perm[0].countdown) == .Some(4)
+}
+
+// =========================================================================
+// scenario_rules.rs (5 tests)
+// =========================================================================
+
+test "scenario_rules::probe_hand_matches_regular_draws_for_every_card" {
+    let missed: Vec<u64> = []
+    let i: u64 = 1
+    while i < BOOK.len() {
+        let hand: Vec<i64> = []
+        let k: u64 = 0
+        while k < 9 && i + k < BOOK.len() {
+            hand.push((BOOK[i + k].packed >> 32).to_i64())
+            k += 1
+        }
+        let env = pls_probe_position([], hand)
+        for j in 0..env.state.players[0].cards {
+            let word = env.state.players[0].hand[j]
+            let h = env.state.players[0].held[j]
+            let id = word >> 32
+            let ref_g = scenario(1, 10)
+            receive(mut ref_g, 0, definition(id).packed, false)
+            let d_word = ref_g.players[0].hand[0]
+            let d_h = ref_g.players[0].held[0]
+            let rt_p = ((word >> 21) & 511) | h.ability.to_u64()
+            let rt_d = ((d_word >> 21) & 511) | d_h.ability.to_u64()
+            if word != d_word || rt_p != rt_d || h.cost != d_h.cost || h.atk != d_h.atk || h.hp != d_h.hp {
+                missed.push(id)
+            }
+        }
+        i += 9
+    }
+    assert missed.is_empty()
+}
+
+test "scenario_rules::fresh_probe_units_match_regular_summons_for_every_follower" {
+    let followers: Vec<u64> = []
+    for i in 1..BOOK.len() {
+        if BOOK[i].category == CARD_FOLLOWER { followers.push(i) }
+    }
+    let missed: Vec<u64> = []
+    let idx: u64 = 0
+    while idx < followers.len() {
+        let units: Vec<ProbeUnit> = []
+        let k: u64 = 0
+        while k < 5 && idx + k < followers.len() {
+            let c = BOOK[followers[idx + k]]
+            let cid = (c.packed >> 32).to_i64()
+            let atk = ((c.packed >> 14) & 127).to_i64()
+            let hp = ((c.packed >> 7) & 127).to_i64()
+            units.push(ProbeUnit { card: .Some(cid), atk, hp, can_attack: false })
+            k += 1
+        }
+        let env = pls_probe_position(units, [])
+        for j in 0..env.state.players[0].count {
+            let u = env.state.players[0].board[j]
+            let a = env.state.players[0].perm[j]
+            let ref_g = scenario(1, 10)
+            ref_g.turn = 13
+            let _ = enter_card(mut ref_g, 0, definition(u.id).packed, 0, false, false, 0)
+            let nu = ref_g.players[0].board[0]
+            let na = ref_g.players[0].perm[0]
+            let same_u = u.id == nu.id && u.attack == nu.attack && u.hp == nu.hp &&
+                u.max_hp == nu.max_hp && u.raw_attack == nu.raw_attack && u.raw_max == nu.raw_max &&
+                u.kw == nu.kw && u.given == nu.given && u.spare == nu.spare &&
+                u.ready == nu.ready && u.rush == nu.rush && u.spent == nu.spent &&
+                u.capacity == nu.capacity && u.remaining == nu.remaining &&
+                u.evolved == nu.evolved && u.super == nu.super && u.entered == nu.entered
+            let same_a = a.amulet == na.amulet && a.silenced == na.silenced &&
+                a.no_last == na.no_last && a.immune == na.immune &&
+                a.ban == na.ban && a.ban_leader == na.ban_leader &&
+                a.ban_units == na.ban_units && a.need_overflow == na.need_overflow
+            if !same_u || !same_a {
+                missed.push(u.id)
+            }
+        }
+        idx += 5
+    }
+    assert missed.is_empty()
+}
+
+test "scenario_rules::super_evolved_probe_cannot_evolve_again_and_ignores_ability_destruction" {
+    let units: Vec<ProbeUnit> = [ProbeUnit { card: .Some(90071110), atk: 4, hp: 4, super_evolved: true }]
+    let env = pls_probe_position(units, [])
+    let m = env.state.mask()
+    assert !m.contains(40) && !m.contains(106)
+    assert !pls_effect_destroy(mut env, 0, 0, 0)
+    assert env.state.players[0].count == 1
+}
+
+test "scenario_rules::explicit_keywords_override_printed_exclusions_regardless_of_order" {
+    let orders: [[str; 3]; 2] = [
+        ["疾驰", "突进", "屏障"],
+        ["屏障", "突进", "疾驰"],
+    ]
+    for o in 0..2 {
+        let kw: Vec<str> = []
+        for s in orders[o] { kw.push(s.clone()) }
+        let units: Vec<ProbeUnit> = [ProbeUnit { card: .Some(10434110), atk: 3, hp: 4, can_attack: false, kw }]
+        let env = pls_probe_position(units, [])
+        let u = env.state.players[0].board[0]
+        assert pls_can_attack_leader(env.state.players[0], 0)
+        assert env.state.mask().contains(10)
+        assert (u.kw & 64) != 0
+        assert u.spare == 0
+    }
+}
+
+test "scenario_rules::scenario_spellboost_changes_what_can_be_played" {
+    let env = pls_probe_position([], [10031310, 10032120, 90071210, 90071220])
+    assert env.state.step(1)
+    let m = env.state.mask()
+    assert env.state.players[0].mana == 9
+    assert m.contains(1)
+    assert !m.contains(2)
+    assert !m.contains(3)
+}
+
+// =========================================================================
+// live_rule_state.rs (44 tests)
+// =========================================================================
+
+test "live_rule_state::reloading_between_dragon_attacks_cannot_grant_a_third_hit" {
+    let raw = "{\"first\":0,\"turn\":17,\"me\":{\"class_id\":4,\"hp\":11,\"pp\":2,\"max_pp\":9,\"turns_started\":9,\"hand\":[10844110,10741110],\"deck\":[10001110],\"board\":[{\"kind\":\"unit\",\"card\":10844120,\"atk\":9,\"hp\":9,\"super_evolved\":true,\"evolved\":true},{\"kind\":\"unit\",\"card\":10843110,\"atk\":6,\"hp\":2,\"summoned_this_turn\":true}]},\"opp\":{\"class_id\":1,\"hp\":4,\"turns_started\":8,\"deck_count\":5,\"board\":[{\"kind\":\"unit\",\"card\":10614110,\"atk\":7,\"hp\":7},{\"kind\":\"unit\",\"card\":90011120,\"atk\":3,\"hp\":3,\"evolved\":true},{\"kind\":\"unit\",\"card\":90011120,\"atk\":3,\"hp\":3,\"evolved\":true},{\"kind\":\"unit\",\"card\":90011120,\"atk\":3,\"hp\":3,\"evolved\":true}]}}"
+    let root = pls_decode(raw)
+    assert root.state.step(18)
+    let reloaded = pls_reload(root)
+    for idx in 0..2 {
+        let env = if idx == 0 { root.clone() } else { reloaded.clone() }
+        let u = env.state.players[0].board[1]
+        assert u.capacity == 2 && u.remaining == 1
+        assert env.state.step(2)
+        assert !pls_has_lethal(env.state, 0, 500)
+        assert env.state.step(18)
+        assert pls_eq_u64(pls_legal_list(env.state), [0, 12, 24])
+        assert env.state.step(24)
+        assert env.state.step(12)
+        assert env.state.players[1].hp == 3
+    }
+}
+
+test "live_rule_state::separate_hand_buffs_keep_their_expiry_and_totals_across_play" {
+    let e = pls_live_position([10001110])
+    e.state.players[0].mana = 2
+    e.state.players[0].hand[0] = add_stats_to_card(e.state.players[0].hand[0], 1, 1)
+    alter_hand_stats(mut e.state.players[0].held[0], 1, 1, 0)
+    e.state.players[0].hand[0] = add_stats_to_card(e.state.players[0].hand[0], 1, 1)
+    alter_hand_stats(mut e.state.players[0].held[0], 1, 1, DUR_UNTIL_END_OF_TURN)
+    let copy = pls_reload(e)
+    for idx in 0..2 {
+        let env = if idx == 0 { e.clone() } else { copy.clone() }
+        pls_play(mut env)
+        let u = env.state.players[0].board[0]
+        let a = env.state.players[0].perm[0]
+        assert u.attack == 4 && u.hp == 4 && a.buff_now == 1 && a.life_now == 1
+        pls_end(mut env)
+        let u2 = env.state.players[0].board[0]
+        assert u2.attack == 3 && u2.hp == 3
+    }
+}
+
+test "live_rule_state::second_player_refresh_marker_survives_either_viewer" {
+    let env = pls_live_position([])
+    env.state.players[0].turns = 5
+    pls_end(mut env)
+    pls_end(mut env)
+    assert env.state.first == 1 && env.state.players[0].turns >= 6
+    assert (pls_v3(env.state, 0)[1023] & 2) != 0 && (pls_v4(env.state, 0)[30] & 128) != 0
+    let rel = pls_reload(env)
+    assert rel.state.first == 1 && rel.state.players[0].turns >= 6
+    assert (pls_v3(rel.state, 0)[1023] & 2) != 0 && (pls_v4(rel.state, 0)[30] & 128) != 0
+    pls_end(mut env)
+    let from_first = pls_view_build(env, 1, 42)
+    assert from_first.state.first == 0 && from_first.state.players[1].turns >= 6
+    assert (pls_v3(from_first.state, 0)[1023] & 4) != 0 && (pls_v3(from_first.state, 0)[1023] & 2) == 0
+    assert (pls_v4(from_first.state, 0)[31] & 1) != 0 && (pls_v4(from_first.state, 0)[30] & 128) == 0
+}
+
+test "live_rule_state::aether_counts_distinct_deck_names_and_free_spaces_not_copies" {
+    let decks: Vec<Vec<i64>> = [
+        [10863110, 10962120, 10361120, 10863110, 10962120, 10361120, 10863110, 10962120, 10361120],
+        [10001110, 10001110, 10001110, 10001110, 10001110, 10001110, 10001110, 10001110, 10001110],
+        [10863110, 10962120, 10361120, 10863110, 10962120, 10361120, 10863110, 10962120, 10361120],
+        [10863110, 10962120, 10361120, 10863110, 10962120, 10361120, 10863110, 10962120, 10361120],
+        [10031310, 10002120],
+    ]
+    let already_list: [u64; 5] = [0, 0, 2, 4, 0]
+    let count_list: [u64; 5] = [3, 1, 2, 0, 0]
+    for c in 0..5 {
+        let deck = decks[c].clone()
+        let already = already_list[c]
+        let count = count_list[c]
+        let spec = project_live(pls_live_position([10264110]), 0, 12)
+        spec.me.class_id = 6
+        spec.me.deck = deck.clone()
+        let env = pls_build(spec)
+        for _ in 0..already { let _ = pls_summon(mut env, 0, 10001110) }
+        let restored = pls_reload(env)
+        for idx in 0..2 {
+            let e = if idx == 0 { env.clone() } else { restored.clone() }
+            pls_play(mut e)
+            let p: view Player = e.state.players[0]
+            assert p.count == already + 1 + count
+            assert p.left == deck.len() - count
+            let ids: Vec<u64> = []
+            for j in (already + 1)..p.count {
+                let id = p.board[j].id
+                if !ids.contains(id) { ids.push(id) }
+            }
+            assert ids.len() == count
+            for id in ids {
+                let orig_n: u64 = 0
+                for d in deck { if d.to_u64() == id { orig_n += 1 } }
+                let left_n: u64 = 0
+                for j in 0..p.left { if (deck_at(e.state, 0, j) >> 32) == id { left_n += 1 } }
+                assert left_n + 1 == orig_n
+            }
+            assert p.rally == already + 1 + count
+            assert project_live(e, 1, 12).opp.revealed.len() == count + 1
+        }
+    }
+}
+
+test "live_rule_state::exhausted_fresh_puppet_cannot_go_face_with_a_second_attack_after_reload" {
+    let original = pls_live_position([90034350])
+    original.state.players[0].sep = 1
+    let _ = pls_summon(mut original, 0, 90071110)
+    assert original.state.step(106)
+    let _ = pls_summon(mut original, 1, 10001110)
+    let _ = pls_summon(mut original, 1, 10001110)
+    assert original.state.step(11)
+    let rebuilt = pls_reload(original)
+    for idx in 0..2 {
+        let env = if idx == 0 { original.clone() } else { rebuilt.clone() }
+        assert env.state.players[0].board[0].remaining == 0
+        let obj = at_board(env.state, 0, 0)
+        assert env.state.step(1)
+        if env.state.request.count > 0 { pls_choose_object(mut env, obj) }
+        let m = env.state.mask()
+        assert m.contains(11)
+        assert !m.contains(10)
+    }
+}
+
+test "live_rule_state::griffon_gaining_storm_after_combat_clears_rush_but_does_not_refresh" {
+    let spec = project_live(pls_live_position([10062120]), 0, 17)
+    spec.me.class_id = 6
+    spec.me.evo = 1
+    spec.me.board.push(LiveBoard { kind: "amulet", card: 10963210 })
+    let e = pls_build(spec)
+    let _ = pls_summon(mut e, 1, 10001110)
+    pls_play(mut e)
+    assert e.state.step(41)
+    assert e.state.step(17)
+    assert (e.state.players[0].board[1].rush!=0)
+    assert e.state.step(40)
+    let copy = pls_reload(e)
+    for idx in 0..2 {
+        let env = if idx == 0 { e.clone() } else { copy.clone() }
+        let u = env.state.players[0].board[0]
+        assert (u.kw & 1) != 0
+        assert (u.rush==0)
+        assert (u.ready==0) && u.remaining == 0
+        grant_attacks(mut env.state.players[0].board[0], 2, false)
+        assert pls_can_attack_leader(env.state.players[0], 0)
+    }
+}
+
+test "live_rule_state::runecraft_rush_only_survives_mid_turn_reload_before_a_generated_second_attack" {
+    let spec = project_live(pls_live_position([10834110, 10931110]), 0, 0)
+    spec.me.class_id = 3
+    spec.me.hand_info[0].spellboost = 20
+    let env = pls_build(spec)
+    pls_play(mut env)
+    pls_play(mut env)
+    assert (env.state.players[0].hand[1] >> 32) == 90034350
+    let _ = pls_summon(mut env, 1, 10001120)
+    assert env.state.step(17)
+    let rebuilt = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { rebuilt.clone() }
+        let rush_obj = at_board(e.state, 0, 1)
+        assert e.state.step(2)
+        pls_choose_object(mut e, rush_obj)
+        let u = e.state.players[0].board[1]
+        assert u.remaining == 1
+        assert pls_can_attack_units(e.state.players[0], 1)
+        assert !pls_can_attack_leader(e.state.players[0], 1)
+        assert !e.state.mask().contains(16)
+    }
+}
+
+test "live_rule_state::evolving_a_veteran_does_not_extend_a_temporary_attack_restriction" {
+    let env = pls_live_position([])
+    env.state.players[0].sep = 1
+    let _ = pls_summon(mut env, 0, 10072110)
+    pls_end(mut env)
+    pls_end(mut env)
+    env.state.players[0].perm[0].ban = byte(env.state.turn)
+    assert env.state.step(106)
+    assert !pls_can_attack_leader(env.state.players[0], 0)
+    let copy = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { copy.clone() }
+        pls_end(mut e)
+        assert e.state.players[0].perm[0].ban == 0
+        assert pls_can_attack_leader(e.state.players[0], 0)
+        pls_end(mut e)
+        assert e.state.mask().contains(10)
+    }
+}
+
+test "live_rule_state::destroyed_artifact_history_drives_gilks_fanfare_after_reload" {
+    let e = pls_live_position([10871130])
+    let _ = pls_summon(mut e, 0, 90071130)
+    assert pls_effect_destroy(mut e, 0, 0, 1)
+    assert e.state.players[0].history.dead == 1
+    let copy = pls_reload(e)
+    for idx in 0..2 {
+        let env = if idx == 0 { e.clone() } else { copy.clone() }
+        pls_play(mut env)
+        assert env.state.players[0].cards == 1 && (env.state.players[0].hand[0] >> 32) == 90071130
+        assert project_live(env, 1, 0).opp.hand.is_empty()
+        assert env.state.players[0].destroyed == 1
+    }
+}
+
+test "live_rule_state::destroyed_crystal_is_restored_as_an_amulet_without_becoming_a_follower_death" {
+    let e = pls_live_position([10664110])
+    let mode = pls_crystallize_mode(10661110)
+    assert mode != 0
+    let form = FORMS[mode.to_u64()]
+    e.state.entities += 1
+    let u = Unit { id: 10661110, entity: e.state.entities.to_u32() }
+    let a = Permanent { amulet: 1, crystal: mode, countdown: form.countdown }
+    lost_amulet(mut e.state.players[0], u, a, 5, e.state.turn)
+    let copy = pls_reload(e)
+    for idx in 0..2 {
+        let env = if idx == 0 { e.clone() } else { copy.clone() }
+        assert env.state.players[0].history.dead == 0
+        pls_play(mut env)
+        assert env.state.players[0].count == 2
+        assert (env.state.players[0].perm[1].amulet!=0)
+        assert env.state.players[0].perm[1].crystal == mode
+        assert env.state.players[0].perm[1].countdown == form.countdown
+    }
+}
+
+test "live_rule_state::hand_and_board_retain_granted_immunity_during_mass_destruction" {
+    let e = pls_live_position([90072110, 10371110])
+    e.state.players[0].held[0].flags = e.state.players[0].held[0].flags | 1
+    e.state.players[0].held[0].ability = e.state.players[0].held[0].ability | 4
+    let copy = pls_reload(e)
+    for idx in 0..2 {
+        let env = if idx == 0 { e.clone() } else { copy.clone() }
+        pls_play(mut env)
+        assert (env.state.players[0].board[0].kw & 4) != 0
+        let after_play = pls_reload(env)
+        for j in 0..2 {
+            let t = if j == 0 { env.clone() } else { after_play.clone() }
+            pls_play(mut t)
+            assert t.state.players[0].count == 2
+            assert t.state.players[0].board[0].id == 90072110
+        }
+    }
+}
+
+test "live_rule_state::displayed_hand_stats_and_keywords_survive_the_next_play" {
+    let env = pls_live_position([10131110])
+    env.state.players[0].spells[0] = 3
+    refresh_price(mut env.state.players[0], 0)
+    env.state.players[0].hand[0] = add_stats_to_card(env.state.players[0].hand[0], 3, 3)
+    alter_hand_stats(mut env.state.players[0].held[0], 3, 3, 0)
+    env.state.players[0].held[0].ability = env.state.players[0].held[0].ability | 1
+    let copy = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { copy.clone() }
+        assert e.state.players[0].spells[0] == 3
+        assert project_live(e, 1, 0).opp.hand_info.is_empty()
+        pls_play(mut e)
+        let u = e.state.players[0].board[0]
+        assert u.attack == 4 && u.hp == 4
+        assert pls_can_attack_leader(e.state.players[0], 0)
+    }
+}
+
+test "live_rule_state::silenced_puppet_does_not_recover_its_end_listener_on_reload" {
+    let env = pls_live_position([])
+    let _ = pls_summon(mut env, 0, 90071110)
+    silence(mut env.state, 0, 0)
+    let copy = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { copy.clone() }
+        pls_end(mut e)
+        pls_end(mut e)
+        assert e.state.players[0].count == 1
+    }
+}
+
+test "live_rule_state::unused_extra_pp_is_refundable_after_reload" {
+    let env = pls_live_position([])
+    assert env.state.step(111)
+    let copy = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { copy.clone() }
+        let cap = e.state.players[0].maximum + bit_if((e.state.players[0].pending!=0) || (e.state.players[0].paid!=0), 1)
+        assert cap == 11
+        pls_end(mut e)
+        assert (e.state.players[0].bonus!=0)
+        assert e.state.players[0].uses == 0
+    }
+}
+
+test "live_rule_state::leader_attack_before_reload_is_still_seen_next_turn" {
+    let env = pls_live_position([10021110])
+    pls_play(mut env)
+    assert env.state.step(10)
+    let copy = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { copy.clone() }
+        assert e.state.players[0].attacks == 1
+        pls_end(mut e)
+        pls_end(mut e)
+        assert e.state.players[0].previous_face == 1
+    }
+}
+
+test "live_rule_state::once_per_turn_is_bound_to_each_listener_across_reloads" {
+    let env = pls_live_position([10031310, 10031310])
+    let _ = pls_summon(mut env, 0, 11021120)
+    pls_play(mut env)
+    assert env.state.players[1].hp == 18
+    let _ = pls_summon(mut env, 0, 11021120)
+    let copy = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { copy.clone() }
+        pls_play(mut e)
+        assert e.state.players[1].hp == 16
+    }
+}
+
+test "live_rule_state::emblem_listener_does_not_evolve_the_second_follower_after_reload" {
+    let spec = project_live(pls_live_position([10021110, 10021110]), 0, 1)
+    spec.me.emblems.push(LiveEmblem { id: "yuel_societte_dancing_duo" })
+    let env = pls_build(spec)
+    pls_play(mut env)
+    assert (env.state.players[0].board[0].evolved!=0)
+    let copy = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { copy.clone() }
+        pls_play(mut e)
+        assert (e.state.players[0].board[1].evolved==0)
+    }
+}
+
+test "live_rule_state::leader_damage_summaries_include_only_active_sources_and_have_the_correct_sign" {
+    let spec = project_live(pls_live_position([]), 0, 1)
+    spec.me.board.push(LiveBoard { kind: "unit", card: 10001110, atk: 2, hp: 2 })
+    spec.opp.leader_damage_modifiers.push(WireLeader {
+        value: LiveLeaderDamage {
+            mode: "additive",
+            amount: -1,
+            source: .Some(LiveDamageSource { side: 0, slot: 0, card: 10001110 }),
+        },
+        duration: "while_source_in_play",
+    })
+    let env = pls_build(spec)
+    assert pls_hit_leader(mut env, 1) == 0
+    pls_check_leader_damage_obs(env.state, 1, -1, false)
+    detach(mut env.state.players[0], 0)
+    assert pls_hit_leader(mut env, 1) == 1
+    pls_check_leader_damage_obs(env.state, 1, 0, false)
+}
+
+test "live_rule_state::damage_bound_to_one_of_two_identical_followers_keeps_its_source_across_both_views" {
+    let base = project_live(pls_live_position([]), 0, 1)
+    base.me.board.push(LiveBoard { kind: "unit", card: 10001110, atk: 2, hp: 2 })
+    base.me.board.push(LiveBoard { kind: "unit", card: 10001110, atk: 2, hp: 2 })
+    let spec_env = base.clone()
+    spec_env.opp.leader_damage_modifiers.push(WireLeader {
+        value: LiveLeaderDamage {
+            mode: "additive",
+            amount: 1,
+            source: .Some(LiveDamageSource { side: 0, slot: 1, card: 10001110 }),
+        },
+        duration: "while_source_in_play",
+        expires_for_player: .Some(0),
+    })
+    let spec_other = base
+    spec_other.opp.leader_damage_modifiers.push(WireLeader {
+        value: LiveLeaderDamage {
+            mode: "additive",
+            amount: 1,
+            source: .Some(LiveDamageSource { side: 0, slot: 0, card: 10001110 }),
+        },
+        duration: "while_source_in_play",
+        expires_for_player: .Some(0),
+    })
+    let env = pls_build(spec_env)
+    let other = pls_build(spec_other)
+    for viewer in 0..2 {
+        if viewer == 1 {
+            pls_end(mut env)
+            pls_end(mut other)
+        }
+        let copy = pls_view_build(env, viewer, 79)
+        assert pls_hit_leader(mut copy, 1 - viewer) == 2
+        assert public_key(env.state, viewer) != public_key(other.state, viewer)
+        assert state_key(env.state) != state_key(other.state)
+        let remove_source = copy.clone()
+        detach(mut remove_source.state.players[viewer], 1)
+        assert pls_hit_leader(mut remove_source, 1 - viewer) == 1
+        assert project_live(remove_source, viewer, 42).opp.leader_damage_modifiers.is_empty()
+        detach(mut copy.state.players[viewer], 0)
+        assert pls_hit_leader(mut copy, 1 - viewer) == 2
+        detach(mut copy.state.players[viewer], 0)
+        assert pls_hit_leader(mut copy, 1 - viewer) == 1
+    }
+}
+
+test "live_rule_state::damage_summary_keeps_bonus_under_a_temporary_zero_replacement" {
+    let e = pls_live_position([10474120, 10474120])
+    pls_play(mut e)
+    pls_end(mut e)
+    pls_end(mut e)
+    pls_play(mut e)
+    assert pls_hit_leader(mut e, 1) == 3
+    pls_check_leader_damage_obs(e.state, 1, 2, false)
+    pls_end(mut e)
+    let opponent = project_live(e, 1, 42)
+    opponent.me.hand.clear()
+    opponent.me.hand.push(10444120)
+    opponent.me.hand_info.clear()
+    opponent.me.pp = 10
+    opponent.me.max_pp = 10
+    let opp = pls_build(opponent)
+    let enh = pls_special_action(opp.state, 0, 0, MODE_ENHANCE)
+    assert enh < 112 && opp.state.step(enh)
+    let rel = pls_reload(opp)
+    for idx in 0..2 {
+        let env = if idx == 0 { rel.clone() } else { opp.clone() }
+        pls_check_leader_damage_obs(env.state, 0, 2, true)
+        assert pls_hit_leader(mut env, 0) == 0
+        pls_end(mut env)
+        pls_check_leader_damage_obs(env.state, 0, 2, true)
+        pls_end(mut env)
+        pls_check_leader_damage_obs(env.state, 0, 2, false)
+    }
+}
+
+test "live_rule_state::successive_michelles_report_only_the_old_pair_with_an_extra_barrier" {
+    let e = pls_live_position([10813110, 10813110])
+    pls_play(mut e)
+    pls_end(mut e)
+    pls_end(mut e)
+    pls_play(mut e)
+    let rel = pls_reload(e)
+    let exp_b: [bool; 5] = [true, true, true, true, false]
+    let exp_11: [u8; 5] = [1, 1, 0, 0, 0]
+    for idx in 0..2 {
+        let env = if idx == 0 { rel.clone() } else { e.clone() }
+        for viewer in 0..2 {
+            let bytes = pls_v3(env.state, viewer)
+            let start = 104 + viewer * 60
+            for slot in 0..5 {
+                let row = start + slot * 12
+                assert ((bytes[row + 7] & 16) != 0) == exp_b[slot]
+                assert bytes[row + 10] == 0
+                assert bytes[row + 11] == exp_11[slot]
+            }
+        }
+    }
+}
+
+test "live_rule_state::an_additional_barrier_changes_the_two_fang_lethal" {
+    let seen0_0: [u8; 1024] = [0; 1024]
+    let seen0_1: [u8; 1024] = [0; 1024]
+    let seen1_0: [u8; 1024] = [0; 1024]
+    let seen1_1: [u8; 1024] = [0; 1024]
+    for charges in 1..=2 {
+        let raw = "{\"first\":1,\"turn\":16,\"me\":{\"turns_started\":8,\"class_id\":4,\"hp\":18,\"pp\":0,\"max_pp\":10,\"evo\":0,\"super_evo\":0,\"extra_pp_available\":false,\"hand\":[90044320,90044320],\"deck\":[10001110],\"board\":[{\"kind\":\"unit\",\"card\":10001130,\"atk\":4,\"hp\":5}]},\"opp\":{\"turns_started\":8,\"class_id\":6,\"hp\":4,\"deck_count\":20,\"board\":[{\"kind\":\"unit\",\"card\":10161120,\"atk\":2,\"hp\":1,\"max_hp\":3,\"barrier\":$charges}]}}"
+        let env = pls_decode(raw)
+        assert pls_eq_u64(pls_legal_list(env.state), [0, 1, 2, 11])
+        if charges == 1 {
+            seen0_0 = pls_v3(env.state, 0)
+            seen0_1 = pls_v3(env.state, 1)
+        } else {
+            seen1_0 = pls_v3(env.state, 0)
+            seen1_1 = pls_v3(env.state, 1)
+        }
+        let rel = pls_reload(env)
+        for idx in 0..2 {
+            let e = if idx == 0 { rel.clone() } else { env.clone() }
+            assert pls_has_lethal(e.state, 0, 1000) == (charges == 1)
+            assert e.state.step(1)
+            assert e.state.step(1)
+            if charges == 1 {
+                assert pls_eq_u64(pls_legal_list(e.state), [0, 10])
+                assert e.state.step(10)
+                assert e.state.players[1].hp == 0
+            } else {
+                assert pls_eq_u64(pls_legal_list(e.state), [0, 11])
+                let u = e.state.players[1].board[0]
+                assert (u.kw & 64) == 0 && u.spare == 0
+            }
+        }
+    }
+    let ch0: Vec<u64> = []
+    for i in 0..1024 { if seen0_0[i] != seen1_0[i] { ch0.push(i) } }
+    assert pls_eq_u64(ch0, [175]) && seen1_0[175] == 1
+    let ch1: Vec<u64> = []
+    for i in 0..1024 { if seen0_1[i] != seen1_1[i] { ch1.push(i) } }
+    assert pls_eq_u64(ch1, [115]) && seen1_1[115] == 1
+}
+
+test "live_rule_state::zooey_protection_expires_at_the_same_boundary_from_both_seats" {
+    let env = pls_live_position([10444120])
+    let enh = pls_special_action(env.state, 0, 0, MODE_ENHANCE)
+    assert enh < 112 && env.state.step(enh)
+    assert env.state.players[0].hp == 1
+    let copy = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { copy.clone() }
+        assert pls_hit_leader(mut e, 0) == 0
+        pls_end(mut e)
+        let opponent = pls_view_build(e, 1, 42)
+        for s in 0..2 {
+            let t = if s == 0 { e.clone() } else { opponent.clone() }
+            let protected: u64 = if s == 0 { 0 } else { 1 }
+            pls_check_leader_damage_obs(t.state, protected, 0, true)
+            assert pls_hit_leader(mut t, protected) == 0
+            pls_end(mut t)
+            pls_check_leader_damage_obs(t.state, protected, 0, false)
+            assert pls_hit_leader(mut t, protected) == 1
+        }
+    }
+}
+
+test "live_rule_state::beelzebub_damage_bonus_persists_through_both_turns" {
+    let env = pls_live_position([10474120])
+    pls_play(mut env)
+    let copy = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { copy.clone() }
+        for _ in 0..2 {
+            pls_check_leader_damage_obs(e.state, 1, 1, false)
+            assert pls_hit_leader(mut e, 1) == 2
+            pls_end(mut e)
+        }
+        assert pls_hit_leader(mut e, 1) == 2
+    }
+}
+
+test "live_rule_state::temporary_hand_discount_and_attack_gain_expire_together" {
+    let env = pls_live_position([90021110, 10914120])
+    let _ = pls_summon(mut env, 0, 10122110)
+    pls_play(mut env)
+    let base = (definition(10122110).packed >> 14) & 127
+    let copy = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { copy.clone() }
+        assert (e.state.players[0].hand[0] & 127) == 8
+        assert e.state.players[0].board[0].attack == base + 1
+        pls_end(mut e)
+        assert (e.state.players[0].hand[0] & 127) == 9
+        assert e.state.players[0].board[0].attack == base
+    }
+}
+
+test "live_rule_state::compact_snapshot_keeps_a_granted_ambush_until_the_follower_attacks" {
+    let spec = project_live(pls_live_position([]), 0, 0)
+    spec.me.board.push(LiveBoard { kind: "unit", card: 90072120, atk: 1, hp: 5, ambush: .Some(true) })
+    spec.opp.board.push(LiveBoard { kind: "unit", card: 10001110, atk: 2, hp: 2 })
+    let env = pls_build(spec)
+    pls_end(mut env)
+    let u = env.state.players[0].board[0]
+    assert (u.kw & 16) != 0
+    assert !env.state.mask().contains(11)
+    pls_end(mut env)
+    let copy = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { copy.clone() }
+        assert (e.state.players[0].board[0].kw & 16) != 0
+        assert e.state.step(10)
+        assert (e.state.players[0].board[0].kw & 16) == 0
+        pls_end(mut e)
+        assert (e.state.players[0].board[0].kw & 16) == 0
+    }
+}
+
+test "live_rule_state::compact_snapshot_keeps_each_granted_barrier_charge_and_spends_it_once" {
+    let base = project_live(pls_live_position([]), 0, 0)
+    for count in 0..=2 {
+        let spec = base.clone()
+        spec.me.board.push(LiveBoard { kind: "unit", card: 10001110, atk: 2, hp: 3, barrier: .Some(count.to_i64()) })
+        let env = pls_build(spec)
+        pls_end(mut env)
+        let u = env.state.players[0].board[0]
+        let charges: u64 = if (u.kw & 64) != 0 { u.spare.to_u64() + 1 } else { 0 }
+        assert charges == count
+        assert ((u.kw & 64) != 0) == (count > 0)
+        for i in 0..=count {
+            let before = env.state.players[0].board[0].hp
+            effect_hit(mut env.state, 1, 0, 0, 1)
+            let actual = before - env.state.players[0].board[0].hp
+            assert actual == bit_if(i == count, 1)
+        }
+    }
+}
+
+test "live_rule_state::a_permanent_grant_over_the_spys_temporary_ambush_survives_expiry" {
+    let env = pls_live_position([10962110])
+    pls_play(mut env)
+    let alt = env.clone()
+    let obj = at_board(alt.state, 0, 0)
+    execute_effect(mut alt.state, Frame { seat: 0, source: obj }, Instruction { kind: OP_ADD_KEYWORD, target: T_SELF, keyword: 16, duration: 0 }, obj)
+    let rel_alt = pls_reload(alt)
+    let e1 = env.clone()
+    pls_end(mut e1)
+    pls_end(mut e1)
+    let e2 = alt.clone()
+    pls_end(mut e2)
+    pls_end(mut e2)
+    let e3 = rel_alt.clone()
+    pls_end(mut e3)
+    pls_end(mut e3)
+    assert (e1.state.players[0].board[0].kw & 16) == 0
+    assert (e2.state.players[0].board[0].kw & 16) != 0
+    assert (e3.state.players[0].board[0].kw & 16) != 0
+    assert state_key(env.state) != state_key(alt.state)
+    assert public_key(env.state, 0) != public_key(alt.state, 0)
+    assert public_key(env.state, 1) != public_key(alt.state, 1)
+    assert public_key(alt.state, 0) == public_key(rel_alt.state, 0)
+}
+
+test "live_rule_state::spy_loses_temporary_ambush_after_the_opponents_turn" {
+    let env = pls_live_position([10962110])
+    pls_play(mut env)
+    let copy = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { copy.clone() }
+        pls_end(mut e)
+        assert (e.state.players[0].board[0].kw & 16) != 0
+        pls_end(mut e)
+        assert (e.state.players[0].board[0].kw & 16) == 0
+    }
+}
+
+test "live_rule_state::knight_recovers_both_attacks_next_turn_after_spending_one" {
+    let env = pls_live_position([10021110, 10423310])
+    pls_play(mut env)
+    assert env.state.step(1)
+    assert env.state.step(45)
+    assert env.state.step(10)
+    let copy = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { copy.clone() }
+        assert e.state.players[0].board[0].remaining == 1
+        pls_end(mut e)
+        pls_end(mut e)
+        assert e.state.players[0].board[0].remaining == 2
+    }
+}
+
+test "live_rule_state::destroy_and_banish_grants_trigger_on_the_affected_players_end" {
+    let destroy = pls_target_enemy(10261120)
+    let spec = project_live(pls_live_position([]), 0, 1)
+    spec.me.board.push(LiveBoard { kind: "unit", card: 10704110, atk: 6, hp: 6, can_attack: .Some(true) })
+    spec.opp.board.push(LiveBoard { kind: "unit", card: 10002120, atk: 10, hp: 10 })
+    let banish = pls_build(spec)
+    assert banish.state.step(11)
+    for mode in 0..2 {
+        let exile = mode == 1
+        let orig = if exile { banish.clone() } else { destroy.clone() }
+        let restored = pls_reload(orig)
+        for idx in 0..2 {
+            let e = if idx == 0 { orig.clone() } else { restored.clone() }
+            pls_end(mut e)
+            assert e.state.players[1].count == 1
+            pls_end(mut e)
+            assert e.state.players[1].count == 0
+            assert e.state.players[1].history.banished == bit_if(exile, 1)
+            assert e.state.players[1].history.dead == bit_if(!exile, 1)
+        }
+    }
+}
+
+test "live_rule_state::lymaga_granted_damage_remains_on_each_target_across_a_seat_swap" {
+    let spec = project_live(pls_live_position([]), 0, 1)
+    spec.opp.board.push(LiveBoard { kind: "unit", card: 10002120, atk: 10, hp: 10 })
+    spec.opp.board.push(LiveBoard { kind: "unit", card: 10002120, atk: 10, hp: 10 })
+    let e = pls_build(spec)
+    let _ = pls_summon(mut e, 0, 10214120)
+    e.state.players[0].sep = 1
+    assert e.state.step(106)
+    for _ in 0..2 {
+        if e.state.request.count > 0 { assert e.state.step(45) }
+    }
+    let from_grant = pls_reload(e)
+    pls_end(mut e)
+    assert e.state.players[1].hp == 18
+    assert e.state.players[1].board[0].hp == 8 && e.state.players[1].board[1].hp == 8
+    pls_end(mut from_grant)
+    assert from_grant.state.players[1].hp == 18
+    assert from_grant.state.players[1].board[0].hp == 8 && from_grant.state.players[1].board[1].hp == 8
+    let copy = pls_view_build(e, 1, 2)
+    for idx in 0..2 {
+        let g = if idx == 0 { e.clone() } else { copy.clone() }
+        let pi: u64 = if idx == 0 { 1 } else { 0 }
+        pls_end(mut g)
+        assert g.state.players[pi].hp == 16
+        assert g.state.players[pi].board[0].hp == 6 && g.state.players[pi].board[1].hp == 6
+    }
+}
+
+test "live_rule_state::three_puppets_keep_their_granted_last_words_through_the_opponents_turn" {
+    let e = pls_live_position([10173130])
+    pls_play(mut e)
+    e.state.players[0].ep = 1
+    assert e.state.step(40)
+    let copy = pls_reload(e)
+    for idx in 0..2 {
+        let g = if idx == 0 { e.clone() } else { copy.clone() }
+        pls_end(mut g)
+        pls_end(mut g)
+        assert g.state.players[0].count == 1
+        assert g.state.players[1].hp == 14
+    }
+}
+
+test "live_rule_state::artifact_draw_granted_in_hand_survives_reloading_hand_or_board" {
+    let original = pls_live_position([10272310, 90071140])
+    assert original.state.step(1)
+    if original.state.request.count > 0 { assert original.state.step(45) }
+    assert original.state.players[0].held[0].last != 0
+    let hand_rel = pls_reload(original)
+    pls_play(mut original)
+    let board_rel = pls_reload(original)
+    for idx in 0..3 {
+        let e = if idx == 0 { original.clone() } else if idx == 1 { hand_rel.clone() } else { board_rel.clone() }
+        if e.state.players[0].count == 0 { pls_play(mut e) }
+        assert pls_effect_destroy(mut e, 0, 0, 1)
+        assert e.state.players[0].cards == 1
+    }
+}
+
+test "live_rule_state::wheel_of_fortune_does_not_repeat_used_options_after_reload" {
+    let spec = project_live(pls_live_position([10574110]), 0, 1)
+    spec.me.deck.clear()
+    for _ in 0..10 { spec.me.deck.push(10001110) }
+    spec.opp.emblems.push(LiveEmblem { id: "slaus_negative_wheel", countdown: .Some(3) })
+    let e = pls_build(spec)
+    pls_play(mut e)
+    for n in 1..=3 {
+        pls_end(mut e)
+        pls_end(mut e)
+        let copy = pls_reload(e)
+        for idx in 0..2 {
+            let g = if idx == 0 { e.clone() } else { copy.clone() }
+            if n == 3 {
+                assert g.state.players[1].emblems == 0
+                assert g.state.players[1].hp == 17
+            } else {
+                assert pls_popcount_u8(g.state.players[1].leader[0].random_a) == n
+            }
+            let mask = g.state.players[0].perm[0].random_b
+            assert pls_popcount_u8(mask) == n
+            let exported = export_random_choices(g.state.players[0].perm[0].random_a, mask)
+            assert exported.len() == 1
+        }
+        e = copy
+    }
+}
+
+test "live_rule_state::a_faith_keeps_its_granted_evolution_damage" {
+    let original = pls_faith_position("ancient_heavenspear", [10614120])
+    let copy = pls_reload(original)
+    for idx in 0..2 {
+        let e = if idx == 0 { original.clone() } else { copy.clone() }
+        e.state.players[0].ep = 1
+        assert e.state.step(40)
+        assert e.state.players[1].hp == 19
+    }
+}
+
+test "live_rule_state::a_faith_keeps_its_additional_mode_selection" {
+    let original = pls_faith_position("sham_nacha_entwining_faith", [10354110, 10852310])
+    let copy = pls_reload(original)
+    for idx in 0..2 {
+        let e = if idx == 0 { original.clone() } else { copy.clone() }
+        assert e.state.step(1)
+        assert e.state.step(45)
+        assert e.state.step(45)
+        assert e.state.request.count > 0
+        assert e.state.step(45)
+        assert e.state.request.count == 0
+    }
+}
+
+test "live_rule_state::unrelated_rule_operations_cannot_be_attached_as_grants" {
+    let spec = project_live(pls_live_position([10002120]), 0, 1)
+    spec.me.hand_info[0].granted_last_words.push(LiveGrant { card: 10272310, trigger: "play", index: 0 })
+    assert build_live(spec) is .None
+    spec.me.hand_info[0].granted_last_words.clear()
+    let f = LiveFaith { id: "ancient_eldsword" }
+    f.granted_abilities.push("sasanid_evolve_leader_damage")
+    spec.me.faiths.push(f)
+    assert build_live(spec) is .None
+}
+
+test "live_rule_state::destroying_a_summoned_copy_after_reload_keeps_its_public_derived_flag" {
+    let original = pls_live_position([10673110])
+    pls_play(mut original)
+    assert original.state.players[0].count == 3
+    let copy = pls_reload(original)
+    for idx in 0..2 {
+        let e = if idx == 0 { original.clone() } else { copy.clone() }
+        for _ in 0..3 {
+            assert pls_effect_destroy(mut e, 0, 0, 1)
+        }
+        let destroyed = project_live(e, 0, 0).me.destroyed
+        assert destroyed.len() == 3
+        assert !destroyed[0].derived && destroyed[1].derived && destroyed[2].derived
+    }
+}
+
+test "live_rule_state::a_new_turn_resets_the_listener_limit_but_not_the_activation_history" {
+    let e = pls_live_position([10031310, 10031310])
+    e.state.players[0].left = 10
+    for j in 0..10 {
+        deck_set(mut e.state, 0, j, definition(10001110).packed)
+        e.state.players[0].boosts_deck[j] = 0
+        e.state.players[0].deck_prices[j] = DeckPrice {}
+    }
+    build_bag(mut e.state, 0)
+    let _ = pls_summon(mut e, 0, 11021120)
+    pls_play(mut e)
+    pls_end(mut e)
+    pls_end(mut e)
+    let copy = pls_reload(e)
+    pls_play(mut e)
+    assert e.state.players[1].hp == 16
+    pls_play(mut copy)
+    assert copy.state.players[1].hp == 16
+    assert pls_board_wire(project_live(e, 0, 2).me.board) == pls_board_wire(project_live(copy, 0, 2).me.board)
+}
+
+test "live_rule_state::snowman_does_not_permanently_disable_attack" {
+    let env = pls_target_enemy(10132320)
+    pls_end(mut env)
+    let flipped = pls_view_build(env, 1, 3)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { flipped.clone() }
+        let pi: u64 = if idx == 0 { 1 } else { 0 }
+        assert !pls_can_attack_leader(e.state.players[pi], 0)
+        pls_end(mut e)
+        pls_end(mut e)
+        assert pls_can_attack_leader(e.state.players[pi], 0)
+        assert pls_can_attack_units(e.state.players[pi], 0)
+    }
+}
+
+test "live_rule_state::hand_discount_expires_even_when_the_card_spends_the_boundary_in_the_deck" {
+    let spec = project_live(pls_live_position([90011110, 10711120, 10914120]), 0, 7)
+    spec.me.class_id = 1
+    spec.me.deck.clear()
+    let e = pls_build(spec)
+    pls_play(mut e)
+    assert (e.state.players[0].hand[1] & 127) == 8
+    assert e.state.step(1)
+    if e.state.request.count > 0 { assert e.state.step(45) }
+    assert (deck_at(e.state, 0, 0) & 127) == 8
+    let restored = pls_reload(e)
+    for idx in 0..2 {
+        let env = if idx == 0 { e.clone() } else { restored.clone() }
+        assert (deck_at(env.state, 0, 0) & 127) == 8
+        pls_end(mut env)
+        pls_end(mut env)
+        let last = env.state.players[0].cards - 1
+        assert (env.state.players[0].hand[last] >> 32) == 10914120
+        assert (env.state.players[0].hand[last] & 127) == 9
+    }
+}
+
+test "live_rule_state::deck_discount_applies_to_the_next_draw_after_reload" {
+    let env = pls_live_position([10334120])
+    pls_play(mut env)
+    let restored = pls_reload(env)
+    for idx in 0..2 {
+        let e = if idx == 0 { env.clone() } else { restored.clone() }
+        draw_many(mut e.state, 0, 1)
+        drive(mut e.state)
+        assert (e.state.players[0].hand[0] & 127) == 0
+        assert project_live(e, 1, 5).opp.deck.is_empty()
+    }
+}
+
+test "live_rule_state::mjerrabaine_empty_draw_victory_is_preserved_for_both_seats" {
+    let env = pls_live_position([10304110])
+    env.state.players[0].ep = 1
+    pls_play(mut env)
+    assert env.state.step(40)
+    assert env.state.players[0].left == 76
+    env.state.players[0].left = 0
+    build_bag(mut env.state, 0)
+    let copy = pls_reload(env)
+    let other = pls_view_build(env, 1, 10)
+    for idx in 0..3 {
+        let e = if idx == 0 { env.clone() } else if idx == 1 { copy.clone() } else { other.clone() }
+        let pi: u64 = if idx == 2 { 1 } else { 0 }
+        draw_many(mut e.state, pi, 1)
+        drive(mut e.state)
+        assert e.state.winner == pi.to_u8()
+    }
+}

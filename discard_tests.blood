@@ -1,0 +1,114 @@
+namespace swb
+
+priv fn discard_game(id:u64,material:u64,n:u64,hp:u64) ->Battle {
+    let g=scenario(313,10)
+    g.turn=16
+    g.first=1
+    g.players[0].turns=8
+    g.players[0].class_id=4
+    g.players[0].hp=16
+    g.players[0].left=n
+    g.players[1].left=12
+    g.players[1].turns=8
+    g.players[1].hp=hp
+    for i in 0..n { g.deck[i]=definition(10001110).packed }
+    place(mut g,1,10002120)
+    g.players[1].board[0].attack=2
+    give(mut g,0,id)
+    give(mut g,0,material)
+    g.tape.enabled=1
+    g
+}
+
+test "discard_timing::mode_draws_and_discounts_before_the_discarded_card_returns" {
+    for i in 0..2 {
+        let id:u64=if i==0 { 10643310 } else { 10641310 }
+        let price:u64=if i==0 { 5 } else { 2 }
+        let g=discard_game(10504110,id,10,15)
+        assert g.step(1) && g.players[0].cards==0 && g.request.count>0
+        assert g.players[0].history.gy==1 && (g.players[0].history.cemetery[0].flags&15)==7
+        let other=g.clone()
+        assert g.step(46)
+        assert g.players[0].cards==3
+        for j in 0..2 { check_slot(g.players[0],j,10001110,0) }
+        check_slot(g.players[0],2,id,price)
+        assert tape_index(g,34,false)<tape_index(g,3,false) && tape_index(g,3,false)<tape_index(g,4,false)
+        assert other.step(45)
+        for j in 0..8 { check_slot(other.players[0],j,10001110,2) }
+        check_slot(other.players[0],8,id,price)
+    }
+}
+
+test "discard_timing::overdraw_burns_the_returned_copy_not_the_eighth_draw" {
+    let g=discard_game(10504110,10643310,10,15)
+    give(mut g,0,10643310)
+    assert g.step(1) && g.step(45)
+    for j in 0..8 { check_slot(g.players[0],j,10001110,2) }
+    check_slot(g.players[0],8,10643310,5)
+    assert g.players[0].left==2 && tape_count(g,5)==1
+    assert g.tape.words[tape_index(g,5,false)+1]==10643310
+}
+
+test "discard_timing::drawing_from_an_empty_deck_precedes_the_discarded_damage_trigger" {
+    for count in 0..3 {
+        let g=discard_game(10504110,90044330,count,1)
+        assert g.step(1) && g.winner==2 && g.request.count!=0
+        assert g.step(46)
+        assert g.winner==bit_if(count<2,1) && g.players[1].hp==g.winner && g.request.count==0
+    }
+}
+
+test "discard_timing::waiting_for_a_second_target_cannot_heal_the_caster_or_hit_the_opponent" {
+    let g=discard_game(10642310,90044330,12,8)
+    assert g.step(1) && g.step(45) && g.request.count>0
+    assert g.players[0].hp==16 && g.players[1].hp==8
+    assert g.step(45) && g.players[1].count==0
+    assert g.players[0].hp==17 && g.players[1].hp==7
+    assert tape_index(g,20,false)<tape_index(g,16,false)
+}
+
+test "discard_timing::fanfare_uses_remaining_hand_space_before_discarded_text" {
+    let g=discard_game(10644110,10641310,12,8)
+    for _ in 0..7 { give(mut g,0,10001110) }
+    assert g.step(1) && g.step(45)
+    check_slot(g.players[0],7,10642310,1)
+    check_slot(g.players[0],8,10642310,1)
+    assert g.tape.words[tape_index(g,5,false)+1]==10641310
+}
+
+test "discard_timing::paired_discards_keep_the_order_in_which_the_cards_left_the_hand" {
+    let ids:[u64;2]=[10641310,10643310]
+    let prices:[u64;2]=[2,5]
+    for i in 0..2 {
+        let g=discard_game(10844120,ids[i],12,8)
+        give(mut g,0,ids[1-i])
+        assert g.step(1) && g.step(45) && g.step(45)
+        assert g.players[0].cards==2
+        check_slot(g.players[0],0,ids[i],prices[i])
+        check_slot(g.players[0],1,ids[1-i],prices[1-i])
+        assert tape_count(g,34)==2 && tape_index(g,18,true)<tape_index(g,4,false)
+    }
+}
+
+test "discard_timing::discard_effects_do_not_run_after_the_discarding_ability_ends_the_game" {
+    let g=discard_game(10844120,10641310,12,4)
+    give(mut g,0,10643310)
+    assert g.step(1) && g.step(45) && g.step(45)
+    assert g.winner==0 && g.players[0].cards==0 && tape_count(g,4)==0
+}
+
+test "discard_timing::damage_and_discard_cost_are_preserved_across_the_trigger_delay" {
+    for i in 0..3 {
+        let g=discard_game(10643110,10643310,12,8)
+        let price:u64=7-2*i
+        price_hand(mut g,0,1,Instruction {mode:COST_SET},price.to_i64())
+        assert g.step(1) && g.step(45)
+        assert g.players[1].board[0].hp==4
+        if price==3 { assert g.players[0].cards==0 }
+        else {
+            assert g.players[0].cards==1
+            check_slot(g.players[0],0,10643310,price-2)
+            assert tape_index(g,18,false)<tape_index(g,4,false)
+        }
+    }
+}

@@ -1,0 +1,345 @@
+namespace swb
+
+// References include the owner and zone. Board serials belong to one
+// incarnation only. Moving an object to another zone ends the old reference.
+priv const REF_BOARD:u8=1
+priv const REF_HAND:u8=2
+priv const REF_LEADER:u8=3
+priv const REF_GRAVE:u8=4
+priv const REF_EMBLEM:u8=5
+priv const REF_FAITH:u8=6
+
+priv fn object(zone:u8, owner:u64, key:u32) -> u32 {
+    (key<<4) | (zone.to_u32()<<1) | owner.to_u32()
+}
+
+priv fn area(obj:u32) ->u8 { ((obj>>1)&7).to_u8() }
+priv fn owner_of(obj:u32) ->u64 { (obj&1).to_u64() }
+priv fn at_board(g:Battle,s:u64,j:u64) -> u32 {
+    if j>=g.players[s].count { return 0 }
+    object(REF_BOARD,s,g.players[s].board[j].serial)
+}
+priv fn locate(g:Battle,obj:u32) -> u64 {
+    if area(obj)!=REF_BOARD { return 5 }
+    find_unit(g.players[owner_of(obj)],obj>>4)
+}
+
+@repr(C) @derive(Copy)
+priv struct CardState {
+    entity:u32=0
+    revision:u16=0
+    baseline:i16=0
+    display:u16=0
+    ability:u16=0
+    last:u16=0
+    extra_last:u16=0
+    fusion:u16=0
+    cost:i16=0
+    atk:i16=0
+    hp:i16=0
+    progress:u16=0
+    public_atk:i16=0
+    public_hp:i16=0
+    public_cost:i16=0
+    tutor_source:u16=0
+    retired_keywords:u16=0
+    restore_keywords:u16=0
+    expires_now:u16=0
+    expires_later:u16=0
+    buff_now:i16=0
+    buff_later:i16=0
+    life_now:i16=0
+    life_later:i16=0
+    known_copy:u16=0
+    copy_history:u16=0
+    copy_filter:u16=0
+    deck_step:u16=0
+    folded:i16=0
+    folded_timed:i16=0
+    public_ability:u16=0
+    random_public:u16=0
+    fused_at:u8=0
+    origin:u8=0
+    flags:u8=0
+    gauge:u8=0
+    reset_at:u8=0
+    activated:u8=0
+    copy_kind:u8=0
+    copy_group:u8=0
+    copy_link:u8=0
+    anonymous_width:u8=0
+    source_token:u8=0
+    known_more:u8=0
+    known_less:u8=0
+    timed_more:u8=0
+    timed_less:u8=0
+    public_boost:u8=0
+    public_evo:u8=0
+    public_flags:u8=0
+}
+
+@repr(C) @derive(Copy)
+priv struct Permanent {
+    tribes:u32=0
+    life_start:i16=0
+    extra_last:u16=0
+    extra_end:u16=0
+    granted_attack:u16=0
+    minus:u16=0
+    restore_keywords:u16=0
+    progress:u16=0
+    retired_keywords:u16=0
+    expires_now:u16=0
+    expires_later:u16=0
+    buff_now:i16=0
+    buff_later:i16=0
+    life_now:i16=0
+    life_later:i16=0
+    last:u16=0
+    turn_end:u16=0
+    fusion:u16=0
+    used_at:u8=0
+    amulet:u8=0
+    reanimated:u8=0
+    copied:u8=0
+    transformed:u8=0
+    turn_timing:u8=0
+    leave_timing:u8=0
+    crystal:u8=0
+    countdown:u8=0
+    activated:u8=0
+    clues:u8=0
+    earth:u8=0
+    silenced:u8=0
+    no_last:u8=0
+    immune:u8=0
+    ban:u8=0
+    ban_units:u8=0
+    ban_leader:u8=0
+    no_target:u8=0
+    banish_timing:u8=0
+    destroy_timing:u8=0
+    start_owner:u8=0
+    ignore_ward:u8=0
+    need_overflow:u8=0
+    leave:u8=0
+    until:u8=0
+    random_a:u8=0
+    random_b:u8=0
+    leave_cause:u8=0
+    aura_damage:i8=0
+    aura_target:u8=0
+}
+
+@repr(C) @derive(Copy)
+priv struct LedgerEntry {
+    token:u16=0
+    turn:u8=0
+    source:u8=0
+    kind:u8=0
+    flags:u8=0
+    entity:u16=0
+}
+
+@repr(C) @derive(Copy)
+priv struct LeaderObject {
+    entity:u32=0
+    cid:u32=0
+    definition:u8=0
+    countdown:u8=0
+    faith:u8=0
+    bonus:u8=0
+    progress:u16=0
+    activated:u8=0
+    ability:u8=0
+    grant:u16=0
+    stacks:u8=0
+    order:u16=0
+    before:u8=0
+    used_second:u8=0
+    second:u16=0
+    random_a:u8=0
+    random_b:u8=0
+}
+
+@repr(C) @derive(Copy)
+priv struct Notice {
+    source:u32=0
+    target:u32=0
+    cid:u32=0
+    other:u32=0
+    kind:u8=0
+    seat:u8=0
+    cost:u8=0
+    category:u8=0
+    flags:u16=0
+    kw:u16=0
+    stamp:u16=0
+    revision:[u16;2]=[0;2]
+    tribes:u32=0
+    boards:[u16;2]=[0;2]
+    amount:u16=0
+    materials:u16=0
+    abilities:u8=0
+    snapshot:u8=0
+}
+
+// The same stack owns source abilities, suspended decisions and continuations
+// after a listener, a play, an attack or a turn window. A pc is advanced only
+// after all required choices for that instruction have been accepted.
+@repr(C) @derive(Copy)
+priv struct Frame {
+    dealer:u32=0
+    merge:u32=0
+    emblem:u32=0
+    id:u32=0
+    source:u32=0
+    event:u32=0
+    event_id:u32=0
+    saved:u8=0
+    event_cost:u8=0
+    target:u32=0
+    pc:u16=0
+    mark:u16=0
+    flags:u16=0
+    attack:u16=0
+    health:u16=0
+    fusion:u16=0
+    limit:u16=0
+    counter:u16=0
+    tag:u8=0
+    phase:u8=0
+    seat:u8=0
+    trigger:u8=0
+    price:u8=0
+    spells:u8=0
+    count:u8=0
+    distinct:u8=0
+    index:u8=0
+    active:u8=0
+    history:u8=0
+    rally:u16=0
+    origin:u8=0
+    data:u8=0
+    depth:u8=0
+    scope:u8=0
+    repeat:u8=0
+}
+
+@repr(C) @derive(Copy)
+priv struct Binding {
+    category:u8=0
+    snapshot:u8=0
+    last:u8=0
+    life:u16=0
+    kw:u16=0
+    subject:u32=0
+    card:u16=0
+    key:u8=0
+    kind:u8=0
+    amount:u16=0
+    cost:u8=0
+    scope:u8=0
+}
+
+@repr(C)
+priv struct Resolution {
+    stack:[Frame;48]=[Frame {};48]
+    top:u64=0
+    removed:[Unit;16]=[Unit {};16]
+    stripped:[Permanent;16]=[Permanent {};16]
+    snapshots:u64=0
+    bindings:[Binding;32]=[Binding {};32]
+    bound:u64=0
+    emitted:[Notice;64]=[Notice {};64]
+    read:u64=0
+    written:u64=0
+    events:[Notice;16]=[Notice {};16]
+    dispatch:u64=0
+    defer_events:u64=0
+    activating:u64=0
+    suspended:u64=0
+    suspended_stack:[u8;8]=[0;8]
+    accounting:u8=0
+    awaiting_dispatch:u8=0
+    waiting:[Notice;24]=[Notice {};24]
+    stored:u64=0
+    hold_entry:u8=0
+    turn_deferral:u8=0
+    prior_departure:u8=0
+    holding:u8=0
+    running:u64=0
+    steps:u64=0
+    pending_death:u64=0
+    last_count:u64=0
+    discard_count:u64=0
+    discarded:[Frame;16]=[Frame {};16]
+    mode:u64=0
+    mode_op:u64=0
+    selected:u64=0
+    picks:[u32;16]=[0;16]
+}
+
+priv fn hand_ref(p:Player,s:u64,j:u64) -> u32 {
+    if j>=p.cards { return 0 }
+    object(REF_HAND,s,p.held[j].entity)
+}
+priv fn hand_slot(g:Battle,obj:u32) -> u64 {
+    if area(obj)==REF_HAND {
+        let s=owner_of(obj)
+        for j in 0..g.players[s].cards {
+            if g.players[s].held[j].entity==(obj>>4) { return j }
+        }
+    }
+    9
+}
+
+priv fn definition(id:u64) -> CardInfo { BOOK[book_index(id)] }
+
+priv fn board_category(p:Player,j:u64) -> u8 {
+    if (p.perm[j].amulet!=0) { CARD_AMULET } else { CARD_FOLLOWER }
+}
+
+priv fn board_price(p:Player,j:u64) -> u64 {
+    let mode=p.perm[j].crystal
+    if mode==0 { definition(p.board[j].id).packed&127 }
+    else { FORMS[mode.to_u64()].cost.to_u64() }
+}
+
+priv fn subject_id(g:Battle,obj:u32) ->u64 {
+    let s=owner_of(obj)
+    if area(obj)==REF_BOARD {
+        let j=locate(g,obj)
+        if j<5 { return g.players[s].board[j].id }
+    }
+    if area(obj)==REF_HAND {
+        let j=hand_slot(g,obj)
+        if j<9 { return g.players[s].hand[j]>>32 }
+    }
+    0
+}
+
+priv fn stage(mut g:Battle,f:Frame) {
+    let n=g.flow.top
+    assert n<48
+    g.flow.stack[n]=f
+    g.flow.top+=1
+}
+
+priv fn frame_for(g:Battle,s:u64,source:u32,id:u64,trigger:u8) -> Frame {
+    let f=Frame { id:id.to_u32(),source,seat:byte(s),trigger,
+        pc:entrypoint(id,trigger).to_u16(),price:byte(definition(id).packed&127) }
+    if (g.trace.enabled!=0) { f.dealer=rule_entity(g,source) }
+    let i=locate(g,source)
+    if i<5 {
+        let u=g.players[s].board[i]
+        f.data=board_category(g.players[s],i)
+        f.attack=u.attack.to_u16()
+        f.health=u.hp.to_u16()
+        if (u.evolved!=0) { f.flags=f.flags|1 }
+        if (u.super!=0) { f.flags=f.flags|2 }
+        f.fusion=g.players[s].perm[i].fusion
+        if f.fusion!=0 { supply_fusion(g,mut f) }
+    }
+    f
+}

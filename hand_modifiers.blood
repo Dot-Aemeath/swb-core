@@ -1,0 +1,76 @@
+namespace swb
+
+// Keep the same expiry boundaries when a follower or an exact copy leaves
+// the hand. A short grant can temporarily override an earlier removal.
+priv fn alter_hand_keyword(mut h:CardState,card:CardInfo,op:Instruction) {
+    let bit=op.keyword
+    let keep=65535^bit
+    if op.kind==OP_REMOVE_KEYWORD {
+        h.retired_keywords=h.retired_keywords|bit
+        h.restore_keywords=h.restore_keywords&keep
+        h.ability=h.ability&keep
+        h.expires_now=h.expires_now&keep
+        h.expires_later=h.expires_later&keep
+        return
+    }
+    let present=(intrinsic(card)|h.ability)&(65535^h.retired_keywords)&bit
+    let permanent=present!=0 && ((h.expires_now|h.expires_later)&bit)==0
+    if op.duration==0 {
+        h.restore_keywords=h.restore_keywords&keep
+        h.expires_now=h.expires_now&keep
+        h.expires_later=h.expires_later&keep
+    } else if !permanent {
+        h.restore_keywords=h.restore_keywords|(h.retired_keywords&bit)
+        if op.duration==DUR_UNTIL_END_OF_OPPONENT_TURN {
+            h.expires_now=h.expires_now&keep
+            h.expires_later=h.expires_later|bit
+        } else if (h.expires_later&bit)==0 { h.expires_now=h.expires_now|bit }
+    }
+    h.retired_keywords=h.retired_keywords&keep
+    h.ability=h.ability|bit
+}
+
+priv fn alter_hand_stats(mut h:CardState,a:i64,b:i64,duration:u8) {
+    h.atk+=a.to_i16()
+    h.hp+=b.to_i16()
+    if duration==DUR_UNTIL_END_OF_TURN {
+        h.buff_now+=a.to_i16()
+        h.life_now+=b.to_i16()
+    } else if duration==DUR_UNTIL_END_OF_OPPONENT_TURN {
+        h.buff_later+=a.to_i16()
+        h.life_later+=b.to_i16()
+    }
+}
+
+priv fn expire_held(mut h:CardState) {
+    h.atk-=h.buff_now
+    h.hp-=h.life_now
+    h.buff_now=h.buff_later
+    h.life_now=h.life_later
+    h.buff_later=0
+    h.life_later=0
+    let expired=h.expires_now
+    h.ability=h.ability&(65535^expired)
+    h.retired_keywords=h.retired_keywords|(expired&h.restore_keywords)
+    h.restore_keywords=h.restore_keywords&(65535^expired)
+    h.expires_now=h.expires_later
+    h.expires_later=0
+}
+
+priv fn has_held_duration(h:CardState) ->bool {
+    h.buff_now!=0 || h.life_now!=0 || h.buff_later!=0 || h.life_later!=0 || h.expires_now!=0 || h.expires_later!=0
+}
+
+priv fn expire_hand_slot(mut p:Player,j:u64) {
+    let h=p.held[j]
+    if !has_held_duration(h) { return }
+    let stats=h.buff_now!=0 || h.life_now!=0
+    expire_held(mut h)
+    if stats {
+        let card=p.hand[j]
+        let c=definition(card>>32).packed
+        let reset=add_stats_to_card(c,h.atk.to_i64(),h.hp.to_i64())
+        p.hand[j]=(reset-(reset&127))|(card&127)
+    }
+    p.held[j]=h
+}

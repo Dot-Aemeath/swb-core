@@ -1,0 +1,339 @@
+namespace swb
+
+@overflow(wrap)
+priv fn hand_listener(id:u64) ->bool {
+    let j=definition(id).reactions.to_u64()
+    while j!=0 {
+        let r=REACTIONS[j]
+        if r.zone==ZONE_HAND { return true }
+        if r.more==0 { break }
+        j+=1
+    }
+    false
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn command_play(mut g:Battle,s:u64,index:u64,mode:u64) {
+    let card=g.players[s].hand[index]
+    let id=card>>32
+    let info=definition(id)
+    let form=FORMS[mode]
+    let enhanced=form.kind==MODE_ENHANCE
+    let cost=form_price(form,card&127)
+    let cat=form_category(info,form)
+    let held=g.players[s].held[index]
+    let spells=g.players[s].spells[index]
+    let gauge=g.players[s].turns+g.players[s].boosts[index].to_u64()+held.gauge.to_u64()
+    let known=g.players[s].created[index]
+    let concealed=private_origin(g.players[s],index)
+    let prior=g.players[s].rally
+    if (g.players[s].pending!=0) && cost==g.players[s].mana {
+        mark(mut g,12,s,0)
+        signal(mut g,EV_EXTRA_PP_USED,s,0,id,1)
+    }
+    player_play(mut g.players[s],index,cost)
+    g.flow.accounting=1
+    signal(mut g,EV_COMBO_CHANGED,s,object(REF_HAND,s,held.entity),id,1)
+    let spell=cat==CARD_SPELL
+    let pay=if mode==0 { 0 } else { cost }
+    let flavor:u64=if mode==0 { 0 } else { form.kind.to_u64()-1 }
+    note(mut g,if cat==CARD_FOLLOWER || enhanced { 6 } else { 7 },s,id,0,flavor,pay)
+    let source=object(REF_HAND,s,held.entity)
+    if !spell {
+        mark(mut g,if cat==CARD_AMULET { 30 } else { 8 },s,id)
+        source=enter_card(mut g,s,card,mode,(known!=0),true,held.entity)
+        inherit_hand(mut g,source,held)
+        set_origin(mut g,source,held.origin,concealed)
+    }
+    record_use(mut g.players[s],1,info.name,book_index(id).to_u16())
+    let base=info.packed-(info.packed&127)+form_base(info,form)
+    record_play(mut g.players[s].history,base,g.turn)
+    let ev=captured(g,EV_CARD_PLAYED,s,source,id)
+    ev.category=cat
+    ev.cost=byte(form_base(info,form))
+    if enhanced { ev.flags=ev.flags|SIGNAL_ENHANCED }
+    if (card&127)!=(info.packed&127) { ev.flags=ev.flags|SIGNAL_COST }
+    g.played=ev
+    let played=Frame { tag:JOB_PLAYED,id:id.to_u32(),source,seat:byte(s),data:cat,origin:byte(bit_if((known!=0),1)|bit_if(concealed,2)|bit_if(held.origin>=4,4)|bit_if((held.source_token!=0),8)) }
+    let auto=cat==CARD_FOLLOWER && suppress_enhance(g.players[s])
+    if auto { played.phase=1 }
+    stage(mut g,played)
+    let f=frame_for(g,s,source,id,if cat==CARD_FOLLOWER { TR_FANFARE } else { TR_PLAY })
+    f.data=cat
+    f.price=byte(card&127)
+    f.spells=spells
+    f.fusion=held.fusion
+    if f.fusion!=0 { supply_fusion(g,mut f) }
+    if cat==CARD_FOLLOWER { f.flags=f.flags|4
+        f.rally=prior.to_u16() }
+    if mode!=0 { f.pc=form.body }
+    if auto { f.pc=0 }
+    else if info.burst!=0 && (mode==0 || enhanced) && bursts_for(mut g,f,info,gauge) { f.pc=0 }
+    submit(mut g,f)
+    if spell { queue_boost(mut g,s,1) }
+    if cat==CARD_AMULET { initialize_stack(mut g,s,source,1) }
+    schedule_events(mut g)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn played_return(mut g:Battle,f:Frame) {
+    let s=f.seat.to_u64()
+    let id=f.id.to_u64()
+    if f.phase==1 {
+        let next=f
+        next.phase=0
+        stage(mut g,next)
+        let j=locate(g,f.source)
+        if j<5 { advance_follower(mut g,s,j,false,false) }
+        schedule_events(mut g)
+        return
+    }
+    let ev=g.played
+    g.played=Notice {}
+    if f.data==CARD_SPELL {
+        mark(mut g,10,s,id)
+        signal(mut g,EV_SPELL_RESOLVED,s,f.source,id,0)
+        grave_arrival(mut g,s,id,1,(f.origin&1)!=0,f.source>>4)
+        flag_arrival(mut g.players[s].history,(f.origin&2)!=0,(f.origin&4)!=0,(f.origin&8)!=0)
+    }
+    if observing(g) {
+        deliver(mut g,ev)
+        if f.data==CARD_SPELL && ev.snapshot!=0 {
+            deliver(mut g,g.flow.waiting[ev.snapshot.to_u64()-1])
+        }
+        if f.data!=CARD_SPELL {
+            ev.kind=if f.data==CARD_FOLLOWER { EV_FOLLOWER_SUMMONED } else { EV_AMULET_ENTERED }
+            ev.cost=byte(definition(id).packed&127)
+            deliver(mut g,ev)
+        }
+        schedule_events(mut g)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn command_attack(mut g:Battle,s:u64,i:u64,target:u64) {
+    let a=g.players[s].board[i]
+    let other=1-s
+    let t=if target!=0 { g.players[other].board[target-1] } else { Unit {} }
+    g.strike=AttackFrame { seat:s,attacker:a.serial,defender:t.serial,promoted:bit8((a.super!=0) && target!=0) }
+    record_use(mut g.players[s],2,definition(a.id).name,book_index(a.id).to_u16())
+    g.players[s].attacks+=1
+    if target==0 { g.players[s].face=1
+        g.players[s].face_count+=1 }
+    note(mut g,15,s,a.id,t.id,0,0)
+    if (a.kw&16)!=0 {
+        signal(mut g,EV_AMBUSH_LOST,s,at_board(g,s,i),a.id,0)
+        g.players[s].board[i].kw-=16
+    }
+    let ev=captured(g,EV_ATTACK_DECLARED,s,at_board(g,s,i),a.id)
+    if target!=0 { ev.target=object(REF_BOARD,other,t.serial) }
+    ev.other=t.id.to_u32()
+    stage(mut g,Frame { tag:JOB_ATTACK,seat:byte(s),source:ev.source,target:ev.target })
+    deliver(mut g,ev)
+    schedule_events(mut g)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn continue_attack(mut g:Battle,job:Frame) {
+    let s=job.seat.to_u64()
+    let other=1-s
+    let ai=locate(g,job.source)
+    if ai==5 { return }
+    let live=g.players[s].board[ai]
+    if job.phase==0 {
+        if live.remaining>0 { live.remaining-=1 }
+        live.spent=bit8(live.remaining==0)
+        live.ready=bit8((live.spent==0))
+        g.players[s].board[ai]=live
+        if job.target==0 {
+            if (g.trace.enabled!=0) {
+                g.trace.owner=live.entity
+                g.trace.card=live.id.to_u32()
+            }
+            let applied=leader_hit(mut g,s,other,live.attack,true)
+            if (g.trace.enabled!=0) { trace_hit(mut g,EV_DAMAGE_DEALT,s,live.entity,live.id,0,0,live.attack,applied,0) }
+            if (live.kw&32)!=0 && applied>0 { heal(mut g,s,applied,live.id) }
+            if g.players[other].hp==0 { g.winner=s }
+            return
+        }
+        let di=locate(g,job.target)
+        if di==5 { return }
+        let ev=captured(g,EV_COMBAT_STARTED,s,job.source,live.id)
+        ev.target=job.target
+        ev.other=g.players[other].board[di].id.to_u32()
+        let next=job
+        next.phase=1
+        stage(mut g,next)
+        deliver(mut g,ev)
+        schedule_events(mut g)
+    } else {
+        let di=locate(g,job.target)
+        if di<5 { exchange_hits(mut g,s,ai,di) }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn pending_words(mut g:Battle) {
+    let n=g.deferred.size
+    g.deferred.size=0
+    for j in 0..n {
+        let f=g.deferred.records[n-j-1]
+        if f.tag==JOB_RELEASE { stage(mut g,f) }
+        else { submit(mut g,f) }
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn finish_drive_winner(mut g:Battle) {
+    if g.players[0].emblems+g.players[1].emblems>0 {
+        for j in 0..g.flow.top {
+            let f=g.flow.stack[g.flow.top-j-1]
+            if f.tag==JOB_PROGRAM && f.emblem!=0 && (f.flags&8)!=0 { finish_emblem(mut g,f) }
+        }
+    }
+    if g.played.category==CARD_SPELL {
+        for j in 0..g.flow.top {
+            let f=g.flow.stack[j]
+            if f.tag==JOB_PROGRAM && f.source==g.played.source && f.pc!=0 { g.incomplete=1 }
+        }
+        if (g.incomplete==0) { g.players[g.played.seat.to_u64()].bonus_shadows+=1 }
+    }
+    g.strike=AttackFrame {}
+    g.request=Request {}
+    g.flow.top=0
+    g.flow.snapshots=0
+    g.flow.bound=0
+    g.flow.read=0
+    g.flow.written=0
+    g.flow.dispatch=0
+    g.flow.defer_events=0
+    g.flow.activating=0
+    g.flow.suspended=0
+    g.flow.accounting=0
+    g.flow.awaiting_dispatch=0
+    g.flow.stored=0
+    g.flow.hold_entry=0
+    g.flow.turn_deferral=0
+    g.flow.prior_departure=0
+    g.flow.holding=0
+    g.flow.running=0
+    g.flow.steps=0
+    g.flow.pending_death=0
+    g.flow.last_count=0
+    g.flow.discard_count=0
+    g.flow.mode=0
+    g.flow.mode_op=0
+    g.flow.selected=0
+    g.deferred.size=0
+}
+
+@overflow(wrap)
+priv fn drive(mut g:Battle) {
+    while g.winner==2 && g.request.count==0 {
+        if g.flow.top==0 {
+            if g.flow.read!=g.flow.written { schedule_events(mut g) }
+            else if g.deferred.size>0 { pending_words(mut g) }
+            else { break }
+        }
+        g.flow.steps+=1
+        if (g.trace.enabled!=0) { g.trace.steps+=1 }
+        assert g.flow.steps<=32768
+        g.flow.top-=1
+        let job=g.flow.stack[g.flow.top]
+        match job.tag {
+            JOB_RELEASE => deliver_notice(mut g,job),
+            JOB_ENTRIES => restart_entries(mut g),
+            JOB_PROGRAM => execute_instruction(mut g,job),
+            JOB_EVENTS => next_notice(mut g),
+            JOB_EVENT => next_stage(mut g,job),
+            JOB_LISTENER => listen(mut g,job),
+            JOB_LISTENER_END => { g.flow.defer_events-=1 },
+            JOB_PLAYED => played_return(mut g,job),
+            JOB_FROZEN => submit(mut g,job),
+            JOB_EMBLEM => react_emblem(mut g,job),
+            JOB_EXPIRE => retire_emblem(mut g,job),
+            JOB_BOOST => boost_next(mut g,job),
+            JOB_INVOKE => invocation(mut g,job),
+            JOB_LEAVE => turn_leave(mut g,job),
+            JOB_ATTACK => continue_attack(mut g,job),
+            JOB_TURN => turn_window(mut g,job),
+            JOB_OPEN => begin_phase(mut g,job),
+            JOB_REFRESH => opening_window(mut g),
+            JOB_SETTLE => {
+                if job.phase==1 {
+                    g.flow.turn_deferral=0
+                    g.flow.prior_departure=0
+                }
+                if g.deferred.size!=0 {
+                    stage(mut g,job)
+                    pending_words(mut g)
+                }
+                schedule_events(mut g)
+            },
+            _ => { assert false }
+        }
+    }
+    if g.request.count!=0 && g.winner==2 { suspend_callback(mut g) }
+    if g.winner!=2 {
+        finish_drive_winner(mut g)
+        return
+    }
+    if g.request.count==0 {
+        g.strike=AttackFrame {}
+        g.flow.suspended=0
+        g.flow.accounting=0
+        g.flow.awaiting_dispatch=0
+        g.flow.snapshots=0
+        g.flow.stored=0
+        g.flow.steps=0
+        g.flow.read=0
+        g.flow.written=0
+    }
+}
+
+@overflow(wrap)
+priv fn apply_legal(mut g:Battle,action:u64) {
+    let s=g.active()
+    if g.request.count>0 {
+        if g.request.kind==SELECT_GRAVE {
+            if action<63 {
+                let forward=action==62
+                g.request.page=if forward { g.request.page+1 } else { g.request.page-1 }
+                grave_page(mut g)
+                return
+            }
+            g.flow.picks[0]=g.request.objects[action-63]
+            g.flow.selected=1
+            g.request=Request {}
+        } else if g.request.kind==SELECT_FUSION { answer_fusion(mut g,action-45) }
+        else if !accept_choice(mut g,action-45) { return }
+    } else if action==0 {
+        command_end(mut g,s)
+    } else if action<=9 || (action>=79 && action<106) {
+        let index=if action>=79 { (action-79)/3 } else { action-1 }
+        let mode=if action>=79 { play_choices(g,s,index).special[(action-79)%3].to_u64() } else { 0 }
+        if mode==FORM_FUSION.to_u64() { begin_fusion(mut g,s,index) }
+        else { command_play(mut g,s,index,mode) }
+    } else if action<40 {
+        command_attack(mut g,s,(action-10)/6,(action-10)%6)
+    } else if action==111 {
+        mark(mut g,11,s,0)
+        signal(mut g,EV_EXTRA_PP_ACTIVATED,s,0,0,1)
+        g.players[s].pending=1
+        g.players[s].bonus=0
+        g.players[s].mana+=1
+    } else {
+        let sup=action>=106
+        let i=if sup { action-106 } else { action-40 }
+        if (g.players[s].perm[i].amulet!=0) { activate_amulet(mut g,s,i) }
+        else { advance_follower(mut g,s,i,sup,true)
+            schedule_events(mut g) }
+    }
+    drive(mut g)
+}

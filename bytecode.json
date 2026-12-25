@@ -1,0 +1,1734 @@
+{
+  "flags": {
+    "F": {
+      "requires_target": 1,
+      "requires_full_target_count": 2,
+      "exclude_source": 4,
+      "exclude_attack_target": 8,
+      "bind_successful_targets": 16,
+      "simultaneous_with_next": 32,
+      "distinct_card_names": 64,
+      "highest_base_cost_only": 128,
+      "include_leader": 256,
+      "set_attack": 512,
+      "set_health": 1024,
+      "graveyard_follower_only": 2048,
+      "allow_duplicate_targets": 4096
+    },
+    "PASS": {
+      "cannot_attack": 1,
+      "cannot_be_played": 2,
+      "cannot_be_destroyed_by_effects": 4,
+      "ignores_ward": 8,
+      "forces_enemy_ability_target": 16,
+      "banish_on_leave": 32,
+      "spellboost_cost_reduction": 64,
+      "incoming_damage_replacement": 128
+    }
+  },
+  "symbols": {
+    "OP": {
+      "add_attack_restriction": 1,
+      "add_card": 2,
+      "add_card_to_deck": 3,
+      "add_combo": 4,
+      "add_earth_sigils": 5,
+      "add_keyword": 6,
+      "add_leader_barrier": 7,
+      "add_leader_damage_modifier": 8,
+      "add_random_keywords": 9,
+      "add_shadows": 10,
+      "add_union_burst_gauge": 11,
+      "banish": 12,
+      "banish_deck_duplicates": 13,
+      "banish_deck_filtered": 14,
+      "banish_from_graveyard": 15,
+      "banish_hand": 16,
+      "banish_same_name": 17,
+      "buff_deck_cards": 18,
+      "buff_hand_card": 19,
+      "buff_unit": 20,
+      "change_cost": 21,
+      "change_deck_cost": 22,
+      "change_leader_max_health": 23,
+      "change_max_mana": 24,
+      "choose_one": 25,
+      "conditional": 26,
+      "consume_clues": 27,
+      "consume_faith": 28,
+      "copy_destroyed_followers_to_deck": 29,
+      "copy_destroyed_followers_to_hand": 30,
+      "copy_leftmost_hand_to_hand": 31,
+      "copy_random_enemy_deck_to_hand": 32,
+      "copy_to_hand": 33,
+      "damage_leader": 34,
+      "damage_unit": 35,
+      "destroy": 36,
+      "destroy_same_name": 37,
+      "discard": 38,
+      "distribute_damage": 39,
+      "draw": 40,
+      "draw_filtered": 41,
+      "earth_rite": 42,
+      "evolve_unit": 43,
+      "gain_emblem": 44,
+      "grant_attacks_per_turn": 45,
+      "grant_effect_destroy_immunity": 46,
+      "grant_faith_ability": 47,
+      "grant_faith_mode_selection_bonus": 48,
+      "grant_last_words": 49,
+      "grant_turn_end_ability": 50,
+      "grant_turn_end_banish": 51,
+      "grant_turn_end_destroy": 52,
+      "heal_leader": 53,
+      "heal_unit": 54,
+      "heal_unit_and_leader": 55,
+      "increase_countdown": 56,
+      "necromancy": 57,
+      "optional": 58,
+      "random_choice": 59,
+      "random_distribute": 60,
+      "reanimate": 61,
+      "redraw_hand": 62,
+      "reduce_countdown": 63,
+      "remove_all_abilities": 64,
+      "remove_all_emblems": 65,
+      "remove_emblem": 66,
+      "remove_keyword": 67,
+      "remove_last_words": 68,
+      "repeat": 69,
+      "replace_deck": 70,
+      "replay_source_fanfare": 71,
+      "restore_evolution_points": 72,
+      "restore_mana": 73,
+      "restore_super_evolution_points": 74,
+      "return_from_graveyard_to_hand": 75,
+      "return_to_deck": 76,
+      "return_to_hand": 77,
+      "select_targets": 78,
+      "set_empty_deck_outcome": 79,
+      "set_leader_max_health": 80,
+      "set_stats": 81,
+      "spellboost_hand": 82,
+      "spend_mana": 83,
+      "summon": 84,
+      "summon_copy": 85,
+      "summon_destroyed_amulets": 86,
+      "summon_destroyed_followers": 87,
+      "summon_event_source_copy": 88,
+      "summon_exact_copy": 89,
+      "summon_from_deck": 90,
+      "summon_from_graveyard": 91,
+      "summon_from_hand": 92,
+      "summon_hand_copy": 93,
+      "summon_source_card": 94,
+      "super_evolve_unit": 95,
+      "swap_stats": 96,
+      "target_exists": 97,
+      "transform": 98,
+      "transform_board_from_random_own_deck": 99,
+      "transform_deck_cards": 100,
+      "transform_hand_from_random_enemy_deck": 101,
+      "add_tribe": 102,
+      "grant_attack_ability": 103,
+      "grant_ignores_ward": 104
+    },
+    "T": {
+      "all_board": 1,
+      "all_enemy_hand": 2,
+      "all_enemy_units": 3,
+      "all_enemy_units_and_leader": 4,
+      "all_leaders": 5,
+      "all_own_amulets": 6,
+      "all_own_board": 7,
+      "all_own_emblems": 8,
+      "all_own_graveyard_cards": 9,
+      "all_own_hand": 10,
+      "all_own_units": 11,
+      "all_units": 12,
+      "any_board": 13,
+      "any_unit": 14,
+      "attack_target": 15,
+      "emblem_self": 16,
+      "enemy_board": 17,
+      "enemy_leader": 18,
+      "enemy_unit": 19,
+      "enemy_unit_or_leader": 20,
+      "event_source": 21,
+      "own_board": 22,
+      "own_graveyard_card": 23,
+      "own_hand": 24,
+      "own_leader": 25,
+      "own_unit": 26,
+      "previous_target": 27,
+      "random_any_unit": 28,
+      "random_any_unit_or_leader": 29,
+      "random_enemy_hand": 30,
+      "random_enemy_unit": 31,
+      "random_enemy_unit_or_leader": 32,
+      "random_own_board": 33,
+      "random_own_graveyard_card": 34,
+      "random_own_hand": 35,
+      "random_own_unit": 36,
+      "self": 37
+    },
+    "X": {
+      "add": 1,
+      "and": 2,
+      "any": 3,
+      "attack_target_exists": 4,
+      "board_has_other_card_with_event_source_base_cost": 5,
+      "bound_card_attack": 6,
+      "bound_card_cost": 7,
+      "bound_target_count": 8,
+      "bound_target_health": 9,
+      "compare": 10,
+      "constant": 11,
+      "controller_amulets_activated_this_turn": 12,
+      "controller_board_count": 13,
+      "controller_board_count_at_least": 14,
+      "controller_board_has": 15,
+      "controller_clues": 16,
+      "controller_combo": 17,
+      "controller_combo_at_least": 18,
+      "controller_cooperation_at_least": 19,
+      "controller_deck_has_no_duplicates": 20,
+      "controller_destroyed_follower_base_attack_sum_this_turn": 21,
+      "controller_destroyed_follower_base_health_sum_this_turn": 22,
+      "controller_earth_sigils": 23,
+      "controller_emblem_count": 24,
+      "controller_entered_follower_count": 25,
+      "controller_entered_follower_count_at_least": 26,
+      "controller_entered_follower_distinct_count": 27,
+      "controller_entered_follower_distinct_count_at_least": 28,
+      "controller_evolutions_this_match_at_least": 29,
+      "controller_follower_attacks_this_turn_at_most": 30,
+      "controller_follower_leader_attacks_last_turn": 31,
+      "controller_hand_count": 32,
+      "controller_hand_count_at_least": 33,
+      "controller_hand_same_current_cost_count_at_least": 34,
+      "controller_hand_top_base_cost_sum_greater_than_opponent": 35,
+      "controller_health_at_most": 36,
+      "controller_health_greater_than_opponent": 37,
+      "controller_max_mana_at_least": 38,
+      "controller_overflow": 39,
+      "controller_played_distinct_base_cost_count": 40,
+      "controller_super_evolution_unlocked": 41,
+      "distributed_value": 42,
+      "listener_activation_count_equals": 43,
+      "multiply": 44,
+      "negate": 45,
+      "not": 46,
+      "opponent_board_count": 47,
+      "opponent_leader_missing_health": 48,
+      "opponent_max_mana_at_least": 49,
+      "or": 50,
+      "source_attack": 51,
+      "source_card_type_is": 52,
+      "source_cost": 53,
+      "source_cost_equals": 54,
+      "source_evolved": 55,
+      "source_fusion_count_at_least": 56,
+      "source_fusion_distinct_name_count": 57,
+      "source_health": 58,
+      "source_health_at_most": 59,
+      "source_missing_health": 60,
+      "source_spellboost_count": 61,
+      "source_spellboost_count_at_least": 62,
+      "source_super_evolved": 63,
+      "subtract": 64,
+      "target_attack": 65,
+      "target_attack_at_most": 66,
+      "target_card_type_is": 67,
+      "target_has_keyword": 68,
+      "target_has_last_words": 69,
+      "target_health": 70,
+      "target_health_at_least": 71,
+      "target_health_at_most": 72,
+      "target_is_own": 73,
+      "controller_leader_damaged_this_turn": 74,
+      "controller_health": 75,
+      "opponent_health": 76,
+      "controller_deck_count": 77,
+      "source_emblem_countdown": 78
+    },
+    "EV": {
+      "turn_started": 1,
+      "turn_ended": 2,
+      "card_drawn": 3,
+      "card_played": 4,
+      "follower_summoned": 5,
+      "amulet_entered": 6,
+      "spell_resolved": 7,
+      "follower_evolved": 8,
+      "follower_super_evolved": 9,
+      "super_evolution_attack_bonus": 10,
+      "attack_declared": 11,
+      "combat_started": 12,
+      "damage_dealt": 13,
+      "damage_applied": 14,
+      "follower_destroyed": 15,
+      "amulet_destroyed": 16,
+      "game_ended": 17,
+      "card_banished": 18,
+      "card_added_to_hand": 19,
+      "card_added_to_deck": 20,
+      "card_returned_to_hand": 21,
+      "card_returned_to_deck": 22,
+      "card_discarded": 23,
+      "death_detected": 24,
+      "entity_left_play": 25,
+      "death_batch_start": 26,
+      "death_batch_end": 27,
+      "last_words_start": 28,
+      "last_words_complete": 29,
+      "damage_prevented": 30,
+      "barrier_consumed": 31,
+      "bane_triggered": 32,
+      "drain_healed": 33,
+      "leader_healed": 34,
+      "ambush_lost": 35,
+      "spellboosted": 36,
+      "graveyard_entered": 37,
+      "shadows_changed": 38,
+      "necromancy_activated": 39,
+      "reanimate_resolved": 40,
+      "graveyard_card_returned": 41,
+      "graveyard_card_summoned": 42,
+      "graveyard_card_banished": 43,
+      "cooperation_changed": 44,
+      "combo_changed": 45,
+      "earth_sigils_changed": 46,
+      "earth_sigils_merged": 47,
+      "earth_rite_activated": 48,
+      "earth_sigil_destroy_prevented": 49,
+      "effect_destroy_prevented": 50,
+      "card_fused": 51,
+      "hand_card_transformed": 52,
+      "hand_card_summoned": 53,
+      "card_ability_granted": 54,
+      "deck_card_cost_changed": 55,
+      "deck_card_transformed": 56,
+      "deck_duplicates_banished": 57,
+      "deck_replaced": 58,
+      "empty_deck_outcome_changed": 59,
+      "empty_deck_draw_resolved": 60,
+      "leader_max_health_changed": 61,
+      "board_card_transformed": 62,
+      "card_invoked": 63,
+      "amulet_activated": 64,
+      "faith_placed": 65,
+      "faith_value_changed": 66,
+      "faith_consumed": 67,
+      "faith_consume_failed": 68,
+      "faith_ability_granted": 69,
+      "faith_ability_triggered": 70,
+      "random_distribution_resolved": 71,
+      "random_choices_selected": 72,
+      "max_mana_changed": 73,
+      "extra_pp_activated": 74,
+      "extra_pp_used": 75,
+      "extra_pp_refunded": 76,
+      "extra_pp_refreshed": 77,
+      "evolution_points_restored": 78,
+      "super_evolution_points_restored": 79,
+      "union_burst_activated": 80,
+      "follower_healed": 81,
+      "follower_stats_increased": 82,
+      "follower_stats_decreased": 83,
+      "follower_damaged_survived": 84,
+      "amulet_countdown_changed": 85,
+      "follower_abilities_removed": 86,
+      "follower_last_words_removed": 87,
+      "leader_barrier_granted": 88,
+      "leader_damage_modifier_added": 89,
+      "emblem_gained": 90,
+      "emblem_removed": 91,
+      "emblem_triggered": 92,
+      "card_listener_triggered": 93,
+      "emblem_countdown_changed": 94,
+      "emblem_expired": 95,
+      "follower_attack_capacity_granted": 96,
+      "hand_follower_stats_increased": 97,
+      "union_burst_gauge_changed": 98,
+      "follower_turn_end_destroy_granted": 99,
+      "follower_turn_end_banish_granted": 100,
+      "follower_turn_end_ability_granted": 101,
+      "faith_mode_selection_bonus_granted": 102,
+      "mode_selected": 103,
+      "deck_followers_buffed": 104,
+      "leader_damaged": 105
+    },
+    "TR": {
+      "play": 1,
+      "fanfare": 2,
+      "last_words": 3,
+      "evolve": 4,
+      "super_evolve": 5,
+      "self_evolved": 6,
+      "self_super_evolved": 7,
+      "attack": 8,
+      "clash": 9,
+      "turn_start": 10,
+      "turn_end": 11,
+      "countdown_expired": 12,
+      "invoke": 13,
+      "activate": 14,
+      "discarded": 15,
+      "banished": 16
+    },
+    "WHEN": {
+      "owner_turn": 1,
+      "opponent_turn": 2,
+      "any_turn": 3
+    },
+    "REL": {
+      "self": 1,
+      "other": 2,
+      "any": 3
+    },
+    "WHO": {
+      "owner_event": 1,
+      "opponent_event": 2,
+      "any_event": 3
+    },
+    "ZONE": {
+      "board": 1,
+      "hand": 2,
+      "leader_area": 3
+    },
+    "PICK": {
+      "highest_attack": 1,
+      "highest_health": 2,
+      "lowest_health": 3,
+      "lowest_cost": 4,
+      "leftmost": 5,
+      "highest_cost": 6
+    },
+    "DUR": {
+      "until_end_of_turn": 1,
+      "until_end_of_opponent_turn": 2
+    },
+    "MODE": {
+      "enhance": 1,
+      "accelerate": 2,
+      "crystallize": 3
+    },
+    "COST": {
+      "add": 1,
+      "subtract": 2,
+      "set": 3,
+      "halve_round_up": 4
+    },
+    "CMP": {
+      "lt": 1,
+      "le": 2,
+      "eq": 3,
+      "ne": 4,
+      "ge": 5,
+      "gt": 6
+    },
+    "STACK": {
+      "allow": 1,
+      "replace": 2,
+      "ignore": 3
+    },
+    "CARD": {
+      "follower": 1,
+      "spell": 2,
+      "amulet": 3
+    }
+  },
+  "play_forms": [
+    null,
+    [
+      "enhance_4",
+      "enhance",
+      4
+    ],
+    [
+      "enhance_7",
+      "enhance",
+      7
+    ],
+    [
+      "enhance_6",
+      "enhance",
+      6
+    ],
+    [
+      "enhance_6",
+      "enhance",
+      6
+    ],
+    [
+      "enhance_9",
+      "enhance",
+      9
+    ],
+    [
+      "enhance_10",
+      "enhance",
+      10
+    ],
+    [
+      "enhance_4",
+      "enhance",
+      4
+    ],
+    [
+      "enhance_5",
+      "enhance",
+      5
+    ],
+    [
+      "enhance_4",
+      "enhance",
+      4
+    ],
+    [
+      "enhance_5",
+      "enhance",
+      5
+    ],
+    [
+      "enhance_7",
+      "enhance",
+      7
+    ],
+    [
+      "enhance_7",
+      "enhance",
+      7
+    ],
+    [
+      "enhance_8",
+      "enhance",
+      8
+    ],
+    [
+      "enhance_8",
+      "enhance",
+      8
+    ],
+    [
+      "enhance_8",
+      "enhance",
+      8
+    ],
+    [
+      "enhance_5",
+      "enhance",
+      5
+    ],
+    [
+      "enhance_8",
+      "enhance",
+      8
+    ],
+    [
+      "enhance_6",
+      "enhance",
+      6
+    ],
+    [
+      "enhance_10",
+      "enhance",
+      10
+    ],
+    [
+      "enhance_4",
+      "enhance",
+      4
+    ],
+    [
+      "enhance_6",
+      "enhance",
+      6
+    ],
+    [
+      "enhance_10",
+      "enhance",
+      10
+    ],
+    [
+      "enhance_4",
+      "enhance",
+      4
+    ],
+    [
+      "enhance_5",
+      "enhance",
+      5
+    ],
+    [
+      "enhance_6",
+      "enhance",
+      6
+    ],
+    [
+      "enhance_4",
+      "enhance",
+      4
+    ],
+    [
+      "enhance_7",
+      "enhance",
+      7
+    ],
+    [
+      "enhance_3",
+      "enhance",
+      3
+    ],
+    [
+      "enhance_7",
+      "enhance",
+      7
+    ],
+    [
+      "enhance_4",
+      "enhance",
+      4
+    ],
+    [
+      "enhance_3",
+      "enhance",
+      3
+    ],
+    [
+      "enhance_6",
+      "enhance",
+      6
+    ],
+    [
+      "enhance_3",
+      "enhance",
+      3
+    ],
+    [
+      "enhance_7",
+      "enhance",
+      7
+    ],
+    [
+      "enhance_8",
+      "enhance",
+      8
+    ],
+    [
+      "enhance_6",
+      "enhance",
+      6
+    ],
+    [
+      "enhance_6",
+      "enhance",
+      6
+    ],
+    [
+      "enhance_6",
+      "enhance",
+      6
+    ],
+    [
+      "enhance_8",
+      "enhance",
+      8
+    ],
+    [
+      "enhance_7",
+      "enhance",
+      7
+    ],
+    [
+      "crystallize_2",
+      "crystallize",
+      2
+    ],
+    [
+      "crystallize_1",
+      "crystallize",
+      1
+    ],
+    [
+      "crystallize_1",
+      "crystallize",
+      1
+    ],
+    [
+      "accelerate_2",
+      "accelerate",
+      2
+    ],
+    [
+      "accelerate_3",
+      "accelerate",
+      3
+    ],
+    [
+      "accelerate_4",
+      "accelerate",
+      4
+    ],
+    [
+      "enhance_4",
+      "enhance",
+      4
+    ],
+    [
+      "enhance_4",
+      "enhance",
+      4
+    ],
+    [
+      "enhance_5",
+      "enhance",
+      5
+    ],
+    [
+      "enhance_4",
+      "enhance",
+      4
+    ],
+    [
+      "enhance_6",
+      "enhance",
+      6
+    ],
+    [
+      "accelerate_3",
+      "accelerate",
+      3
+    ],
+    [
+      "enhance_5",
+      "enhance",
+      5
+    ],
+    [
+      "enhance_9",
+      "enhance",
+      9
+    ],
+    [
+      "accelerate_1",
+      "accelerate",
+      1
+    ],
+    [
+      "enhance_6",
+      "enhance",
+      6
+    ],
+    [
+      "enhance_7",
+      "enhance",
+      7
+    ],
+    [
+      "enhance_6",
+      "enhance",
+      6
+    ],
+    [
+      "enhance_8",
+      "enhance",
+      8
+    ],
+    [
+      "enhance_3",
+      "enhance",
+      3
+    ],
+    [
+      "crystallize_2",
+      "crystallize",
+      2
+    ],
+    [
+      "enhance_4",
+      "enhance",
+      4
+    ],
+    [
+      "crystallize_1",
+      "crystallize",
+      1
+    ],
+    [
+      "enhance_6",
+      "enhance",
+      6
+    ],
+    [
+      "enhance_4",
+      "enhance",
+      4
+    ],
+    [
+      "enhance_8",
+      "enhance",
+      8
+    ],
+    [
+      "enhance_7",
+      "enhance",
+      7
+    ],
+    [
+      "enhance_8",
+      "enhance",
+      8
+    ],
+    [
+      "enhance_1",
+      "enhance",
+      1
+    ]
+  ],
+  "confirmations": {
+    "2045": "是否抽1张卡牌？"
+  },
+  "source": "8f297f859f1ab89114630ee6d5746dda75c7c5a6c74ab6dece2aab9a17a7b4d6",
+  "bindings": {
+    "drawn_rustys": 1,
+    "remi_rami_golem": 2,
+    "first_super_ghost": 3,
+    "second_super_ghost": 4,
+    "selected_follower": 5,
+    "bandnight_discard": 6,
+    "reaper_ally": 7,
+    "reaper_enemy": 8,
+    "destroyed_amulets": 9,
+    "summoned_copies": 10,
+    "summoned_copy": 11,
+    "lymaga_restricted_followers": 12,
+    "lymaga_cursed_followers": 13,
+    "rose_drawn_follower": 14,
+    "first_knight": 15,
+    "second_knight": 16,
+    "guardian_golem": 17,
+    "pyrewyrm_blade_target": 18,
+    "ward_target": 19,
+    "puppet_cat_token": 20,
+    "banished_follower": 21,
+    "flight_artifact": 22,
+    "carnelia_artifact": 23,
+    "swordmasters_companion_return": 24,
+    "truth_research_target": 25,
+    "velharia_target": 26,
+    "summoned_congregant": 27,
+    "sham_nacha_stolen_follower": 28,
+    "selected_ally": 29,
+    "scarlet_and_blue_partner": 30,
+    "mireille_risette_summon": 31,
+    "elmott_target": 32,
+    "absorbed_card": 33,
+    "fediel_reanimate_two": 34,
+    "fediel_reanimate_one": 35,
+    "skybound_ally": 36,
+    "cassius_artifact": 37,
+    "selected_followers": 38,
+    "drawn_cards": 39,
+    "newfound_partner": 40,
+    "rofrad_copies": 41,
+    "altruistic_aristocrat_discard": 42,
+    "drawn_follower": 43,
+    "evolved_ward": 44,
+    "enhance_improved_puppet": 45,
+    "enhance_puppet": 46,
+    "soldier_1": 47,
+    "soldier_2": 48,
+    "soldier_3": 49,
+    "bane_soldier": 50,
+    "drain_soldier": 51,
+    "storm_soldier": 52,
+    "storm_spawn": 53,
+    "two_spawns": 54,
+    "first_crystalspawn": 55,
+    "second_crystalspawn": 56,
+    "summoned_bat": 57,
+    "eld_tome_selected": 58,
+    "kandima_selected": 59,
+    "summoned_alpha": 60,
+    "substandard_copy": 61,
+    "foolish_weapon": 62,
+    "inferior_toy": 63,
+    "clumsy_puppet": 64,
+    "babelon_discard": 65,
+    "thestae_distorted_follower": 66,
+    "first_steelclad": 67,
+    "second_steelclad": 68,
+    "ghost": 69,
+    "bat": 70,
+    "skeleton": 71,
+    "earring_target": 72,
+    "trident_target": 73,
+    "fanfare_knight": 74,
+    "evolve_knight": 75,
+    "silenced_target": 76,
+    "summoned_soulcure_sister": 77,
+    "edeth_replacement": 78,
+    "verdilia_castelle_summon": 79,
+    "kratos_replacement": 80,
+    "jailor_selected": 81,
+    "leafshadow_fairy": 82,
+    "virid_target": 83,
+    "phalanx_knight": 84,
+    "phalanx_knight_a": 85,
+    "phalanx_knight_b": 86,
+    "phalanx_knight_c": 87,
+    "phalanx_knight_d": 88,
+    "phalanx_knight_e": 89,
+    "commander_knight_a": 90,
+    "commander_knight_b": 91,
+    "researcher_subject_a": 92,
+    "researcher_subject_b": 93,
+    "researcher_subject_c": 94,
+    "philosopher_returned": 95,
+    "humane_summoned": 96,
+    "humane_added": 97,
+    "ripper_return": 98,
+    "lieutenant_copy": 99,
+    "reincarnation_fairy": 100,
+    "reincarnation_fairy_a": 101,
+    "reincarnation_fairy_b": 102,
+    "reincarnation_fairy_c": 103,
+    "nosche_mouse": 104,
+    "hyphae_draw_a": 105,
+    "hyphae_draw_b": 106,
+    "charge_knight_a": 107,
+    "charge_knight_b": 108,
+    "dilettante_newsie_a": 109,
+    "dilettante_newsie_b": 110,
+    "no_life_copy": 111,
+    "relocation_golem_a": 112,
+    "relocation_golem_b": 113,
+    "relocation_golem_c": 114,
+    "leizaut_discarded": 115,
+    "gravekeeper_departed": 116,
+    "amanuensis_ghost": 117,
+    "nocturne_ghost": 118,
+    "nocturne_skeleton": 119,
+    "solitary_target": 120,
+    "incohesive_puppet": 121,
+    "lineage_target": 122,
+    "depths_crystalspawn": 123,
+    "replacement_zombie": 124,
+    "manifestation_1": 125,
+    "manifestation_2": 126,
+    "selected_card": 127,
+    "himeka_repose_targets": 128,
+    "returned_illamrita": 129,
+    "istyndet_ally": 130,
+    "istyndet_enemy": 131,
+    "lapis_return": 132,
+    "laralem_crest_summon": 133,
+    "restful_ward_target": 134,
+    "rigor_skeleton": 135,
+    "summoned_zoe": 136
+  },
+  "options": [
+    [
+      "spellboost_twice",
+      "手牌魔力增幅2次"
+    ],
+    [
+      "earth_rite_buff",
+      "土之秘术1：本体+2/+2并获得守护"
+    ],
+    [
+      "draw_follower",
+      "抽取1张随从"
+    ],
+    [
+      "reanimate_2",
+      "亡者召还_2"
+    ],
+    [
+      "summon_knights",
+      "召唤铁甲骑士和骑士"
+    ],
+    [
+      "buff_followers",
+      "己方所有随从+1/+1"
+    ],
+    [
+      "earth_sigils",
+      "土之印+4"
+    ],
+    [
+      "heal",
+      "回复4点生命"
+    ],
+    [
+      "earth_rite_damage",
+      "土之秘术3：敌方全体4点伤害"
+    ],
+    [
+      "draw_2",
+      "抽取2张卡牌"
+    ],
+    [
+      "heal_4",
+      "回复己方主战者4点生命"
+    ],
+    [
+      "guardian_golem",
+      "召唤守护者巨像并使其获得屏障"
+    ],
+    [
+      "draw_three",
+      "抽取3张卡牌"
+    ],
+    [
+      "heal_four",
+      "回复自己的主战者4点生命值"
+    ],
+    [
+      "summon_foxes",
+      "召唤4个一尾狐"
+    ],
+    [
+      "destroy_and_heal",
+      "破坏随机4个敌方随从并回复4"
+    ],
+    [
+      "blade_necklace",
+      "黄金短剑与黄金项链"
+    ],
+    [
+      "goblet_boots",
+      "黄金之杯与黄金之靴"
+    ],
+    [
+      "damage_all",
+      "对所有敌方随从造成1点伤害"
+    ],
+    [
+      "buff_self",
+      "本随从+2/+2"
+    ],
+    [
+      "random_damage",
+      "对随机1个敌方随从造成3点伤害"
+    ],
+    [
+      "heal_two",
+      "回复自己的主战者2点生命值"
+    ],
+    [
+      "draw_one",
+      "抽取1张卡牌"
+    ],
+    [
+      "buff_random",
+      "随机使1个己方随从+1/+1"
+    ],
+    [
+      "draw_one",
+      "抽取1张卡牌"
+    ],
+    [
+      "buff_random",
+      "随机使1个己方随从+1/+1"
+    ],
+    [
+      "summon_rush",
+      "召唤同名随从并使该随从和本随从获得突进"
+    ],
+    [
+      "summon_ward",
+      "召唤同名随从并使该随从和本随从获得守护"
+    ],
+    [
+      "buff_copies",
+      "使所有己方混融的团结者+2/+2"
+    ],
+    [
+      "restore_mana",
+      "回复自己1点能量点"
+    ],
+    [
+      "draw_follower",
+      "抽取1张随从"
+    ],
+    [
+      "draw_three_cost_spell",
+      "抽取1张费用为3的法术"
+    ],
+    [
+      "damage_follower",
+      "对随机敌方随从造成4点伤害"
+    ],
+    [
+      "scream_spread",
+      "将绝叫的扩散加入手牌"
+    ],
+    [
+      "love_flight",
+      "将爱绝的飞翔加入手牌"
+    ],
+    [
+      "skyfarer_damage",
+      "对随机1个敌方随从造成5点伤害"
+    ],
+    [
+      "skyfarer_draw",
+      "抽取2张随从"
+    ],
+    [
+      "draw_heal",
+      "抽取1张卡牌并回复主战者1点生命"
+    ],
+    [
+      "attack_rush",
+      "使所有己方随从+1/+0并获得突进"
+    ],
+    [
+      "health_ward",
+      "使所有己方随从+0/+1并获得守护"
+    ],
+    [
+      "golden_super_evolve",
+      "本随从超进化"
+    ],
+    [
+      "golden_damage",
+      "对所有敌方随从造成4点伤害"
+    ],
+    [
+      "golden_heal",
+      "回复己方主战者4点生命"
+    ],
+    [
+      "leftmost_double_attack",
+      "最左皇家护卫随从每回合可攻击2次"
+    ],
+    [
+      "royal_barrier",
+      "所有皇家护卫随从+1/+1并获得屏障"
+    ],
+    [
+      "restore_pp_ep",
+      "回复2点PP与1点EP"
+    ],
+    [
+      "restore_leader",
+      "回复主战者6点生命值"
+    ],
+    [
+      "single",
+      "抽1张并对随机敌方随从造成4点伤害"
+    ],
+    [
+      "double",
+      "抽2张、随机2个敌方随从4点伤害并自伤2"
+    ],
+    [
+      "barrier",
+      "使其他所有己方随从获得屏障"
+    ],
+    [
+      "distribute_damage",
+      "按本随从攻击力分配伤害"
+    ],
+    [
+      "resonant_growth",
+      "随机其他己方随从与本体+1/+1"
+    ],
+    [
+      "resonant_damage",
+      "随机敌方随从受到3点伤害"
+    ],
+    [
+      "destroy_random",
+      "随机破坏1个敌方随从"
+    ],
+    [
+      "draw_two",
+      "抽取2张卡牌"
+    ],
+    [
+      "triple_damage",
+      "发动3次随机敌方随从4点伤害"
+    ],
+    [
+      "leader_damage",
+      "对敌方主战者造成4点伤害"
+    ],
+    [
+      "draw_eight",
+      "抽取8张卡牌"
+    ],
+    [
+      "draw_two_discount_eight",
+      "抽取2张卡牌，使其费用-8"
+    ],
+    [
+      "add_fairies",
+      "将2张妖精加入手牌"
+    ],
+    [
+      "restore_mana",
+      "回复2点能量"
+    ],
+    [
+      "distribute_damage",
+      "分配3点伤害"
+    ],
+    [
+      "summon_clay_golem",
+      "summon_clay_golem"
+    ],
+    [
+      "heal_leader",
+      "heal_leader"
+    ],
+    [
+      "gain_earth_sigils",
+      "gain_earth_sigils"
+    ],
+    [
+      "evolve_self",
+      "使本随从进化"
+    ],
+    [
+      "evolve_random_ward",
+      "使随机1个其他进化前守护随从进化并+1/+1"
+    ],
+    [
+      "reduce_hand_costs",
+      "reduce_hand_costs"
+    ],
+    [
+      "buff_allied_followers",
+      "buff_allied_followers"
+    ],
+    [
+      "heal_own_leader",
+      "heal_own_leader"
+    ],
+    [
+      "destroy_random_enemy_follower",
+      "destroy_random_enemy_follower"
+    ],
+    [
+      "damage_enemy_leader",
+      "damage_enemy_leader"
+    ],
+    [
+      "restore_mana",
+      "restore_mana"
+    ],
+    [
+      "buff_and_replay",
+      "buff_and_replay"
+    ],
+    [
+      "destroy",
+      "破坏随机1个攻击力最大的敌方随从"
+    ],
+    [
+      "summon",
+      "召唤1个新绿的妖精"
+    ],
+    [
+      "draw",
+      "抽取1张卡牌"
+    ],
+    [
+      "damage",
+      "对随机敌方随从造成3点伤害"
+    ],
+    [
+      "storm_spawn",
+      "召唤1个天晶魔手，使其+1/+0并获得疾驰"
+    ],
+    [
+      "two_spawns",
+      "召唤2个天晶魔手，使其+1/+0"
+    ],
+    [
+      "restore_ep",
+      "回复1点进化点"
+    ],
+    [
+      "damage_all",
+      "对所有敌方随从造成2点伤害"
+    ],
+    [
+      "squad_rush",
+      "其他己方随从+1/+0并获得突进"
+    ],
+    [
+      "squad_ward",
+      "其他己方随从+0/+1并获得守护"
+    ],
+    [
+      "earth_sigils",
+      "土之印+4"
+    ],
+    [
+      "earth_rite_damage",
+      "土之秘术2：敌方全体2点伤害"
+    ],
+    [
+      "damage_all",
+      "对所有敌方随从造成3点伤害"
+    ],
+    [
+      "draw_two",
+      "抽取2张卡牌"
+    ],
+    [
+      "evolve",
+      "本随从进化"
+    ],
+    [
+      "ambush",
+      "本随从获得潜行"
+    ],
+    [
+      "analyzing_artifact",
+      "解析的创造物"
+    ],
+    [
+      "ancient_artifact",
+      "古老的创造物"
+    ],
+    [
+      "damage",
+      "随机敌方随从3点伤害"
+    ],
+    [
+      "reanimate",
+      "亡者召还2"
+    ],
+    [
+      "buff",
+      "己方所有随从+1/+0"
+    ],
+    [
+      "banish_followers",
+      "使战场上的其他所有随从消失"
+    ],
+    [
+      "banish_amulets",
+      "使战场上的所有护符消失"
+    ],
+    [
+      "banish_emblems",
+      "使所有纹章消失"
+    ],
+    [
+      "damage",
+      "随机敌方随从4点伤害"
+    ],
+    [
+      "heal",
+      "回复2点生命"
+    ],
+    [
+      "damage_leader",
+      "对敌方主战者造成1点伤害"
+    ],
+    [
+      "heal_leader",
+      "回复己方主战者2点生命值"
+    ],
+    [
+      "damage_follower",
+      "对随机敌方随从造成3点伤害"
+    ],
+    [
+      "gain_shadows",
+      "使己方墓场+4"
+    ],
+    [
+      "leader_swing",
+      "对敌方主战者造成4点并回复4点生命"
+    ],
+    [
+      "board_and_ep",
+      "对所有敌方随从造成5点并回复1点进化点"
+    ],
+    [
+      "draw_two",
+      "抽取2张卡牌"
+    ],
+    [
+      "restore_two_mana",
+      "回复2点能量"
+    ],
+    [
+      "damage_followers",
+      "对所有敌方随从造成3点伤害"
+    ],
+    [
+      "damage_leader",
+      "对敌方主战者造成3点伤害"
+    ],
+    [
+      "heal_leader",
+      "回复己方主战者3点生命值"
+    ],
+    [
+      "random_damage",
+      "随机1个敌方随从4点伤害"
+    ],
+    [
+      "bounty_and_fairy",
+      "森林的奥秘和妖精加入手牌"
+    ],
+    [
+      "draw_heal",
+      "抽1张并回复3点"
+    ],
+    [
+      "shrink_enemies",
+      "对手所有随从-0/-4"
+    ],
+    [
+      "storm_self_damage",
+      "获得疾驰并对自己造成2点伤害"
+    ],
+    [
+      "ward_board_damage",
+      "获得守护并对对手所有随从造成8点伤害"
+    ],
+    [
+      "random_damage",
+      "随机3点伤害"
+    ],
+    [
+      "heal",
+      "回复2点"
+    ],
+    [
+      "damage_all",
+      "对所有敌方随从造成5点伤害"
+    ],
+    [
+      "summon_artifacts",
+      "召唤2个神秘的创造物"
+    ],
+    [
+      "earth_rite_ping",
+      "土之秘术1：随机2点伤害"
+    ],
+    [
+      "gain_sigils",
+      "土之印+2"
+    ],
+    [
+      "summon_mouse",
+      "召唤好奇的老鼠"
+    ],
+    [
+      "leftmost_attack",
+      "从左起2个随从+1/+0"
+    ],
+    [
+      "three_clues",
+      "3张神域的物证加入手牌"
+    ],
+    [
+      "random_damage",
+      "随机4点伤害"
+    ],
+    [
+      "damage_and_crest",
+      "随机4点伤害并获得纹章"
+    ],
+    [
+      "summon_bunny",
+      "召唤地害之兔"
+    ],
+    [
+      "bane",
+      "bane"
+    ],
+    [
+      "ward",
+      "ward"
+    ],
+    [
+      "draw",
+      "抽取1张卡牌"
+    ],
+    [
+      "damage",
+      "对随机敌方随从造成2点伤害"
+    ],
+    [
+      "destroy_damaged",
+      "破坏所有受伤的敌方随从"
+    ],
+    [
+      "freeze_enemy_hand",
+      "对手所有手牌费用+1"
+    ],
+    [
+      "summon_own_fox",
+      "summon_own_fox"
+    ],
+    [
+      "summon_own_falcon",
+      "summon_own_falcon"
+    ],
+    [
+      "summon_enemy_fox",
+      "summon_enemy_fox"
+    ],
+    [
+      "summon_enemy_falcon",
+      "summon_enemy_falcon"
+    ],
+    [
+      "increase_hand_costs",
+      "increase_hand_costs"
+    ],
+    [
+      "debuff_allied_followers",
+      "debuff_allied_followers"
+    ],
+    [
+      "damage_own_leader",
+      "damage_own_leader"
+    ],
+    [
+      "draw",
+      "抽2张卡牌"
+    ],
+    [
+      "damage",
+      "造成3点伤害"
+    ],
+    [
+      "draw_ok",
+      "抽1张卡牌"
+    ],
+    [
+      "damage_target",
+      "对敌方随从造成2点伤害"
+    ],
+    [
+      "draw",
+      "抽1张卡牌"
+    ],
+    [
+      "heal",
+      "恢复1点生命"
+    ]
+  ],
+  "emblems": {
+    "almaelys_affluent_strategist": 1,
+    "aria_lady_of_the_woods": 2,
+    "bandnight_anathema_of_flame": 3,
+    "belial_archangel_of_cunning": 4,
+    "burnite_anathema_of_ash": 5,
+    "charon_stygian_oarswoman": 6,
+    "congregant_of_repose": 7,
+    "corruption": 8,
+    "crescent_tube_ride": 9,
+    "crystal_gazing": 10,
+    "cutthroat_fluxblade_convict": 11,
+    "despair_manifest_marwynn": 12,
+    "dimensional_wanderer": 13,
+    "drache_aluzard_burning_blood": 14,
+    "dragons_vale_elder": 15,
+    "draw_emblem_demo": 16,
+    "elmott_remembrance_aflame": 17,
+    "erralde_signet_convict": 18,
+    "eudie_maiden_reborn": 19,
+    "fire_emblem_demo": 20,
+    "fruitless_testimony": 21,
+    "genius_alchemist_cagliostro": 22,
+    "gildaria_anathema_attunement": 23,
+    "great_hart_glacial_realm": 24,
+    "gremory_doom_dispeller": 25,
+    "heal_emblem_demo": 26,
+    "himeka_heir_to_repose": 27,
+    "hollowness_manifest_octrice": 28,
+    "hurricane_heavenly_grimnir": 29,
+    "illamrita_designated_target": 30,
+    "insomniac_witch": 31,
+    "istyndet_vs_mitilykket": 32,
+    "juno_visionary_alchemist": 33,
+    "kagemitsu_enduring_warrior": 34,
+    "krulle_heir_to_unkilling": 35,
+    "kukishiro_mistbloom": 36,
+    "lapinette_calamity_of_desolation": 37,
+    "lapis_shining_seraph": 38,
+    "laralem_anathema_of_gluttony": 39,
+    "lhynkal_wandering_fool": 40,
+    "lu_woh_light_personified": 41,
+    "maddening_benison": 42,
+    "magnified_malice": 43,
+    "majestic_conquest": 44,
+    "manifestation_of_ardent_destruction_galmieux": 45,
+    "max_act_emblem": 46,
+    "milteo_luzen_truth": 47,
+    "minimized_anxiety": 48,
+    "mjerrabaine_great_manifest": 49,
+    "neptune_arbiter_of_tides": 50,
+    "noeinhowell_hymnodic_detective": 51,
+    "noeinhowell_interrogation": 52,
+    "on_expire_emblem": 53,
+    "once_per_turn_emblem": 54,
+    "opponent_turn_emblem": 55,
+    "pascales_dance": 56,
+    "rejected_artes_bergent": 57,
+    "restful_affirmer": 58,
+    "restful_prayer": 59,
+    "rezeal_goddess_of_nacreheim": 60,
+    "rigor_of_the_nightblossom": 61,
+    "sandalphon_primarch_successor": 62,
+    "scope_turn_emblem": 63,
+    "sephie_maven_convict": 64,
+    "shymm_love_bewitched": 65,
+    "slaus_negative_wheel": 66,
+    "spirit_of_wadatsumi": 67,
+    "starry_sky": 68,
+    "thestae_anathema_of_distortion": 69,
+    "tico_mysterian_spellcrafter": 70,
+    "underground_bounty_hunter_balt": 71,
+    "unkei_goldbloom": 72,
+    "untamed_testimony": 73,
+    "valiant_edge": 74,
+    "verdilia_castelle_sisters": 75,
+    "weeping_paladin_wilbert": 76,
+    "wings_queen_titania": 77,
+    "yube_crestpetal": 78,
+    "yuel_societte_dancing_duo": 79,
+    "zoe_dazzling_hope": 80
+  },
+  "faith": {
+    "ancient_eldsword": 1,
+    "ancient_heavenspear": 2,
+    "ancient_tome": 3,
+    "eld_crystals": 4,
+    "sham_nacha_entwining_faith": 5
+  },
+  "instructions": {
+    "buff_unit": 130,
+    "draw": 88,
+    "destroy": 103,
+    "remove_keyword": 2,
+    "heal_leader": 62,
+    "draw_filtered": 26,
+    "add_keyword": 152,
+    "add_card": 146,
+    "add_combo": 3,
+    "evolve_unit": 46,
+    "damage_unit": 224,
+    "return_to_hand": 6,
+    "target_exists": 4,
+    "return_to_deck": 16,
+    "summon": 363,
+    "choose_one": 56,
+    "spellboost_hand": 13,
+    "earth_rite": 22,
+    "add_earth_sigils": 14,
+    "select_targets": 25,
+    "damage_leader": 59,
+    "change_max_mana": 7,
+    "conditional": 69,
+    "necromancy": 12,
+    "reanimate": 18,
+    "reduce_countdown": 8,
+    "banish": 24,
+    "restore_mana": 14,
+    "super_evolve_unit": 6,
+    "replace_deck": 2,
+    "set_stats": 6,
+    "distribute_damage": 14,
+    "change_cost": 21,
+    "gain_emblem": 83,
+    "transform": 10,
+    "repeat": 15,
+    "grant_attacks_per_turn": 7,
+    "buff_hand_card": 11,
+    "add_attack_restriction": 12,
+    "discard": 28,
+    "add_shadows": 2,
+    "summon_destroyed_amulets": 3,
+    "summon_from_deck": 7,
+    "summon_hand_copy": 4,
+    "grant_turn_end_destroy": 3,
+    "grant_last_words": 5,
+    "grant_turn_end_ability": 1,
+    "change_deck_cost": 2,
+    "summon_copy": 5,
+    "grant_effect_destroy_immunity": 1,
+    "banish_deck_duplicates": 1,
+    "summon_exact_copy": 3,
+    "remove_last_words": 6,
+    "banish_same_name": 1,
+    "heal_unit_and_leader": 1,
+    "heal_unit": 3,
+    "consume_faith": 4,
+    "grant_faith_mode_selection_bonus": 1,
+    "copy_to_hand": 5,
+    "add_leader_barrier": 1,
+    "summon_from_hand": 3,
+    "restore_evolution_points": 4,
+    "remove_all_abilities": 3,
+    "set_leader_max_health": 3,
+    "add_leader_damage_modifier": 2,
+    "remove_emblem": 3,
+    "add_union_burst_gauge": 1,
+    "copy_leftmost_hand_to_hand": 1,
+    "copy_random_enemy_deck_to_hand": 1,
+    "random_choice": 7,
+    "transform_board_from_random_own_deck": 1,
+    "add_card_to_deck": 3,
+    "banish_deck_filtered": 2,
+    "redraw_hand": 1,
+    "copy_destroyed_followers_to_hand": 3,
+    "transform_hand_from_random_enemy_deck": 1,
+    "add_random_keywords": 1,
+    "replay_source_fanfare": 2,
+    "grant_faith_ability": 2,
+    "increase_countdown": 7,
+    "grant_turn_end_banish": 2,
+    "transform_deck_cards": 1,
+    "remove_all_emblems": 1,
+    "restore_super_evolution_points": 1,
+    "copy_destroyed_followers_to_deck": 1,
+    "summon_destroyed_followers": 1,
+    "spend_mana": 1,
+    "summon_source_card": 1,
+    "consume_clues": 2,
+    "swap_stats": 1,
+    "summon_event_source_copy": 1,
+    "destroy_same_name": 1,
+    "random_distribute": 1,
+    "banish_hand": 1,
+    "change_leader_max_health": 1,
+    "set_empty_deck_outcome": 1,
+    "buff_deck_cards": 1,
+    "optional": 1,
+    "return_from_graveyard_to_hand": 1,
+    "summon_from_graveyard": 1,
+    "banish_from_graveyard": 1
+  },
+  "tables": {
+    "FILTERS": 98,
+    "EXPRESSIONS": 364,
+    "PROGRAM": 2060,
+    "BRANCHES": 151,
+    "REACTIONS": 199,
+    "TEXTS": 877,
+    "BOOK": 982,
+    "FORMS": 69,
+    "EMBLEMS": 80,
+    "FAITHS": 5,
+    "BURSTS": 20,
+    "FUSIONS": 9,
+    "TRANSFORMS": 9,
+    "INVOCATIONS": 2
+  }
+}

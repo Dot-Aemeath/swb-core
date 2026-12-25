@@ -1,0 +1,37 @@
+namespace swb
+
+test "Search keys redact secret slots without discarding public runtime changes" {
+    let a=scenario(81,7)
+    let i=give(mut a,1,10001110)
+    let b=a.clone()
+    b.players[1].hand[i]=definition(10001130).packed
+    let _unused=b.random.next()
+    assert public_key(a,0)==public_key(b,0)
+    assert state_key(a)!=state_key(b)
+    assert public_key(a,1)!=public_key(b,1)
+    let c=projection_for(a,0)
+    assert public_key(a,0)==public_key(c,0)
+    b.players[1].shown[i]=1
+    assert public_key(a,0)!=public_key(b,0)
+    let d=b.clone()
+    d.players[1].held[i].public_ability=4
+    assert public_key(b,0)!=public_key(d,0)
+}
+
+test "A shuffle hides positions while preserving deck modifiers in a projection" {
+    let a=scenario(57,4)
+    a.deck[0]=definition(10001110).packed
+    a.players[0].deck_prices[0]=DeckPrice {below_zero:2,baseline:-3}
+    a.players[0].boosts_deck[0]=3
+    let b=a.clone()
+    let rng=SearchRng.new(108)
+    permute_pile(mut b,0,mut rng)
+    assert public_key(a,0)==public_key(b,0)
+    assert public_key(a,1)==public_key(b,1)
+    let c=projection_for(b,0)
+    assert public_key(a,0)==public_key(c,0)
+    assert state_key(a)!=state_key(b)
+    a.players[0].deck_prices[0].baseline=-1
+    assert public_key(a,0)!=public_key(b,0)
+    assert public_key(a,1)==public_key(b,1)
+}

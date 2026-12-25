@@ -1,0 +1,60 @@
+namespace swb
+
+priv fn resource(mut g: Battle, s: u64, op: u64, amount: u64) {
+    if op==0 {
+        g.players[s].played+=amount
+        if amount>0 { signal(mut g,EV_COMBO_CHANGED,s,0,g.trace.card.to_u64(),amount) }
+        return
+    }
+    let gain=amount
+    if op==1 { g.players[s].bonus_shadows+=gain }
+    if op==2 {
+        let cap=g.players[s].maximum+bit_if((g.players[s].pending!=0) || (g.players[s].paid!=0),1)
+        gain=std.num.min(gain,cap-g.players[s].mana)
+        g.players[s].mana+=gain
+    }
+    if op==3 {
+        gain=std.num.min(gain,2-g.players[s].ep)
+        g.players[s].ep+=gain
+    }
+    if op==4 {
+        gain=std.num.min(gain,2-g.players[s].sep)
+        g.players[s].sep+=gain
+    }
+    if op==3 { signal(mut g,EV_EVOLUTION_POINTS_RESTORED,s,0,g.trace.card.to_u64(),gain) }
+    if op==4 { signal(mut g,EV_SUPER_EVOLUTION_POINTS_RESTORED,s,0,g.trace.card.to_u64(),gain) }
+    note(mut g,23+op,s,0,0,gain,amount)
+}
+
+priv fn boost_hand(mut p: Player, amount: u64) {
+    for j in 0..p.cards {
+        let c=p.hand[j]
+        let rate=spellboost_rate(c>>32)
+        if rate==0 { continue }
+        p.spells[j]=byte(p.spells[j].to_u64()+amount)
+        if rate==2 { refresh_price(mut p,j) }
+    }
+}
+
+priv fn distribute(mut g: Battle, s: u64, amount: u64, face: bool) {
+    let left=amount
+    for j in 0..g.players[1-s].count {
+        if left==0 { break }
+        if (g.players[1-s].perm[j].amulet!=0) { continue }
+        let n=std.num.min(left,g.players[1-s].board[j].hp)
+        effect_hit(mut g,s,1-s,j,n)
+        left-=n
+    }
+    if face && left>0 {
+        burn(mut g,s,1-s,left)
+        if g.winner!=2 { note(mut g,23,g.active(),0,0,g.winner,0) }
+    }
+    clear_dead(mut g,1-s,false)
+}
+
+priv fn grow_mana(mut g: Battle, s: u64, amount: u64) {
+    let gain=std.num.min(10-g.players[s].maximum,amount)
+    g.players[s].maximum+=gain
+    signal(mut g,EV_MAX_MANA_CHANGED,s,0,g.trace.card.to_u64(),gain)
+    note(mut g,28,s,0,0,gain,amount)
+}

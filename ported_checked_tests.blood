@@ -1,0 +1,104 @@
+namespace swb
+
+priv fn port_checked(s:u64,mulligan:bool) ->Lane {
+    let cards:[u64;80]=[definition(10001110).packed;80]
+    let l=fixed_first(SeedTable.new(),cards,11,2,2,s)
+    if !mulligan {
+        assert advance(mut l,45) && advance(mut l,45)
+        l.steps=0
+    }
+    l.state.tape.enabled=1
+    l.state.trace.enabled=1
+    l
+}
+
+priv fn port_reject(mut l:Lane,c:CheckedCommand) {
+    let version=l.steps
+    let old=l.state.clone()
+    let legal=lane_mask(l)
+    let index=command_index(l.state,c)
+    assert index>=112 || !legal.contains(index)
+    assert !checked_step(mut l,c)
+    assert l.steps==version && (l.truncated==0)
+    port_equal_mask(legal,lane_mask(l))
+    let current=l.state
+    assert state_key(old)==state_key(current)
+    assert old.turn==current.turn && old.phase==current.phase && old.entities==current.entities
+    assert old.random.cursor==current.random.cursor
+    for i in 0..624 { assert old.random.words[i]==current.random.words[i] }
+    assert old.tape.size==current.tape.size && old.trace.size==current.trace.size
+    for j in 0..old.tape.size { assert old.tape.words[j]==current.tape.words[j] }
+    assert old.trace.steps==current.trace.steps
+    assert old.flow.read==current.flow.read && old.flow.written==current.flow.written
+    let a=old.request
+    let b=current.request
+    assert a.seat==b.seat && a.kind==b.kind && a.id==b.id && a.source==b.source
+    assert a.count==b.count && a.need==b.need && a.selected==b.selected && a.page==b.page
+    for j in 0..a.count { assert a.options[j]==b.options[j] && a.objects[j]==b.objects[j] }
+}
+
+priv fn port_boundary(g:Battle) {
+    assert g.phase==2 && g.flow.read==g.flow.written && g.flow.top==0
+    assert g.request.count==0 && g.deferred.size==0 && g.flow.pending_death==0
+    assert g.winner==2 && g.mask().contains(0)
+}
+
+test "checked_commands::main_rejects_invalid_entities_modes_targets_and_seats_without_mutation" {
+    for s in 0..2 {
+        let l=port_checked(s,false)
+        let me=s.to_i64()
+        let other=1-me
+        let h=l.state.players[s].held[0].entity.to_i64()
+        for t in 0..2 {
+            let obj=summon_via(mut l.state,s^t,definition(10001110).packed,0,false,0)
+            assert obj!=0
+        }
+        l.state.players[s].bonus=0
+        let own=l.state.players[s].board[0].entity.to_i64()
+        let enemy=l.state.players[1-s].board[0].entity.to_i64()
+        port_reject(mut l,CheckedCommand {tag:CMD_END,seat:other})
+        port_reject(mut l,CheckedCommand {tag:CMD_END,seat:9223372036854775807})
+        port_reject(mut l,CheckedCommand {tag:CMD_PLAY,seat:me,entity:-1})
+        port_reject(mut l,CheckedCommand {tag:CMD_PLAY,seat:me,entity:0,mode:256})
+        port_reject(mut l,CheckedCommand {tag:CMD_CHOOSE,seat:me,option:1})
+        port_reject(mut l,CheckedCommand {tag:CMD_ATTACK,seat:me,entity:enemy,target:own})
+        port_reject(mut l,CheckedCommand {tag:CMD_ATTACK,seat:me,entity:own,target:own})
+        port_reject(mut l,CheckedCommand {tag:CMD_EVOLVE,seat:me,entity:own})
+        port_reject(mut l,CheckedCommand {tag:CMD_SUPER,seat:me,entity:enemy})
+        port_reject(mut l,CheckedCommand {tag:CMD_ACTIVATE,seat:me,entity:own})
+        port_reject(mut l,CheckedCommand {tag:CMD_EXTRA,seat:me})
+        port_reject(mut l,CheckedCommand {tag:CMD_FUSE,seat:me,entity:h})
+        port_reject(mut l,CheckedCommand {tag:CMD_FUSE,seat:me,entity:-5})
+        assert checked_step(mut l,CheckedCommand {tag:CMD_END,seat:me})
+        assert l.state.active()==1-s
+        port_boundary(l.state)
+    }
+}
+
+test "checked_commands::bad_answers_preserve_the_exchange_and_replay_cannot_consume_the_next_request" {
+    for s in 0..2 {
+        let l=port_checked(s,true)
+        let me=decide(l.state).to_i64()
+        let keep=CheckedCommand {tag:CMD_MULLIGAN,seat:me}
+        let second=CheckedCommand {tag:CMD_MULLIGAN,seat:1-me}
+        port_reject(mut l,CheckedCommand {tag:CMD_END,seat:me})
+        port_reject(mut l,second)
+        port_reject(mut l,CheckedCommand {tag:CMD_CHOOSE,seat:me,option:1})
+        port_reject(mut l,CheckedCommand {tag:CMD_MULLIGAN,seat:me,option:99})
+        assert checked_step(mut l,keep)
+        port_reject(mut l,keep)
+        assert checked_step(mut l,second) && l.state.active()==s
+        port_boundary(l.state)
+    }
+}
+
+test "checked_commands::invalid_turn_and_selection_data_do_not_advance_the_clock" {
+    let opening=port_checked(0,true)
+    let other=port_checked(1,false)
+    let key=state_key(other.state)
+    let choice=Request {seat:3,count:16,kind:SELECT_MODE}
+    assert !install_scenario_choice(mut other.state,choice)
+    assert state_key(other.state)==key && other.state.request.count==0
+    port_reject(mut opening,CheckedCommand {tag:CMD_MULLIGAN,seat:1})
+    assert opening.state.active()==0 && opening.steps==0
+}

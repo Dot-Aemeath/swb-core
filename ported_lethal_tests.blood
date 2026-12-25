@@ -1,0 +1,194 @@
+namespace swb
+
+priv fn port_lethal(seed:u64) ->Battle {
+    let g=fixture_start(0,seed,10001130)
+    g.players[0].turns=1
+    g.players[0].mana=10
+    g.players[0].maximum=10
+    g
+}
+
+priv fn port_cast(mut g:Battle,id:u64) {
+    let slot=give(mut g,0,id)
+    assert g.step(slot+1)
+}
+
+test "leader_death::a_missing_follower_or_an_amulet_is_not_a_leader_damage_target" {
+    for s in 0..2 {
+        let g=port_lethal(831)
+        let stale=place(mut g,s,10001130)
+        g.players[s].count=0
+        let amulet=place(mut g,s,90074210)
+        assert stale!=amulet && locate(g,stale)==5 && locate(g,amulet)==0
+        g.players[0].barrier=1
+        g.players[1].barrier=1
+        g.trace.enabled=1
+        let targets:[u32;4]=[stale,amulet,0,0xfffffffd]
+        let initial=state_key(g)
+        let f=Frame {seat:byte(1-s)}
+        let op=Instruction {kind:OP_DAMAGE_UNIT,amount:7}
+        for obj in targets {
+            execute_effect(mut g,f,op,obj)
+            assert state_key(g)==initial && g.trace.size==0
+            assert g.flow.pending_death==0 && g.flow.read==g.flow.written
+        }
+        for t in 0..2 { assert g.players[t].hp==20 && g.players[t].barrier==1 }
+    }
+}
+
+test "leader_death::a_leader_target_id_preserves_the_selected_side" {
+    for s in 0..2 {
+        let g=port_lethal(832)
+        let me=object(REF_LEADER,s,0)
+        let frame=Frame {seat:byte(s)}
+        execute_effect(mut g,frame,Instruction {kind:OP_DAMAGE_UNIT,amount:3},me)
+        assert g.players[s].hp==17 && g.players[1-s].hp==20
+        burn(mut g,s,1-s,2)
+        burn(mut g,s,s,1)
+        assert g.players[s].hp==16 && g.players[1-s].hp==18
+        g.players[s].barrier=1
+        execute_effect(mut g,Frame {seat:byte(1-s)},Instruction {kind:OP_DAMAGE_UNIT,amount:0},me)
+        assert g.players[s].hp==16 && g.players[s].barrier==0
+    }
+}
+
+test "leader_death::completed_spell_credits_one_shadow_on_lethal_without_post_game_resolution" {
+    let life:[u64;4]=[2,2,1,3]
+    let shadow:[u64;4]=[25,18,17,25]
+    for i in 0..4 {
+        let g=port_lethal(77)
+        g.players[0].bonus_shadows=shadow[i]
+        g.players[1].hp=life[i]
+        port_cast(mut g,10543310)
+        assert shadows(g.players[0])==shadow[i]+1
+        assert (g.winner!=2)==(life[i]<=2)
+        assert tape_count(g,10)==bit_if(life[i]>2,1)
+        assert g.flow.top==0 && g.flow.written==g.flow.read && g.deferred.size==0
+    }
+}
+
+test "leader_death::remaining_text_after_lethal_does_not_run" {
+    let g=port_lethal(71)
+    g.players[0].hp=10
+    g.players[1].hp=1
+    port_cast(mut g,90044330)
+    assert g.winner==0 && g.players[0].hp==10
+    let h=g.players[0].history
+    for j in 0..h.gy { assert h.cemetery[j].token.to_u64()!=book_index(90044330) }
+}
+
+priv fn port_single_op(kind:u8,target:u8,n:i64) ->u16 {
+    for i in 1..PROGRAM.len() {
+        let op=PROGRAM[i]
+        if op.kind==kind && op.target==target && op.amount.to_i64()==n && op.more==0 && op.condition==0 &&
+            op.amount_expr==0 && op.key==0 { return i.to_u16() }
+    }
+    assert false
+    0
+}
+
+test "leader_death::self_damage_to_zero_loses_before_remaining_text" {
+    for hp in 1..3 {
+        let g=port_lethal(72)
+        let before=g.players[0].cards
+        g.players[0].hp=hp
+        let hit=port_single_op(OP_DAMAGE_LEADER,T_OWN_LEADER,1)
+        let draw=port_single_op(OP_DRAW,T_OWN_LEADER,1)
+        submit(mut g,Frame {seat:0,id:10001130,pc:draw})
+        submit(mut g,Frame {seat:0,id:10001130,pc:hit})
+        drive(mut g)
+        assert g.players[0].hp==hp-1
+        if hp==1 { assert g.winner==1 && g.players[0].cards==before }
+        else { assert g.winner==2 && g.players[0].cards==before+1 }
+    }
+}
+
+test "leader_death::followers_dying_with_the_leader_skip_last_words" {
+    for hp in 3..5 {
+        let g=port_lethal(73)
+        place(mut g,1,10001120)
+        let before=g.players[1].cards
+        g.players[1].hp=hp
+        let sweep=port_single_op(OP_DAMAGE_UNIT,T_ALL_ENEMY_UNITS_AND_LEADER,3)
+        submit(mut g,Frame {seat:0,id:10001130,pc:sweep})
+        drive(mut g)
+        if hp==3 { assert g.winner==0 && g.players[1].cards==before }
+        else { assert g.winner==2 && g.players[1].cards==before+1 }
+    }
+}
+
+test "leader_death::both_leaders_in_one_operation_is_simultaneous" {
+    let g=port_lethal(74)
+    g.players[0].hp=3
+    g.players[1].hp=3
+    port_cast(mut g,10552310)
+    assert g.players[0].hp==0 && g.players[1].hp==0 && g.winner==1
+}
+
+test "leader_death::on_attack_trigger_killing_own_leader_stops_the_attack" {
+    let g=port_lethal(75)
+    g.players[0].hp=1
+    g.players[1].hp=5
+    place(mut g,0,10851120)
+    assert g.step(10) && g.winner==1
+    assert g.players[0].hp==0 && g.players[1].hp==4
+}
+
+test "leader_death::a_single_hit_to_both_leaders_cannot_stop_at_the_first_target" {
+    for i in 0..2 {
+        let g=port_lethal(751)
+        g.players[0].hp=1
+        g.players[1].hp=1
+        if i==0 {
+            place(mut g,0,10851120)
+            assert g.step(10)
+        } else {
+            port_cast(mut g,10153140)
+            assert g.step(0)
+        }
+        assert g.players[0].hp==0 && g.players[1].hp==0 && g.winner==1
+    }
+}
+
+test "leader_death::a_skeleton_cannot_heal_its_leader_between_targets_of_one_hit" {
+    let cards:[u64;4]=[10512310,10473310,10852120,10953110]
+    for i in 0..4 {
+        let g=port_lethal(752)
+        g.players[1].hp=if (i&1)==0 { 1 } else { 3 }
+        place(mut g,1,10553110)
+        place(mut g,1,90051110)
+        port_cast(mut g,cards[i])
+        if i==3 { assert g.winner==2 && g.players[1].hp==1 }
+        else { assert g.winner==0 && g.players[1].hp==0 }
+    }
+}
+
+test "leader_death::a_single_hit_can_also_have_random_or_selected_followers" {
+    let cards:[u64;4]=[10351310,10942310,90004130,90004330]
+    let life:[u64;4]=[2,3,6,5]
+    for i in 0..4 {
+        for seed in 0..12 {
+            let g=port_lethal(seed)
+            g.players[1].hp=life[i]
+            if seed!=0 { place(mut g,1,10553110)
+                place(mut g,1,90051110) }
+            port_cast(mut g,cards[i])
+            for _ in 0..4 {
+                if g.request.count==0 { break }
+                assert g.step(fixture_first_choice(g))
+            }
+            assert g.winner==0
+        }
+    }
+}
+
+test "leader_death::clash_trigger_lethal_stops_combat" {
+    let g=port_lethal(76)
+    g.players[1].hp=1
+    let source=place(mut g,0,10162120)
+    let target=place(mut g,1,10001130)
+    let hp=g.players[1].board[0].hp
+    assert g.step(11) && g.winner==0
+    assert locate(g,target)==0 && g.players[1].board[0].hp==hp
+    assert locate(g,source)==0
+}

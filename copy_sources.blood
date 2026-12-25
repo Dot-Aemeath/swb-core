@@ -1,0 +1,80 @@
+namespace swb
+
+// Snapshot when the effect runs, before either player can draw, play or
+// transform its source. There is no record of the actual random choice.
+priv fn capture_foreign_hand(mut g:Battle,s:u64,op:Instruction) ->u8 {
+    let label=next_copy_group(g.players[s])
+    if label==0 { return 0 }
+    let k=label.to_u64()
+    let pool=copy_groups(g.players[s],k)
+    pool.begin[k]=pool.used
+    let source: view Player = g.players[1-s]
+    for i in 0..source.cards {
+        let word=source.hand[i]
+        if !match_entry(op.filter,word) { continue }
+        let c=CopyFace {token:token(word>>32).to_u16(),state:source.held[i],
+            spells:source.spells[i],evolutions:source.boosts[i]}
+        pack_face(mut pool,k,c)
+    }
+    g.players[s].copy_pool=pool
+    label
+}
+
+// Deck order is private. Equal faces retain physical multiplicity, and
+// cards of a single name with different modifiers remain distinct rows.
+priv fn capture_foreign_deck(mut g:Battle,s:u64) ->u8 {
+    let label=next_copy_group(g.players[s])
+    if label==0 { return 0 }
+    let k=label.to_u64()
+    let t=1-s
+    let pool=copy_groups(g.players[s],k)
+    pool.begin[k]=pool.used
+    let n=g.players[t].left
+    let order:[u8;128]=[0;128]
+    for i in 0..n {
+        let word=deck_at(g,t,i)
+        let key=price_key(g.players[t].deck_prices[i],g.players[t].boosts_deck[i])
+        let j=i
+        while j>0 {
+            let prev=order[j-1].to_u64()
+            let card=deck_at(g,t,prev)
+            if card<word || (card==word && price_key(g.players[t].deck_prices[prev],g.players[t].boosts_deck[prev])<=key) { break }
+            order[j]=order[j-1]
+            j-=1
+        }
+        order[j]=byte(i)
+    }
+    for i in 0..n {
+        let j=order[i].to_u64()
+        let card=deck_at(g,t,j)
+        let c=CopyFace {token:token(card>>32).to_u16(),spells:g.players[t].boosts_deck[j]}
+        inherit_deck_modifiers(mut c.state,card,g.players[t].deck_prices[j],c.spells)
+        pack_face(mut pool,k,c)
+    }
+    g.players[s].copy_pool=pool
+    label
+}
+
+priv fn attach_peer(mut p:Player,slot:u64,source:u64) {
+    if slot>=p.cards || (p.shown[slot]!=0) { return }
+    if p.held[slot].copy_kind==0 { p.held[slot].copy_kind=4 }
+    p.held[slot].copy_link=byte(source+1)
+    p.has_copies=1
+}
+
+// Hash only live shared possibilities. The copier may observe the specific
+// card they received, but cannot inspect cards the source owner did not give.
+priv fn candidate_key(pool:CopyPool,k:u64,key:u64) ->u64 {
+    if k==0 || pool.count[k]==0 { return key }
+    let start=pool.begin[k].to_u64()
+    let end=start
+    let h=combine_key(key,fields(pool.count[k].to_u64(),(pool.price_unknown&copy_bit(k)).to_u64(),0,0))
+    for _ in 0..pool.count[k].to_u64() { unpack_face(pool,mut end) }
+    for j in start..end { h=combine_key(h,pool.data[j].to_u64()) }
+    for j in 0..pool.exits.to_u64() {
+        if pool.group[j].to_u64()!=k { continue }
+        h=combine_key(h,pool.left[j])
+        h=combine_key(h,pool.right[j])
+    }
+    h
+}

@@ -1,0 +1,160 @@
+namespace swb
+
+priv fn obs_digest(source:str) ->str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(source)))
+}
+
+test "lib::obs_v4::tests::sha256_matches_nist_vectors" {
+    assert obs_digest("")=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert obs_digest("abc")=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+priv fn obs_block_size(list:std.json.Cursor) ->u64 fails { std.json.Bad } {
+    let cursor=list
+    let offset:u64=0
+    loop {
+        let .Some(b)=cursor.next_elem()? else { break }
+        assert b.field("offset")?.as_u64()?==offset
+        offset+=b.field("size")?.as_u64()?
+        if b.field("name")?.as_str()?!="reserved" {
+            let fields=b.field("fields")?
+            assert fields.next_elem()? is .Some(_)
+        }
+    }
+    offset
+}
+
+test "lib::obs_v4::tests::schema_json_covers_exact_sizes_and_fields" {
+    let body=std.bytes.of_str(OBS_SCHEMA_V4)
+    let root=std.json.Cursor.new(body)
+    assert root.field("obs_size")?.as_u64()?==1792
+    assert root.field("oracle_size")?.as_u64()?==256
+    assert root.field("vocab")?.field("max_rows")?.as_u64()?==4097
+    assert obs_block_size(root.field("obs_blocks")?)?==1792
+    assert obs_block_size(root.field("oracle_blocks")?)?==256
+    assert obs_digest(OBS_SCHEMA_V4).len()==64
+    assert obs_equal(body,root.raw()?)
+}
+
+priv fn obs_map_size(node:std.json.Cursor) ->u64 fails { std.json.Bad } {
+    let cursor=node
+    let size:u64=0
+    loop {
+        let .Some(_)=cursor.next_field()? else { break }
+        size+=1
+    }
+    size
+}
+
+priv fn obs_array_size(node:std.json.Cursor) ->u64 fails { std.json.Bad } {
+    let cursor=node
+    let size:u64=0
+    loop {
+        let .Some(_)=cursor.next_elem()? else { break }
+        size+=1
+    }
+    size
+}
+
+priv fn obs_find(node:std.json.Cursor,name:str) ->u64 fails { std.json.Bad } {
+    let cursor=node
+    let index:u64=0
+    loop {
+        let .Some(value)=cursor.next_elem()? else { assert false
+            return 0 }
+        if value.field("name")?.as_str()?==name { return index }
+        index+=1
+    }
+}
+
+priv fn obs_schema_bit(field:std.json.Cursor,name:str,kind:str,offset:u64,width:u64) fails { std.json.Bad } {
+    let bits=field.field("bits")?
+    let item=bits.index(obs_find(bits,name)?)?
+    assert item.field("bit")?.as_u64()?==offset
+    assert item.field("width")?.as_u64()?==width
+    if kind!="" { assert item.field("applies_to")?.as_str()?==kind }
+}
+
+test "obs_v4::schema_field_level_enums_golden_hash_and_vocab_bounds" {
+    let digest=obs_digest(OBS_SCHEMA_V4)
+    assert digest.len()==64
+    assert digest=="c74703ac918726e033aedc9d4b076bd6f1e9c878a0943e0e503f189f58738dd0"
+    let body=std.bytes.of_str(OBS_SCHEMA_V4)
+    let root=std.json.Cursor.new(body)
+    assert root.field("version")?.as_u64()?==4
+    assert root.field("obs_size")?.as_u64()?==obs_width(4)
+    assert root.field("oracle_size")?.as_u64()?==obs_width(6)
+    let vocab=root.field("vocab")?
+    assert vocab.field("pad")?.as_u64()?==0 && vocab.field("unk")?.as_u64()?==1
+    assert vocab.field("max_rows")?.as_u64()?==4097
+    assert vocab.field("card_offset")?.as_u64()?==2
+    assert vocab.field("v3_to_v4_warm_start")?.field("card_rows")?.as_str()?.contains("+1")
+    let history=root.field("history_window")?
+    assert history.field("stored_per_side")?.as_u64()?==32
+    assert history.field("actor_default_read_per_side")?.as_u64()?==12
+    assert root.field("action_space")?.field("choice_phase_semantics")?.as_str()?.contains("AwaitingChoice")
+    let types=root.field("enums")?
+    assert obs_map_size(types.field("choice_kind")?)?==8
+    assert obs_map_size(types.field("choice_option_kind")?)?==6
+    assert obs_map_size(types.field("gy_cause")?)?>=11
+    assert obs_map_size(types.field("banish_cause")?)?>=12
+    assert obs_map_size(types.field("history_kind")?)?==6
+    assert obs_map_size(types.field("runtime_card_type")?)?==6
+    assert obs_map_size(types.field("format_id")?)?==3
+    assert obs_map_size(types.field("death_cause")?)?==10
+    assert obs_map_size(types.field("entry_cause")?)?==10
+    let unknown=root.field("unknown_masks")?
+    assert obs_map_size(unknown.field("emblem")?)?==4 && obs_map_size(unknown.field("faith")?)?==4
+    let blocks=root.field("obs_blocks")?
+    assert obs_block_size(blocks)?==1792 && obs_block_size(root.field("oracle_blocks")?)?==256
+    let fusion=blocks.index(obs_find(blocks,"fusion_progress")?)?
+    assert fusion.field("offset")?.as_u64()?==1677 && fusion.field("slots")?.as_u64()?==19
+    assert fusion.field("order")?.index(0)?.as_str()?=="hand" && fusion.field("order")?.index(1)?.as_str()?=="board"
+    let costs=blocks.index(obs_find(blocks,"opponent_hand_cost_changes")?)?
+    assert costs.field("offset")?.as_u64()?==1675
+    assert costs.field("fields")?.index(1)?.field("name")?.as_str()?=="public_subtract_amount"
+    let bans=blocks.index(obs_find(blocks,"attack_bans")?)?
+    assert bans.field("offset")?.as_u64()?==1665 && bans.field("slots")?.as_u64()?==10
+    assert bans.field("values")?.index(2)?.as_str()?=="through_next_turn"
+    assert bans.field("fields")?.index(0)?.field("bits")?.index(1)?.field("bit")?.as_u64()?==2
+    let damage=blocks.index(obs_find(blocks,"leader_damage")?)?
+    assert damage.field("offset")?.as_u64()?==1663
+    assert damage.field("fields")?.index(0)?.field("name")?.as_str()?=="leader_dmg_bonus"
+    assert damage.field("order")?.index(0)?.as_str()?=="own_leader"
+    assert damage.field("order")?.index(1)?.as_str()?=="enemy_leader"
+    let globals=blocks.index(obs_find(blocks,"globals")?)?
+    let header=globals.field("fields")?
+    let flags=header.index(obs_find(header,"global_ext_flags")?)?
+    assert flags.field("offset")?.as_u64()?==31
+    obs_schema_bit(flags,"own_follower_leader_atk_last_turn","",7,1)?
+    let board=blocks.index(obs_find(blocks,"board")?)?
+    let row=board.field("fields")?
+    let limit=row.index(obs_find(row,"act_cost_and_flags")?)?
+    assert limit.field("offset")?.as_u64()?==13
+    obs_schema_bit(limit,"activation_cost","amulet",0,5)?
+    obs_schema_bit(limit,"permanent_attack_limit_minus_one","unit",0,2)?
+    obs_schema_bit(limit,"temporary_attack_limit_minus_one","unit",2,2)?
+    let deficit=blocks.index(obs_find(blocks,"attack_deficit")?)?
+    assert deficit.field("offset")?.as_u64()?==1652 && deficit.field("slots")?.as_u64()?==10
+    let pp=blocks.index(obs_find(blocks,"extra_pp")?)?
+    assert pp.field("offset")?.as_u64()?==1662
+    assert obs_array_size(pp.field("fields")?.index(0)?.field("bits")?)?==3
+    let prices=blocks.index(obs_find(blocks,"played_base_costs")?)?
+    assert prices.field("offset")?.as_u64()?==1716 && prices.field("slots")?.as_u64()?==2
+    let entries=blocks.index(obs_find(blocks,"entry_progress")?)?
+    assert entries.field("offset")?.as_u64()?==1718 && entries.field("stride")?.as_u64()?==4
+    assert obs_array_size(entries.field("artifact_names")?)?==11
+    assert obs_token_from_index(4094) is .Some(4096)
+    assert obs_token_from_index(4095) is .None
+    // Check the actual compiled vocabulary, including every append-only row.
+    assert BOOK.len()>1 && BOOK.len()<=4096
+    for i in 1..BOOK.len() {
+        let id=BOOK[i].packed>>32
+        assert id!=0 && token(id)==i
+        let .Some(t)=obs_token_from_index(i-1) else { assert false
+            continue }
+        assert t.to_u64()==i+1
+        if i==1 { assert t==2 }
+    }
+    assert obs_token_from_index(token(10001130)-1) is .Some(_)
+}

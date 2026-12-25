@@ -1,0 +1,249 @@
+namespace swb
+
+// Resolve grant references and random-choice histories strictly against the
+// compiled bytecode tables so snapshots cannot inject arbitrary instructions.
+priv fn live_trigger_code(name:str) ->u8 {
+    for i in 1..=16 {
+        if live_trigger_name(i)==name { return byte(i) }
+    }
+    0
+}
+
+priv fn resolve_live_grant(grant:LiveGrant,expected:u8) ->Option<Instruction> {
+    let tok=live_id(grant.card)
+    let tr=live_trigger_code(grant.trigger)
+    if tok==0 || tr==0 { return .None }
+    let pc=entrypoint(grant.card.to_u64(),tr)
+    if pc==0 { return .None }
+    let idx:u64=0
+    while pc!=0 {
+        let op=PROGRAM[pc]
+        if idx==grant.index {
+            if op.kind==expected && op.body!=0 && (expected!=OP_GRANT_TURN_END_ABILITY || op.timing!=0) {
+                return .Some(op)
+            }
+            return .None
+        }
+        if op.more==0 { break }
+        pc+=1
+        idx+=1
+    }
+    .None
+}
+
+priv fn attach_unit_last_words(mut g:Battle,mut a:Permanent,pc:u16) ->bool {
+    if a.last==0 {
+        a.last=pc
+        return true
+    }
+    if g.grants.size>=g.grants.rows.len() { return false }
+    a.extra_last=append_grant(mut g.grants,a.extra_last,pc,0)
+    true
+}
+
+priv fn attach_unit_turn_end(mut g:Battle,mut a:Permanent,pc:u16,timing:u8) ->bool {
+    if a.turn_end==0 {
+        a.turn_end=pc
+        a.turn_timing=timing
+        return true
+    }
+    if g.grants.size>=g.grants.rows.len() { return false }
+    a.extra_end=append_grant(mut g.grants,a.extra_end,pc,timing)
+    true
+}
+
+priv fn attach_hand_last_words(mut g:Battle,mut h:CardState,pc:u16) ->bool {
+    if h.last==0 {
+        h.last=pc
+        return true
+    }
+    if g.grants.size>=g.grants.rows.len() { return false }
+    h.extra_last=append_grant(mut g.grants,h.extra_last,pc,0)
+    true
+}
+
+priv fn restore_emblem_last_words(mut g:Battle,mut a:Permanent,names:[str]) ->bool {
+    for name in names {
+        let code=for i in 1..EMBLEMS.len() { if live_crest_name(i)==name { break i } } else { 0 }
+        if code==0 { return false }
+        let r_idx=EMBLEMS[code].reactions.to_u64()
+        while r_idx!=0 {
+            let rx=REACTIONS[r_idx]
+            let pc=rx.body.to_u64()
+            while pc!=0 {
+                let op=PROGRAM[pc]
+                if op.kind==OP_GRANT_LAST_WORDS && op.body!=0 {
+                    if !attach_unit_last_words(mut g,mut a,op.body) { return false }
+                }
+                if op.more==0 { break }
+                pc+=1
+            }
+            if rx.more==0 { break }
+            r_idx+=1
+        }
+    }
+    true
+}
+
+priv fn find_live_grant(target_pc:u16,expected:u8,timing:u8) ->Option<LiveGrant> {
+    for tok in 1..BOOK.len() {
+        let id=BOOK[tok].packed>>32
+        if BOOK[tok].effects==0 { continue }
+        for tr in 1..=16 {
+            let pc=entrypoint(id,byte(tr))
+            let idx:u64=0
+            while pc!=0 {
+                let op=PROGRAM[pc]
+                if op.kind==expected && op.body==target_pc &&
+                    (expected!=OP_GRANT_TURN_END_ABILITY || op.timing==timing) {
+                    return .Some(LiveGrant {card:id.to_i64(),trigger:live_trigger_name(tr),index:idx})
+                }
+                if op.more==0 { break }
+                pc+=1
+                idx+=1
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_emblem_grant(target_pc:u16) ->Option<str> {
+    for code in 1..EMBLEMS.len() {
+        let r_idx=EMBLEMS[code].reactions.to_u64()
+        while r_idx!=0 {
+            let rx=REACTIONS[r_idx]
+            let pc=rx.body.to_u64()
+            while pc!=0 {
+                let op=PROGRAM[pc]
+                if op.kind==OP_GRANT_LAST_WORDS && op.body==target_pc {
+                    return .Some(live_crest_name(code))
+                }
+                if op.more==0 { break }
+                pc+=1
+            }
+            if rx.more==0 { break }
+            r_idx+=1
+        }
+    }
+    .None
+}
+
+priv fn collect_grant_pcs(g:Battle,first:u16,extra:u16,first_timing:u8,mut pcs:Vec<u16>,mut timings:Vec<u8>) {
+    if first==0 { return }
+    pcs.push(first)
+    timings.push(first_timing)
+    let rev_pc:Vec<u16>=[]
+    let rev_t:Vec<u8>=[]
+    let cur=extra.to_u64()
+    while cur!=0 && rev_pc.len()<128 {
+        let row=g.grants.rows[cur-1]
+        rev_pc.push(row.pc)
+        rev_t.push(row.timing)
+        cur=row.prev.to_u64()
+    }
+    let n=rev_pc.len()
+    for i in 0..n {
+        pcs.push(rev_pc[n-1-i])
+        timings.push(rev_t[n-1-i])
+    }
+}
+
+priv fn export_unit_grants(g:Battle,a:Permanent,mut r:LiveBoard) {
+    let lw_pcs:Vec<u16>=[]
+    let lw_t:Vec<u8>=[]
+    collect_grant_pcs(g,a.last,a.extra_last,0,mut lw_pcs,mut lw_t)
+    if !lw_pcs.is_empty() {
+        let emb:Vec<str>=[]
+        for pc in lw_pcs {
+            if find_emblem_grant(pc) is .Some(name) { emb.push(name) }
+        }
+        if emb.len()==lw_pcs.len() {
+            r.granted_last_words_emblems=emb
+        } else {
+            for pc in lw_pcs {
+                if find_live_grant(pc,OP_GRANT_LAST_WORDS,0) is .Some(gr) {
+                    r.granted_last_words.push(gr)
+                }
+            }
+        }
+    }
+    let te_pcs:Vec<u16>=[]
+    let te_t:Vec<u8>=[]
+    collect_grant_pcs(g,a.turn_end,a.extra_end,a.turn_timing,mut te_pcs,mut te_t)
+    for i in 0..te_pcs.len() {
+        if find_live_grant(te_pcs[i],OP_GRANT_TURN_END_ABILITY,te_t[i]) is .Some(gr) {
+            r.granted_turn_end.push(gr)
+        }
+    }
+}
+
+priv fn export_hand_grants(g:Battle,h:CardState,mut out:Vec<LiveGrant>) {
+    let pcs:Vec<u16>=[]
+    let timings:Vec<u8>=[]
+    collect_grant_pcs(g,h.last,h.extra_last,0,mut pcs,mut timings)
+    for pc in pcs {
+        if find_live_grant(pc,OP_GRANT_LAST_WORDS,0) is .Some(gr) {
+            out.push(gr)
+        }
+    }
+}
+
+// JSON Value helpers used by random_choice_history, deck_changes, and hand_links.
+priv fn jval_i64(v:std.json.Value) ->Option<i64> {
+    let txt=std.json.encode(v)
+    let n:Option<i64>=try std.num.parse_i64(txt)
+    n
+}
+
+priv fn jval_str(v:std.json.Value) ->Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None
+    }
+}
+
+priv fn jval_from_str(txt:str) ->Option<std.json.Value> {
+    let .Ok(v)=try std.json.decode<std.json.Value>(txt) else { return .None }
+    .Some(v)
+}
+
+priv fn restore_random_choices(entries:[std.json.Value],mut ra:u8,mut rb:u8) ->bool {
+    for entry in entries {
+        let .List { items } = entry else { return false }
+        if items.len()!=2 { return false }
+        let .Some(key)=jval_str(items[0]) else { return false }
+        let .List { items: picks } = items[1] else { return false }
+        let mask:u8=0
+        for pi in 0..picks.len() {
+            let .Some(idx)=jval_i64(picks[pi]) else { return false }
+            if idx<0 || idx>7 { return false }
+            mask=mask|byte(1<<idx.to_u64())
+        }
+        if key=="slaus_negative_wheel" { ra=ra|mask }
+        else if key=="slaus_positive_wheel" { rb=rb|mask }
+    }
+    true
+}
+
+priv fn push_choice_mask(key:str,mask:u8,mut out:Vec<std.json.Value>) {
+    if mask==0 { return }
+    let s="[\""
+    s.push(key)
+    s.push("\",[")
+    let first=true
+    for i in 0..8 {
+        if (mask.to_u64()&(1<<i))==0 { continue }
+        if !first { s.push(",") }
+        first=false
+        std.text.push_u64(mut s,i)
+    }
+    s.push("]]")
+    if jval_from_str(s) is .Some(v) { out.push(v) }
+}
+
+priv fn export_random_choices(ra:u8,rb:u8) ->Vec<std.json.Value> {
+    let out:Vec<std.json.Value>=[]
+    push_choice_mask("slaus_negative_wheel",ra,mut out)
+    push_choice_mask("slaus_positive_wheel",rb,mut out)
+    out
+}

@@ -1,0 +1,32 @@
+namespace swb
+
+// The reference changes a single crest's event hook at runtime. The test
+// bytecode emits equivalent definitions for all three suspension points.
+test "emblem_timing::a_choice_at_each_start_boundary_resumes_without_skipping_or_replaying_a_tick" {
+    let hooks:[u8;3]=[TEST_AUDIT_START_PROMPT,TEST_AUDIT_AMULET_PROMPT,TEST_AUDIT_ENTRY_PROMPT]
+    for s in 0..2 {
+        for hook in hooks {
+            let g=port_ticks(s,6)
+            port_install_amulet(mut g,s,10062210,2)
+            port_install_amulet(mut g,s,10062210,4)
+            port_fill(mut g,1-s,1)
+            port_add_clock(mut g,s,PORT_RABBIT,1)
+            port_add_clock(mut g,s,PORT_ZOE,1)
+            let f=Frame {seat:byte(s),id:PORT_FAIRY.to_u32()}
+            manage_emblem(mut g,f,Instruction {kind:OP_GAIN_EMBLEM,emblem:hook},s)
+            assert g.players[s].emblems==3
+            assert g.step(0)
+            assert g.request.count==1 && decide(g)==s && g.active()==s
+            assert g.players[s].cards==0 && port_waiting(g,JOB_OPEN,1)
+            assert port_waiting(g,JOB_OPEN,2)==(hook==TEST_AUDIT_START_PROMPT)
+            let copy=g.clone()
+            assert copy.step(45)
+            let p=copy.players[s]
+            port_board_order(p,[10062210,90061140,10864120,90061110])
+            assert p.perm[0].countdown==3 && p.cards==1 && p.emblems==1
+            assert copy.players[1-s].board[0].hp==1
+            assert copy.flow.hold_entry==0 && copy.flow.suspended==0 && copy.flow.stored==0
+            port_boundary(copy)
+        }
+    }
+}

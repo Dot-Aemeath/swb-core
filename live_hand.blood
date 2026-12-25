@@ -1,0 +1,361 @@
+namespace swb
+
+// Physical slot order is private. A visible opposing hand consists of
+// explicitly known slots and a count of all other cards.
+priv fn live_id(id:i64) ->u64 {
+    if id<=0 || id>0xffffffff { 0 } else { book_index(id.to_u64()) }
+}
+
+priv fn live_u8(n:i64) ->bool { n>=0 && n<=255 }
+
+priv fn live_origin(origin:str) ->u8 {
+    if origin=="" || origin=="deck" { 0 }
+    else if origin=="reanimated" { 1 }
+    else if origin=="generated" { 2 }
+    else if origin=="summoned_copy" { 3 }
+    else if origin=="transformed" { 4 }
+    else if origin=="private_transform" { 5 }
+    else if origin=="private_grant" { 6 }
+    else if origin=="token" { 7 }
+    else if origin=="unknown" { 8 }
+    else { 255 }
+}
+
+priv fn live_hand_origin(h:CardState,created:bool,id:u64) ->Option<str> {
+    if h.origin==1 { return .Some("reanimated") }
+    if h.origin==3 { return .Some("summoned_copy") }
+    if h.origin==4 { return .Some("transformed") }
+    if h.origin==5 { return .Some("private_transform") }
+    if h.origin==6 { return .Some("private_grant") }
+    if h.origin==7 { return .Some("token") }
+    if h.origin==8 { return .Some("unknown") }
+    if created && id>=90000000 && h.origin==0 { return .Some("token") }
+    if h.origin==2 || created { return .Some("generated") }
+    .None
+}
+
+priv fn live_public_origin(h:CardState,created:bool,id:u64) ->Option<str> {
+    if h.origin==1 { return .Some("reanimated") }
+    if h.origin==3 { return .Some("summoned_copy") }
+    if h.origin==4 { return .Some("transformed") }
+    if h.origin==8 { return .Some("unknown") }
+    let default_tok=id>=90000000
+    if h.origin==0 && !created { return .Some("deck") }
+    if h.origin==7 && !default_tok { return .Some("token") }
+    if h.origin==2 && default_tok { return .Some("generated") }
+    .None
+}
+
+priv fn bit_popcount_u16(x:u16) ->u64 {
+    let n:u64=0
+    let v=x.to_u64()
+    while v!=0 {
+        n+=v&1
+        v=v>>1
+    }
+    n
+}
+
+priv fn restore_hand_card(mut g:Battle,s:u64,i:u64,r:LiveHand) ->bool {
+    let turn=g.turn
+    let h=g.players[s].held[i]
+    let c=definition(g.players[s].hand[i]>>32)
+    if !live_u8(r.spellboost) || !live_u8(r.ub_bonus) { return false }
+    if r.origin is .Some(name) {
+        h.origin=live_origin(name)
+        if h.origin==255 { return false }
+        g.players[s].created[i]=bit8(h.origin!=0 && h.origin!=8)
+        if h.origin==7 && (g.players[s].hand[i]>>32)>=90000000 { h.origin=0 }
+    }
+    h.source_token=bit8(r.from_token)
+    if r.private_copy && h.origin==0 { h.origin=2 }
+    g.players[s].spells[i]=r.spellboost.to_u8()
+    h.gauge=r.ub_bonus.to_u8()
+    if r.fusion_used { h.fused_at=byte(turn) }
+    if r.public_known { g.players[s].shown[i]=1 }
+    h.flags=byte(bit_if(r.effect_destroy_immunity,1)|bit_if(r.last_words_removed,2))
+    for gr in r.granted_last_words {
+        let .Some(op)=resolve_live_grant(gr,OP_GRANT_LAST_WORDS) else { return false }
+        if !attach_hand_last_words(mut g,mut h,op.body) { return false }
+    }
+    if !recover_prices(r.cost_modifiers,turn,c.packed&127,mut h) || !recover_stats(r.stat_modifiers,turn,mut h) {
+        return false
+    }
+    if r.cost_modifiers.is_empty() && r.cost is .Some(cost) {
+        if cost<0 || cost>127 { return false }
+        refresh_price(mut g.players[s],i)
+        let delta=cost-(g.players[s].hand[i]&127).to_i64()
+        h.cost=delta.to_i16()
+        if delta!=0 { h.flags=h.flags|4 }
+    }
+    if c.category==CARD_FOLLOWER {
+        if r.stat_modifiers.is_empty() {
+            let atk=((c.packed>>14)&127).to_i64()
+            let hp=((c.packed>>7)&127).to_i64()
+            let power=r.atk ?? atk
+            let life=r.hp ?? hp
+            if !valid_live_delta(power) || !valid_live_delta(life) || !valid_live_delta(power-atk) ||
+                !valid_live_delta(life-hp) { return false }
+            h.atk=(power-atk).to_i16()
+            h.hp=(life-hp).to_i16()
+        }
+        let remove:u16=0
+        if !live_add_keywords(r.kw,mut h.ability) || !live_add_keywords(r.kw_removed,mut remove) { return false }
+        h.ability=h.ability&(65535^remove)
+        let card=add_stats_to_card(c.packed,h.atk.to_i64(),h.hp.to_i64())
+        g.players[s].hand[i]=card&((remove.to_u64()<<21)^0xffffffffffffffff)
+    }
+    g.players[s].held[i]=h
+    refresh_price(mut g.players[s],i)
+    true
+}
+
+priv fn recover_known(mut p:Player,r:LiveKnownRuntime,turn:u64,own:bool) ->bool {
+    let i=r.slot
+    if i>=p.cards || (p.shown[i]==0) || (p.hand[i]>>32).to_i64()!=r.card { return false }
+    if !live_u8(r.spellboost) || !live_u8(r.evolutions) || !live_u8(r.union_bonus) { return false }
+    let c=definition(p.hand[i]>>32)
+    let h=p.held[i]
+    let k=CardState {}
+    let added:u16=0
+    let one_of:u16=0
+    if !live_unique_keywords(r.kw,mut added) || !live_unique_keywords(r.one_of_kw,mut one_of) { return false }
+    if bit_popcount_u16(one_of)==1 { return false }
+    if c.category!=CARD_FOLLOWER && (!r.stat_modifiers.is_empty() || added!=0 || one_of!=0 || r.last_words_removed) {
+        return false
+    }
+    if own {
+        let eff=(((p.hand[i]>>21)&511).to_u16())|h.ability
+        if (added&(65535^eff))!=0 || (r.last_words_removed && (h.flags&2)==0) ||
+            (one_of!=0 && (one_of&eff)==0) { return false }
+    }
+    if !known_prices(r.cost_modifiers,turn,c.packed&127,mut h,own) || !recover_stats(r.stat_modifiers,turn,mut k) { return false }
+    h.public_ability=added
+    h.random_public=one_of
+    h.public_atk=k.atk
+    h.public_hp=k.hp
+    h.public_flags=byte(bit_if(r.last_words_removed,2))
+    h.public_boost=r.spellboost.to_u8()
+    h.public_evo=r.evolutions.to_u8()
+    if !own {
+        h.atk=k.atk
+        h.hp=k.hp
+        h.buff_now=k.buff_now
+        h.buff_later=k.buff_later
+        h.life_now=k.life_now
+        h.life_later=k.life_later
+        h.ability=h.public_ability
+        h.flags=h.flags|h.public_flags
+        h.gauge=r.union_bonus.to_u8()
+        p.spells[i]=h.public_boost
+        p.boosts[i]=h.public_evo
+        p.hand[i]=add_stats_to_card(p.hand[i],h.atk.to_i64(),h.hp.to_i64())
+        if r.origin is .Some(name) {
+            if name=="private_transform" || name=="private_grant" { return false }
+            h.origin=live_origin(name)
+            if h.origin==255 { return false }
+            p.created[i]=bit8(h.origin!=0 && h.origin!=8)
+            if h.origin==7 && (p.hand[i]>>32)>=90000000 { h.origin=0 }
+        }
+    }
+    p.held[i]=h
+    if !own { refresh_price(mut p,i) }
+    true
+}
+
+priv fn restore_hand(mut g:Battle,s:u64,r:LiveSide,own:bool) ->bool {
+    let known=if !own && r.hand.is_empty() { r.known_hand.len() } else { r.hand.len() }
+    if known>9 || (!own && r.hand_hidden>9-known) || r.known_hand.len()>9 { return false }
+    let count=if own { known } else { known+r.hand_hidden }
+    if !own && !r.hand.is_empty() && !r.known_hand.is_empty() && r.hand.len()!=r.known_hand.len() { return false }
+    let slots:[u64;9]=[9;9]
+    for i in 0..r.known_hand.len() {
+        let k=r.known_hand[i]
+        if k.slot>=count || slots[k.slot]!=9 { return false }
+        if own && r.hand[k.slot]!=k.card { return false }
+        if !own && !r.hand.is_empty() && r.hand[i]!=k.card { return false }
+        slots[k.slot]=i
+    }
+    if !own && r.known_hand.is_empty() {
+        for i in 0..r.hand.len() { slots[i]=i }
+    }
+    let filler=live_filler(g.players[s].class_id)
+    g.players[s].cards=count
+    for i in 0..count {
+        let shown=slots[i]!=9
+        let index=if own { i } else { slots[i] }
+        let visible=own || shown
+        let id=if !visible { filler.to_i64() }
+            else if own || r.known_hand.is_empty() { r.hand[index] } else { r.known_hand[index].card }
+        let t=live_id(id)
+        if t==0 { return false }
+        g.entities+=1
+        g.players[s].hand[i]=BOOK[t].packed
+        g.players[s].held[i]=CardState {entity:g.entities.to_u32()}
+        g.players[s].shown[i]=bit8(shown)
+        if !own && shown { g.players[s].created[i]=1 }
+        if visible && index<r.hand_info.len() && !restore_hand_card(mut g,s,i,r.hand_info[index]) {
+            return false
+        }
+        if hand_listener(id.to_u64()) { g.players[s].hand_watch+=1 }
+    }
+    if !restore_deck_changes(mut g.players[s].history,r.deck_changes) { return false }
+    let seen_known:[bool;9]=[false;9]
+    for row in r.known_runtime {
+        if row.slot>=count || seen_known[row.slot] { return false }
+        seen_known[row.slot]=true
+        if !recover_known(mut g.players[s],row,g.turn,own) { return false }
+    }
+    let hidden:[bool;9]=[false;9]
+    for row in r.hidden_costs {
+        let i=row.slot
+        if i>=count || slots[i]!=9 || hidden[i] || (row.cost_modifiers.is_empty() && row.deck_step is .None) { return false }
+        hidden[i]=true
+        let h=g.players[s].held[i]
+        if row.deck_step is .Some(step) {
+            if step==0 || step>r.deck_changes.len() || step>128 { return false }
+            h.deck_step=step.to_u16()
+        }
+        if row.tutor_source is .Some(source) {
+            let t=live_id(source)
+            if t==0 { return false }
+            h.tutor_source=t.to_u16()
+        }
+        if !known_prices(row.cost_modifiers,g.turn,0,mut h,own) { return false }
+        g.players[s].held[i]=h
+        if !own { refresh_price(mut g.players[s],i) }
+    }
+    if r.hand_span is .Some(span) {
+        if span.len()!=2 || span[1]>count || span[0]>span[1] || span[1]-span[0]<2 { return false }
+        g.players[s].uncertain_lo=span[0]
+        g.players[s].uncertain_hi=span[1]
+    }
+    restore_copy_constraints(mut g,s,r,own) && restore_hand_links(mut g,s,r)
+}
+
+priv fn restore_live_deck(mut g:Battle,s:u64,r:LiveSide,own:bool) ->bool {
+    let n=if own { r.deck.len() } else { r.deck_count }
+    if n>128 || (own && !r.deck_info.is_empty() && r.deck_info.len()!=n) { return false }
+    let filler=live_filler(g.players[s].class_id)
+    g.players[s].left=n
+    for i in 0..n {
+        let t=if own { live_id(r.deck[i]) } else { book_index(filler) }
+        if t==0 { return false }
+        let c=BOOK[t]
+        let word=c.packed
+        if own && !r.deck_info.is_empty() && r.deck_info[i] is .Some(info) {
+            let h=CardState {}
+            if !live_u8(info.spellboost) || !recover_prices(info.cost_modifiers,g.turn,word&127,mut h) ||
+               !recover_stats(info.stat_modifiers,g.turn,mut h) { return false }
+            let final_price=(word&127).to_i64()+h.cost.to_i64()
+            if (c.traits&PASS_SPELLBOOST_COST_REDUCTION)!=0 { final_price-=info.spellboost }
+            word=add_stats_to_card(word,h.atk.to_i64(),h.hp.to_i64())
+            word=word-(word&127)+std.num.min(natural(final_price),127)
+            g.players[s].boosts_deck[i]=info.spellboost.to_u8()
+            g.players[s].deck_prices[i]=DeckPrice {below_zero:byte(natural(-final_price)),
+                reset_at:h.reset_at,baseline:h.baseline,modified:h.flags}
+            if h.reset_at!=0 { g.players[s].temporary_deck=1 }
+        }
+        deck_set(mut g,s,i,word)
+    }
+    build_bag(mut g,s)
+    true
+}
+
+priv fn hand_view(g:Battle,s:u64,i:u64) ->LiveHand {
+    let p:view Player=g.players[s]
+    let word=p.hand[i]
+    let id=word>>32
+    let h=p.held[i]
+    let c=definition(id)
+    let permanent=(word>>21)&511
+    let initial=(c.packed>>21)&511
+    let result=LiveHand {origin:live_hand_origin(h,(p.created[i]!=0),id),from_token:(h.source_token!=0),
+        private_copy:private_origin(p,i),cost:.Some((word&127).to_i64()),
+        cost_modifiers:wire_prices(h.cost,h.baseline,h.reset_at,g,s),stat_modifiers:wire_hand_stats(h,g,s),
+        spellboost:p.spells[i].to_i64(),ub_bonus:p.boosts[i].to_i64()+h.gauge.to_i64(),
+        fusion_used:h.fused_at.to_u64()==g.turn,public_known:(p.shown[i]!=0),
+        last_words_removed:(h.flags&2)!=0,effect_destroy_immunity:(h.flags&1)!=0,
+        kw:live_keywords(h.ability&(511^initial.to_u16())),
+        kw_removed:live_keywords((initial&(511^permanent)).to_u16())}
+    if h.atk!=0 { result.atk=.Some(((c.packed>>14)&127).to_i64()+h.atk.to_i64()) }
+    if h.hp!=0 { result.hp=.Some(((c.packed>>7)&127).to_i64()+h.hp.to_i64()) }
+    export_hand_grants(g,h,mut result.granted_last_words)
+    result
+}
+
+priv fn live_hand_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
+    let own=s==viewer
+    let p:view Player=g.players[s]
+    let order=public_order(p)
+    for k in 0..p.cards {
+        let i=if own { k } else { order[k].to_u64() }
+        let h=hand_evidence(p,i)
+        if own || (p.shown[i]!=0) { r.hand.push((p.hand[i]>>32).to_i64()) }
+        else { r.hand_hidden+=1 }
+        if own { r.hand_info.push(hand_view(g,s,i)) }
+        let reset=if h.reset_at!=0 { h.reset_at } else if h.public_cost!=h.baseline { p.held[i].reset_at } else { 0 }
+        let cost_modifiers=wire_prices(h.public_cost,h.baseline,reset,g,viewer)
+        if (p.shown[i]!=0) {
+            let id=p.hand[i]>>32
+            let card=id.to_i64()
+            r.known_hand.push(LiveKnownHand {slot:k,card})
+            let origin=live_public_origin(p.held[i],(p.created[i]!=0),id)
+            let union_bonus=if (p.shown[i]!=0) { p.held[i].gauge.to_i64() } else { 0 }
+            if origin is .Some(_) || h.public_atk!=0 || h.public_hp!=0 || !cost_modifiers.is_empty() ||
+                h.public_boost!=0 || h.public_evo!=0 || union_bonus!=0 || h.public_ability!=0 ||
+                h.random_public!=0 || (h.public_flags&2)!=0 {
+                r.known_runtime.push(LiveKnownRuntime {slot:k,card,origin,cost_modifiers,
+                    stat_modifiers:wire_stats(h.public_atk,h.public_hp),spellboost:h.public_boost.to_i64(),
+                    evolutions:h.public_evo.to_i64(),union_bonus,kw:live_keywords(h.public_ability),
+                    one_of_kw:live_keywords(h.random_public),last_words_removed:(h.public_flags&2)!=0})
+            }
+        } else if h.copy_kind==0 && h.known_copy==0 && h.copy_history==0 && (!cost_modifiers.is_empty() || h.deck_step!=0) {
+            let row=LiveHiddenCost {slot:k,cost_modifiers}
+            if h.deck_step!=0 { row.deck_step=.Some(h.deck_step.to_u64()) }
+            if h.tutor_source!=0 { row.tutor_source=.Some((BOOK[h.tutor_source.to_u64()].packed>>32).to_i64()) }
+            r.hidden_costs.push(row)
+        }
+    }
+    if p.uncertain_hi<=p.cards && p.uncertain_hi>p.uncertain_lo+1 {
+        let span:Vec<u64>=[p.uncertain_lo,p.uncertain_hi]
+        r.hand_span=.Some(span)
+    }
+    export_deck_changes(p.history,mut r.deck_changes)
+    live_copies_view(g,s,viewer,mut r)
+}
+
+priv fn live_deck_view(g:Battle,s:u64,mut r:LiveSide) {
+    let p:view Player=g.players[s]
+    let keys:Vec<u64>=[]
+    let typed=false
+    for j in 0..p.left {
+        let word=deck_at(g,s,j)
+        let id=word>>32
+        let price=p.deck_prices[j]
+        let boost=p.boosts_deck[j]
+        let changed=word!=definition(id).packed || price.modified!=0 || boost!=0
+        if changed { typed=true }
+        keys.push((id<<32)|(bit_if(changed,1)<<31)|(boost.to_u64()<<16)|((word&127)<<8)|j)
+    }
+    keys.sort()
+    for key in keys {
+        let i=key&255
+        let word=deck_at(g,s,i)
+        let id=word>>32
+        r.deck.push(id.to_i64())
+        if !typed { continue }
+        if (key&(1<<31))==0 { r.deck_info.push(.None)
+            continue }
+        let c=definition(id)
+        let d=p.deck_prices[i]
+        let boost=p.boosts_deck[i].to_i64()
+        let atk=((word>>14)&127).to_i64()-((c.packed>>14)&127).to_i64()
+        let hp=((word>>7)&127).to_i64()-((c.packed>>7)&127).to_i64()
+        let delta=(word&127).to_i64()-(c.packed&127).to_i64()-d.below_zero.to_i64()
+        if (c.traits&PASS_SPELLBOOST_COST_REDUCTION)!=0 { delta+=boost }
+        let info=LiveDeckInfo {spellboost:boost,cost_modifiers:wire_prices(delta.to_i16(),d.baseline,d.reset_at,g,s),
+            stat_modifiers:wire_stats(atk.to_i16(),hp.to_i16())}
+        r.deck_info.push(.Some(info))
+    }
+}

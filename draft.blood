@@ -1,0 +1,122 @@
+namespace swb
+
+// Mutable construction. Entries hold the resolved printing and name group.
+// Replacing a printing mutates counts only after every check has succeeded.
+pub struct Draft {
+    priv class_id: u64
+    priv cards: [u64; 40] = [0; 40]
+    priv counts: [u8; 4096] = [0; 4096]
+    priv size: u64 = 0
+}
+
+pub fn Draft.new(class_id: u64) -> Option<Draft> {
+    if class_id < 1 || class_id > 7 { return .None }
+    .Some(Draft { class_id })
+}
+
+pub fn Draft.size(d: Draft) -> u64 { d.size }
+
+priv fn group(entry: u64) -> u64 { (entry >> 8) & 4095 }
+
+priv fn accepts(d: Draft, index: u64, entry: u64) -> bool {
+    if index > d.size || index >= 40 || (entry & (1 << d.class_id)) == 0 { return false }
+    d.counts[group(entry)] < 3 || (index < d.size && group(d.cards[index]) == group(entry))
+}
+
+// A restricted catalog uses the original row numbers for allowed printings.
+pub fn Catalog.restrict(c: Catalog, class_id: u64, ids: [u64]) -> Option<Catalog> {
+    if class_id == 0 || class_id > 7 { return .None }
+    let pool = Catalog.new()
+    let seen: [u8; 4096] = [0; 4096]
+    let distinct: u64 = 0
+    for id in ids {
+        let entry = lookup(c, id)
+        if (entry & (1 << class_id)) == 0 { return .None }
+        if lookup(pool, id) != 0 { continue }
+        let name = group(entry)
+        if seen[name] == 0 {
+            distinct += 1
+            seen[name] = 1
+        }
+        if !pool.add(id, (entry >> 20) & 4095, name, class_id, true) { return .None }
+    }
+    if distinct < 14 { return .None }
+    .Some(pool)
+}
+
+// Keep lookup and the draft's catalog together so names cannot be mixed.
+pub struct Builder {
+    priv pool: Catalog
+    priv draft: Draft
+}
+
+pub fn Builder.new(move pool: Catalog, class_id: u64) -> Option<Builder> {
+    let .Some(draft) = Draft.new(class_id) else { return .None }
+    .Some(Builder { pool, draft })
+}
+
+pub fn Builder.size(b: Builder) -> u64 { b.draft.size }
+
+pub fn Builder.put(mut b: Builder, index: u64, id: u64) -> bool {
+    let entry = lookup(b.pool, id)
+    if !accepts(b.draft, index, entry) { return false }
+    if index == b.draft.size { b.draft.size += 1 }
+    else {
+        let old = b.draft.cards[index]
+        b.draft.counts[group(old)] -= 1
+    }
+    b.draft.cards[index] = entry
+    b.draft.counts[group(entry)] += 1
+    true
+}
+
+pub fn Builder.remove(mut b: Builder, index: u64) -> Option<u64> {
+    if index >= b.draft.size { return .None }
+    let old = b.draft.cards[index]
+    b.draft.counts[group(old)] -= 1
+    b.draft.size -= 1
+    for j in index..b.draft.size { b.draft.cards[j] = b.draft.cards[j+1] }
+    .Some(old >> 32)
+}
+
+pub fn Builder.candidates(b: Builder, index: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for entry in b.pool.slots {
+        if accepts(b.draft, index, entry) { ids.push(entry >> 32) }
+    }
+    ids.sort()
+    ids
+}
+
+pub fn Builder.finish(b: Builder) -> Option<Deck> {
+    if b.draft.size != 40 { return .None }
+    let deck = Deck { rows: [0; 40] }
+    for i in 0..40 { deck.rows[i] = (b.draft.cards[i] >> 20) & 4095 }
+    .Some(deck)
+}
+
+test "failed replacement leaves name counts intact" {
+    let c = Catalog.new()
+    let ids: Vec<u64> = []
+    for i in 1..=14 {
+        assert c.add(i, i, i, 0, true)
+        ids.push(i)
+    }
+    assert c.add(15, 15, 1, 1, true)
+    assert c.add(16, 16, 16, 1, true)
+    ids.push(15)
+    let .Some(pool) = c.restrict(1, ids) else { assert false
+        return }
+    let .Some(b) = Builder.new(move pool, 1) else { assert false
+        return }
+    assert !b.put(0, 16)
+    for i in 0..40 { assert b.put(i, 1 + i/3) }
+    assert b.candidates(40).is_empty()
+    assert b.put(0, 15)
+    assert !b.put(3, 15)
+    assert b.size() == 40 && b.finish() is .Some(_)
+    assert b.remove(0) is .Some(15)
+    assert b.finish() is .None
+    assert b.candidates(39).contains(1)
+    assert b.put(39, 1)
+}

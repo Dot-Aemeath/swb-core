@@ -1,0 +1,344 @@
+namespace swb
+
+// Reprints have separate presentation identifiers and a common copy limit.
+priv const TEST_RUNE_O:u64=10031310
+
+priv fn reprint_setup(pi:u64,spell:u64,rest:[u64]) ->Battle {
+    let g=scenario(18,7)
+    g.turn=1
+    g.first=pi
+    for s in 0..2 {
+        g.players[s].class_id=3
+        g.players[s].turns=bit_if(s==pi,1)
+        for i in 0..40 { g.deck[40*s+i]=definition(10001110).packed }
+    }
+    g.players[pi].mana=7
+    g.players[pi].maximum=7
+    g.players[pi].left=rest.len()
+    g.players[1-pi].left=36
+    for j in 0..rest.len() { g.deck[40*pi+j]=definition(rest[j]).packed }
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    give(mut g,pi,spell)
+    g
+}
+
+test "reprints::the_refund_looks_at_duplicate_names_only_after_drawing_three" {
+    let prints:[u64;3]=[TEST_RUNE_A,TEST_RUNE_B,TEST_RUNE_O]
+    for s in 0..2 {
+        for second in prints {
+            let g=reprint_setup(s,10301310,[TEST_RUNE_A,second,10001110,10001110,10001110])
+            assert g.step(1)
+            let p=g.players[s]
+            assert p.cards==3 && p.left==2
+            assert p.mana==(if second==TEST_RUNE_O { 6 } else { 3 })
+        }
+    }
+}
+
+test "reprints::tablet_banishes_extra_prints_and_keeps_the_survivors_actual_id" {
+    let prints:[u64;2]=[TEST_RUNE_A,TEST_RUNE_B]
+    for s in 0..2 {
+        for i in 0..2 {
+            let first=prints[i]
+            let second=prints[1-i]
+            let g=reprint_setup(s,10303210,[first,TEST_RUNE_O,second,second])
+            assert g.step(1)
+            let p=g.players[s]
+            assert p.left==2 && g.deck[40*s]>>32==first && g.deck[40*s+1]>>32==TEST_RUNE_O
+            assert p.history.banished==2
+            for j in 0..2 { assert p.history.exile[j].to_u64()==book_index(second) }
+        }
+    }
+}
+
+priv fn reprint_pool(k:u64,reference:bool=false) ->Vec<u16> {
+    let cards:Vec<u16>=[]
+    let name=definition(TEST_RUNE_A).name
+    for t in 1..BOOK.len() {
+        let info=BOOK[t]
+        if (reference && t>982) || info.collectible==0 { continue }
+        if k==1 || k==9 {
+            if info.leader!=3 { continue }
+            cards.push(t.to_u16())
+            if k==1 { cards.push(t.to_u16())
+                cards.push(t.to_u16()) }
+        } else if k==7 || k==8 {
+            if info.leader!=3 || info.name==name { continue }
+            cards.push(t.to_u16())
+            if cards.len()==(if k==7 { 14 } else { 5 }) { break }
+        } else if info.leader==0 || info.leader==3 {
+            for _ in 0..3 { cards.push(t.to_u16()) }
+        }
+    }
+    cards
+}
+
+priv fn reprint_library(k:u64) ->Option<PriorLibrary> {
+    let cards:Vec<PriorCount>=[]
+    let filler:Vec<PriorWeight>=[]
+    let n:u64=0
+    let name=definition(TEST_RUNE_A).name
+    for t in 1..BOOK.len() {
+        let info=BOOK[t]
+        if info.collectible==0 || info.leader!=3 || info.name==name { continue }
+        if k!=4 || n<16 { cards.push(PriorCount {token:t.to_u16(),copies:1}) }
+        if k==4 && n>=15 { filler.push(PriorWeight {token:t.to_u16(),weight:((info.packed>>32)%11).to_f64()}) }
+        n+=1
+        if n==37 { break }
+    }
+    let entries:Vec<PriorEntry>=[]
+    if k!=2 {
+        if k!=4 { cards.push(PriorCount {token:book_index(TEST_RUNE_A).to_u16(),copies:3}) }
+        entries.push(PriorEntry {cards:cards.clone(),filler})
+        if k==5 || k==6 {
+            cards[37].token=book_index(TEST_RUNE_B).to_u16()
+            entries.push(PriorEntry {cards,log_prior:1.25})
+        }
+    }
+    make_library(move entries,if k==6 { 0.0 } else { 0.05 })
+}
+
+priv fn reprint_position(s:u64,k:u64) ->Battle {
+    let ids:Vec<u64>=[]
+    let name=definition(TEST_RUNE_A).name
+    for t in 1..BOOK.len() {
+        let c=BOOK[t]
+        if c.collectible!=0 && c.leader==3 && c.name!=name && c.packed>>32!=TEST_RUNE_O {
+            ids.push(c.packed>>32)
+            if ids.len()==36 { break }
+        }
+    }
+    let g=reprint_setup(s,10001110,ids)
+    let h=History {}
+    h.reveals=3
+    for i in 0..3 {
+        h.revealed[i]=book_index(if k==2 { TEST_RUNE_O } else if i==0 { TEST_RUNE_A } else { TEST_RUNE_B }).to_u16()
+    }
+    g.players[s].history=h
+    g
+}
+
+priv fn exercise_prior(s:u64,k:u64) {
+    let .Some(all)=compiled_catalog() else { assert false
+        return }
+    let .Some(lib)=reprint_library(k) else { assert false
+        return }
+    let cards=reprint_pool(k)
+    let base=reprint_position(s,k)
+    let me=1-s
+    let visible=public_key(base,me)
+    let h=base.players[s].history
+    let list:[u64;40]=[0;40]
+    for j in 0..3 { list[j]=BOOK[h.revealed[j].to_u64()].packed>>32 }
+    for i in 0..36 { list[i+3]=base.deck[40*s+i]>>32 }
+    list[39]=10001110
+    assert all.validate(list,3) is .Some(_)
+    for seed in 0..128 {
+        let rng=SearchRng.new(seed)
+        let pool:[u16;12288]=[0;12288]
+        let n=if k<2 { prior_candidates(h,cards,37,mut rng,mut pool) }
+            else { prior_library(h,lib,cards,37,mut rng,mut pool) }
+        assert n>=37
+        let world=projection_for(base,me)
+        assert install_prior(mut world,me,pool[..n],mut rng)
+        assert public_key(world,me)==visible
+        for j in 0..36 { list[j+3]=world.deck[40*s+j]>>32 }
+        list[39]=world.players[s].hand[0]>>32
+        assert all.validate(list,3) is .Some(_)
+    }
+}
+
+test "reprints::public_class_prior_charges_seen_cards_by_name" {
+    for s in 0..2 {
+        for k in 0..3 { exercise_prior(s,k) }
+    }
+}
+
+test "reprints::public_library_cannot_reissue_the_three_spent_copies_under_another_id" {
+    for s in 0..2 { exercise_prior(s,3) }
+}
+
+@overflow(wrap)
+priv fn prior_digest(k:u64) ->u64 {
+    let base=reprint_position(0,k)
+    let h=base.players[0].history
+    let cards=reprint_pool(k,true)
+    let .Some(lib)=reprint_library(k) else { return 0 }
+    let digest:u64=1469598103934665603
+    let pool:[u16;12288]=[0;12288]
+    for seed in 0..128 {
+        let rng=SearchRng.new(seed)
+        let n=if k<2 || k>=7 { prior_candidates(h,cards,37,mut rng,mut pool) }
+            else { prior_library(h,lib,cards,37,mut rng,mut pool) }
+        if n<37 { return 0 }
+        for j in 0..37 {
+            digest=(digest^(BOOK[pool[j].to_u64()].packed>>32))*1099511628211
+        }
+        // The viewer has 36 cards to shuffle. Determinize then samples
+        // the game seed and the oracle reports the next raw RNG word.
+        for _ in 0..36 { let _word=rng.next() }
+        digest=(digest^rng.next())*1099511628211
+    }
+    digest
+}
+
+test "public prior streams match the Rust reference across ten distributions" {
+    // The oracle used only the original 982 stable rows.
+    assert BOOK.len()>=983
+    let expected:[u64;10]=[
+        4118877315572896096,10177565896514128359,13089080669093257377,1401337712429083107,
+        9505826860209776179,1401337712429083107,1401337712429083107,6000482321453753280,
+        7216750858589357729,1341164465722411515]
+    for k in 0..10 { assert prior_digest(k)==expected[k] }
+}
+
+priv fn prior_single(id:u64,n:u32) ->PriorEntry {
+    let cards:Vec<PriorCount>=[PriorCount {token:book_index(id).to_u16(),copies:n}]
+    PriorEntry {cards}
+}
+
+test "public_worlds::unsmoothed_public_evidence_preserves_relative_odds_even_for_unseen_cards" {
+    let entries:Vec<PriorEntry>=[prior_single(10031110,1),prior_single(10031110,3),prior_single(10032120,2)]
+    let .Some(lib)=make_library(move entries,0.0) else { assert false
+        return }
+    for extras in 0..2 {
+        let h=History {reveals:byte(1+extras*2)}
+        h.revealed[0]=book_index(10031110).to_u16()
+        h.revealed[1]=book_index(10534110).to_u16()
+        h.revealed[2]=h.revealed[1]
+        let w=prior_probabilities(h,lib)
+        assert w.len()==3
+        assert w[0]>0.249999999999 && w[0]<0.250000000001
+        assert w[1]>0.749999999999 && w[1]<0.750000000001
+        assert w[2]==0.0
+    }
+}
+
+test "public_worlds::depleted_filler_skips_zero_weight_candidates_before_class_fallback" {
+    let e=prior_single(10031110,1)
+    e.filler.push(PriorWeight {token:book_index(10032120).to_u16(),weight:0.0})
+    let entries:Vec<PriorEntry>=[e]
+    let .Some(lib)=make_library(move entries,0.05) else { assert false
+        return }
+    let rng=SearchRng.new(27)
+    let out:[u16;3]=[0;3]
+    assert prior_archive(History {},lib,3,mut rng,mut out)==3
+    for t in out { assert BOOK[t.to_u64()].packed>>32==10031110 }
+}
+
+test "public_worlds::empty_library_has_no_direct_samples" {
+    let entries:Vec<PriorEntry>=[]
+    let .Some(lib)=make_library(move entries,0.05) else { assert false
+        return }
+    let rng=SearchRng.new(1)
+    let out:[u16;1]=[0;1]
+    assert prior_archive(History {},lib,1,mut rng,mut out)==0
+}
+
+test "public_worlds::posterior_is_bitwise_repeatable_across_hash_table_layouts" {
+    let ids:[u16;21]=[0;21]
+    let n:u64=0
+    for t in 1..BOOK.len() {
+        if BOOK[t].leader!=3 || BOOK[t].collectible==0 { continue }
+        ids[n]=t.to_u16()
+        n+=1
+        if n==21 { break }
+    }
+    assert n==21
+    let entries:Vec<PriorEntry>=[]
+    for shift in 0..2 {
+        let cards:Vec<PriorCount>=[]
+        for i in 0..21 {
+            cards.push(PriorCount {token:ids[i],copies:((i+shift)%3+1).to_u32()})
+        }
+        entries.push(PriorEntry {cards,log_prior:-0.3})
+    }
+    let .Some(lib)=make_library(move entries,0.05) else { assert false
+        return }
+    let original=History {reveals:21}
+    for i in 0..21 { original.revealed[i]=ids[i] }
+    let expected=prior_probabilities(original,lib)
+    assert expected.len()==2
+    for shift in 1..=21 {
+        let h=History {reveals:21}
+        for i in 0..21 { h.revealed[i]=ids[(i+shift)%21] }
+        let next=prior_probabilities(h,lib)
+        for j in 0..2 { assert std.f64.to_bits(next[j])==std.f64.to_bits(expected[j]) }
+    }
+}
+
+priv fn secret_source(id:u64) ->Battle {
+    let cards:[u64;80]=[0;80]
+    for j in 0..40 {
+        cards[j]=definition(id).packed
+        cards[40+j]=definition(10002120).packed
+    }
+    let .Some(o)=deal_first(SeedTable.new(),cards,77,0) else { assert false
+        return scenario(77,1) }
+    let g=from_exchange(o)
+    g.players[0].class_id=3
+    g.players[1].class_id=1
+    g
+}
+
+priv fn public_fallback(base:Battle,k:u64,seed:u64) ->[u64;40] {
+    let g=projection_for(base,1)
+    let rng=SearchRng.new(seed)
+    let h=g.players[0].history
+    let empty:Vec<u64>=[]
+    let cards:[u16;12288]=[0;12288]
+    let n=prior_collection(g.players[0].class_id,empty,mut cards)
+    assert n>0
+    if k==0 { assert sample_prior_world(mut g,h,cards[..n],mut rng,1) }
+    else if k==1 { assert sample_world(mut g,h,empty,mut rng,1) }
+    else {
+        let entries:Vec<PriorEntry>=[]
+        if k==3 { entries.push(PriorEntry {cards:[]}) }
+        let .Some(lib)=make_library(move entries,0.05) else { assert false
+            return [0;40] }
+        let pool:[u16;12288]=[0;12288]
+        let m=prior_library(h,lib,cards[..n],40,mut rng,mut pool)
+        assert m>=40
+        assert install_prior(mut g,1,pool[..m],mut rng)
+    }
+    let p=g.players[0]
+    assert p.cards+p.left==40
+    let ids:[u64;40]=[0;40]
+    for i in 0..p.cards {
+        let c=definition(p.hand[i]>>32)
+        assert c.collectible!=0 && (c.leader==0 || c.leader==3)
+        ids[i]=p.hand[i]>>32
+    }
+    for i in 0..p.left { ids[p.cards+i]=g.deck[i]>>32 }
+    ids
+}
+
+priv fn same_public_draws(k:u64) {
+    let a=secret_source(10031110)
+    let b=secret_source(10032120)
+    assert public_key(a,1)==public_key(b,1)
+    let x:[u8;1792]=[0;1792]
+    let y:[u8;1792]=[0;1792]
+    observe(a,1,true,mut x)
+    observe(b,1,true,mut y)
+    assert std.slice.eq(x,y)
+    let .Some(c)=compiled_catalog() else { assert false
+        return }
+    for seed in 0..8 {
+        let first=public_fallback(a,k,seed)
+        let second=public_fallback(b,k,seed)
+        assert std.slice.eq(first,second)
+        assert c.validate(first,3) is .Some(_)
+    }
+}
+
+test "public_worlds::missing_or_empty_pool_is_independent_of_the_true_deck" {
+    same_public_draws(0)
+    same_public_draws(1)
+}
+
+test "public_worlds::missing_or_depleted_library_is_independent_of_the_true_deck" {
+    same_public_draws(2)
+    same_public_draws(3)
+}

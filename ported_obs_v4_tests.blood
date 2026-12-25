@@ -1,0 +1,660 @@
+namespace swb
+
+priv const PO4_GOLIATH:u64=10001130
+priv const PO4_MAMMOTH:u64=10002120
+priv const PO4_CLUE:u64=90001210
+priv const PO4_SWORD_KING:u64=10624110
+priv const PO4_JAILER:u64=10901110
+priv const PO4_UNICORN:u64=10962120
+priv const PO4_GARDEN:u64=10213310
+priv const PO4_GUILD:u64=10002210
+priv const PO4_SIGIL:u64=90031210
+
+priv fn po4_make_env(seed:u64) ->Battle {
+    let ids:[u64;80]=[PO4_GOLIATH;80]
+    let .Some(g)=Battle.new(SeedTable.new(),ids,seed,0,0) else {
+        assert false
+        return scenario(0,0)
+    }
+    g.players[0].class_id=2
+    g.players[1].class_id=2
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    g
+}
+
+priv fn po4_push_hand(mut g:Battle,s:u64,id:u64,known:bool) ->u64 {
+    let i=give(mut g,s,id)
+    g.players[s].shown[i]=bit8(known)
+    i
+}
+
+priv fn po4_u16(buf:[u8],off:u64) ->u64 {
+    buf[off].to_u64() | (buf[off+1].to_u64()<<8)
+}
+
+priv fn po4_u64(buf:[u8],off:u64) ->u64 {
+    let v:u64=0
+    for i in 0..8 { v=v|(buf[off+i].to_u64()<<(8*i)) }
+    v
+}
+
+priv fn po4_tok4(id:u64) ->u64 {
+    book_index(id)+1
+}
+
+// =========================================================================
+// 1. obs_v4 (10 missing tests)
+// =========================================================================
+
+test "obs_v4::bufs_explicit_version_validation_rejects_mismatches" {
+    assert obs_layout(1,4,4,false,1792,256,112)
+    assert obs_layout(1,4,4,true,1792,256,112)
+    assert !obs_layout(1,4,4,false,1024,256,112)
+    assert !obs_layout(1,4,3,false,1792,256,112)
+    assert !obs_layout(1,3,4,false,1024,256,112)
+    assert !obs_layout(1,3,3,true,1024,256,112)
+    assert !obs_layout(1,2,3,false,896,256,112)
+    assert obs_layout(1,2,0,false,896,0,112)
+}
+
+test "obs_v4::counterfactual_hidden_info_tampering_has_zero_byte_leakage" {
+    let g=po4_make_env(101)
+    let me=decide(g)
+    let op=1-me
+    g.players[op].cards=0
+    g.players[op].hand_watch=0
+    po4_push_hand(mut g,op,PO4_GOLIATH,false)
+    po4_push_hand(mut g,op,PO4_CLUE,true)
+    po4_push_hand(mut g,op,PO4_MAMMOTH,false)
+    po4_push_hand(mut g,op,PO4_JAILER,true)
+    let base:[u8;1792]=[0;1792]
+    assert checked_observation(g,me.to_i64(),4,mut base)
+    let tampered=g.clone()
+    for i in 0..tampered.players[op].cards {
+        if (tampered.players[op].shown[i]==0) {
+            tampered.players[op].hand[i]=definition(PO4_UNICORN).packed
+            tampered.players[op].boosts[i]=7
+        }
+    }
+    let nme=tampered.players[me].left
+    for i in 0..(nme/2) {
+        let a=deck_at(tampered,me,i)
+        let b=deck_at(tampered,me,nme-1-i)
+        deck_set(mut tampered,me,i,b)
+        deck_set(mut tampered,me,nme-1-i,a)
+    }
+    for i in 0..tampered.players[op].left { deck_set(mut tampered,op,i,definition(PO4_MAMMOTH).packed) }
+    build_bag(mut tampered,me)
+    build_bag(mut tampered,op)
+    let nc=tampered.players[op].cards
+    for i in 0..(nc/2) {
+        let j=nc-1-i
+        let w=tampered.players[op].hand[i]
+        tampered.players[op].hand[i]=tampered.players[op].hand[j]
+        tampered.players[op].hand[j]=w
+        let st=tampered.players[op].held[i]
+        tampered.players[op].held[i]=tampered.players[op].held[j]
+        tampered.players[op].held[j]=st
+        let sh=tampered.players[op].shown[i]
+        tampered.players[op].shown[i]=tampered.players[op].shown[j]
+        tampered.players[op].shown[j]=sh
+        let bo=tampered.players[op].boosts[i]
+        tampered.players[op].boosts[i]=tampered.players[op].boosts[j]
+        tampered.players[op].boosts[j]=bo
+    }
+    let after:[u8;1792]=[0;1792]
+    assert checked_observation(tampered,me.to_i64(),4,mut after)
+    for i in 0..1792 { assert base[i]==after[i] }
+    let t1=po4_tok4(PO4_CLUE)
+    let t2=po4_tok4(PO4_JAILER)
+    let lo=std.num.min(t1,t2)
+    let hi=std.num.max(t1,t2)
+    assert po4_u16(base,182)==lo && po4_u16(base,184)==hi && po4_u16(base,186)==0
+}
+
+test "obs_v4::actions_block_is_strictly_legal_active_only_and_propagates_errors" {
+    let g=po4_make_env(202)
+    let cp=g.active()
+    let op=1-cp
+    g.players[cp].cards=0
+    g.players[cp].hand_watch=0
+    g.players[cp].mana=7
+    g.players[cp].maximum=7
+    po4_push_hand(mut g,cp,PO4_SWORD_KING,false)
+    let h_mam=po4_push_hand(mut g,cp,PO4_MAMMOTH,false)
+    let h_jail=po4_push_hand(mut g,cp,PO4_JAILER,false)
+    let h_uni=po4_push_hand(mut g,cp,PO4_UNICORN,false)
+    let h_clue=po4_push_hand(mut g,cp,PO4_CLUE,false)
+    assert g.step(1+h_clue)
+    g.players[cp].mana=7
+    let obs7:[u8;1792]=[0;1792]
+    let mask7=g.mask()
+    assert checked_observation(g,cp.to_i64(),4,mut obs7)
+    assert mask7.contains(79)
+    assert obs7[656+79*2]==7 && (obs7[656+79*2+1]&1)!=0
+    assert mask7.contains(1+h_mam)
+    assert obs7[656+(1+h_mam)*2]==7
+    assert mask7.contains(40)
+    assert obs7[656+40*2]==1 && (obs7[656+40*2+1]&16)!=0
+    let obs_op:[u8;1792]=[0;1792]
+    assert checked_observation(g,op.to_i64(),4,mut obs_op)
+    for i in 656..880 { assert obs_op[i]==0 }
+    let obs_trunc:[u8;1792]=[0;1792]
+    assert checked_observation(g,cp.to_i64(),4,mut obs_trunc,true)
+    for i in 656..880 { assert obs_trunc[i]==0 }
+    let g2=g.clone()
+    g2.players[cp].mana=2
+    g2.players[cp].maximum=2
+    let mask2=g2.mask()
+    let obs2:[u8;1792]=[0;1792]
+    assert checked_observation(g2,cp.to_i64(),4,mut obs2)
+    assert !mask2.contains(1+h_mam)
+    assert obs2[656+(1+h_mam)*2]==0 && obs2[656+(1+h_mam)*2+1]==0
+    assert mask2.contains(79+3*h_jail)
+    assert obs2[656+(79+3*h_jail)*2]==1 && (obs2[656+(79+3*h_jail)*2+1]&2)!=0
+    assert mask2.contains(79+3*h_uni)
+    assert obs2[656+(79+3*h_uni)*2]==1 && (obs2[656+(79+3*h_uni)*2+1]&4)!=0
+    let g8=g.clone()
+    g8.players[cp].mana=8
+    g8.players[cp].maximum=8
+    let obs8:[u8;1792]=[0;1792]
+    assert checked_observation(g8,cp.to_i64(),4,mut obs8)
+    assert obs8[656+79*2]==8 && (obs8[656+79*2+1]&1)!=0
+    let gf=po4_make_env(203)
+    let fcp=gf.active()
+    gf.players[fcp].cards=0
+    gf.players[fcp].hand_watch=0
+    let hg=po4_push_hand(mut gf,fcp,PO4_GARDEN,false)
+    po4_push_hand(mut gf,fcp,10011110,false)
+    let obs_f:[u8;1792]=[0;1792]
+    assert checked_observation(gf,fcp.to_i64(),4,mut obs_f)
+    assert (obs_f[656+(79+3*hg)*2+1]&8)!=0
+    let tiny:[u8;64]=[0;64]
+    assert !checked_observation(g,cp.to_i64(),4,mut tiny)
+}
+
+test "obs_v4::opp_tutor_multi_predicate_discharge_and_no_hand_empty_gate" {
+    let g=po4_make_env(303)
+    let op=g.active()
+    let viewer=1-op
+    g.players[op].mana=10
+    g.players[op].maximum=10
+    g.players[op].left=10
+    for i in 0..10 { deck_set(mut g,op,i,definition(PO4_GOLIATH).packed) }
+    build_bag(mut g,op)
+    let hg=po4_push_hand(mut g,op,PO4_GUILD,false)
+    assert g.step(1+hg)
+    let obs1:[u8;1792]=[0;1792]
+    assert checked_observation(g,viewer.to_i64(),4,mut obs1)
+    assert po4_u16(obs1,200)==po4_tok4(PO4_GUILD) && obs1[204]==1
+    let empty=g.clone()
+    empty.players[op].cards=0
+    empty.players[op].hand_watch=0
+    let obs_empty:[u8;1792]=[0;1792]
+    assert checked_observation(empty,viewer.to_i64(),4,mut obs_empty)
+    assert po4_u16(obs_empty,200)==po4_tok4(PO4_GUILD)
+    let gtok=book_index(PO4_GOLIATH).to_u16()
+    let mtok=book_index(PO4_MAMMOTH).to_u16()
+    let df=DeclaredFilter {card:gtok,name:definition(PO4_GOLIATH).name,keyword:4,costs:16,
+        category:CARD_FOLLOWER,leader:1,base_cost:1,lower:4,upper:5,life_min:4,life_max:7}
+    let t=Tutor {source:po4_tok4(PO4_GUILD).to_u16(),spec:df,names:[gtok,mtok,0,0]}
+    assert record_tutor(mut g.players[op].history,t)
+    let obs_mp:[u8;1792]=[0;1792]
+    assert checked_observation(g,viewer.to_i64(),4,mut obs_mp)
+    assert po4_u16(obs_mp,202)==po4_tok4(PO4_GOLIATH)
+    assert obs_mp[204]==1 && obs_mp[205]==0 && obs_mp[206]==4 && obs_mp[207]==4
+    assert obs_mp[208]==4 && obs_mp[209]==6
+    let fl=obs_mp[211].to_u64()
+    assert (fl&1)!=0 && (fl&4)!=0 && (fl&8)!=0 && (fl&16)!=0 && (fl&32)!=0 && (fl&64)!=0 && (fl&128)!=0
+    let hm=po4_push_hand(mut g,op,PO4_MAMMOTH,false)
+    assert g.step(1+hm)
+    assert g.players[op].history.tutor_count==1
+    assert g.players[op].history.tutors[0].spec.card==gtok
+    let hg2=po4_push_hand(mut g,op,PO4_GOLIATH,false)
+    let printed=g.clone()
+    printed.players[op].mana=10
+    assert printed.step(1+hg2)
+    assert printed.players[op].history.tutor_count==0 && printed.players[op].mana==6
+    price_hand(mut g,op,hg2,Instruction {mode:COST_SUBTRACT},2)
+    g.players[op].mana=10
+    assert (g.players[op].hand[hg2]&127)==2
+    assert g.step(1+hg2)
+    assert g.players[op].mana==8 && g.players[op].history.tutor_count==0
+}
+
+test "obs_v4::history_masks_and_core_match_records_are_encoded" {
+    let g=po4_make_env(350)
+    let p0=g.active()
+    let p1=1-p0
+    g.players[p0].mana=10
+    g.players[p0].maximum=10
+    let hg=po4_push_hand(mut g,p0,PO4_GOLIATH,false)
+    assert g.step(1+hg)
+    let u_obj=at_board(g,p0,0)
+    g.players[p0].mana=1
+    let hu=po4_push_hand(mut g,p0,PO4_UNICORN,false)
+    assert g.step(79+3*hu)
+    let am_idx:u64=5
+    for i in 0..g.players[p0].count {
+        if (g.players[p0].perm[i].amulet!=0) { am_idx=i
+            break }
+    }
+    assert am_idx<5
+    mark_dead(mut g,p0,am_idx,4)
+    let ui=locate(g,u_obj)
+    assert ui<5
+    g.players[p0].board[ui].hp=0
+    finish_damage(mut g)
+    drive(mut g)
+    g.players[p0].mana=10
+    let hc1=po4_push_hand(mut g,p0,PO4_CLUE,false)
+    assert g.step(1+hc1)
+    let hc2=po4_push_hand(mut g,p0,PO4_CLUE,false)
+    assert g.step(1+hc2)
+    let hs1=po4_push_hand(mut g,p0,PO4_SIGIL,false)
+    assert g.step(1+hs1)
+    let hs2=po4_push_hand(mut g,p0,PO4_SIGIL,false)
+    assert g.step(1+hs2)
+    let obs_t1:[u8;1792]=[0;1792]
+    assert checked_observation(g,p0.to_i64(),4,mut obs_t1)
+    let valid1=po4_u64(obs_t1,1136)
+    let cur1=po4_u64(obs_t1,1144)
+    assert valid1!=0 && valid1==cur1
+    assert g.step(0)
+    let obs_t2:[u8;1792]=[0;1792]
+    assert checked_observation(g,p1.to_i64(),4,mut obs_t2)
+    let valid2=po4_u64(obs_t2,1136)
+    let cur2=po4_u64(obs_t2,1144)
+    assert valid2!=0 && cur2==0
+    assert obs_t1[77]==1 && obs_t1[79]==1 && obs_t1[81]==2
+    assert po4_u16(obs_t1,1392)==po4_tok4(PO4_GOLIATH) && (obs_t1[1394]&15)==2
+    assert po4_u16(obs_t1,1440)==po4_tok4(PO4_UNICORN) && (obs_t1[1442]&16)!=0
+    assert po4_u16(obs_t1,1504)==po4_tok4(PO4_UNICORN) && (obs_t1[1506]&15)==2 && (obs_t1[1506]&32)==0
+    assert po4_u16(obs_t1,1507)==po4_tok4(PO4_GOLIATH) && (obs_t1[1509]&15)==1 && (obs_t1[1509]&32)!=0
+    assert po4_u16(obs_t1,1344)==po4_tok4(PO4_SIGIL) && (obs_t1[1346]&15)==2
+    assert po4_u16(obs_t1,1347)==po4_tok4(PO4_CLUE) && (obs_t1[1349]&15)==1
+}
+
+test "obs_v4::full_unknown_masks_including_emblem_and_4bit_faith_and_oracle_v4" {
+    let g=po4_make_env(404)
+    let me=decide(g)
+    let op=1-me
+    assert summon_via(mut g,me,definition(PO4_GOLIATH).packed,0,true,0)!=0
+    drive(mut g)
+    let unk:[u8;151]=[0;151]
+    unk[0]=2
+    unk[1]=3
+    unk[2]=1|8
+    unk[11]=2|8
+    unk[21]=1|2
+    unk[31]=1|2
+    unk[32]=4|8
+    unk[39+1]=1|2
+    let buf:[u8;1792]=[0;1792]
+    assert checked_observation(g,me.to_i64(),4,mut buf)
+    assert apply_unknown(unk,mut buf)==1
+    assert buf[0]==4 && buf[1]==2 && buf[74]==3
+    assert buf[92+9]==(1|8) && buf[272+15]==(2|8)
+    assert buf[656+2]==255 && (buf[656+3]&(64|128))==(64|128)
+    assert (buf[517]>>4)==(1|2) && (buf[517+6]>>4)==(4|8)
+    let or_def:[u8;256]=[0;256]
+    assert checked_observation(g,me.to_i64(),6,mut or_def)
+    for i in 186..198 { assert or_def[i]==0 }
+    assert or_def[170+11]==0
+    assert po4_u16(or_def,0)==po4_tok4(g.players[op].hand[0]>>32)
+    let or_top:[u8;256]=[0;256]
+    assert checked_observation(g,me.to_i64(),7,mut or_top)
+    assert or_top[170+11]==1 && po4_u16(or_top,186)!=0
+}
+
+test "obs_v4::batch_env_v4_explicit_format_unknown_and_v3_invariance" {
+    let cards:[u64;80]=[definition(PO4_GOLIATH).packed;80]
+    let table=SeedTable.new()
+    let ls:[Lane;4]=[fresh(table,cards,500,2,2),fresh(table,cards,501,2,2),
+        fresh(table,cards,502,2,2),fresh(table,cards,503,2,2)]
+    let unk:[u8;151]=[0;151]
+    unk[0]=2
+    unk[1]=4
+    let obs4:[u8;7168]=[0;7168]
+    let or4:[u8;1024]=[0;1024]
+    let mask:[u8;448]=[0;448]
+    let dp:[u8;4]=[0;4]
+    let no_a:[i64;1]=[0]
+    let no_r:[f32;1]=[0.0]
+    let no_d:[u8;1]=[0]
+    assert batch_rows(mut ls,4,no_a[..0],mut obs4,mut or4,mut mask,mut no_r[..0],mut no_d[..0],mut dp,false,unk)==1
+    let ref_obs:[u8;1792]=[0;1792]
+    let ref_or:[u8;256]=[0;256]
+    let sdp=decide(ls[0].state)
+    assert checked_observation(ls[0].state,sdp.to_i64(),4,mut ref_obs)
+    assert apply_unknown(unk,mut ref_obs)==1
+    assert checked_observation(ls[0].state,sdp.to_i64(),6,mut ref_or)
+    for i in 0..1792 { assert obs4[i]==ref_obs[i] }
+    for i in 0..256 { assert or4[i]==ref_or[i] }
+    assert obs4[1]==2 && obs4[74]==4 && dp[0].to_u64()==sdp
+    let acts:[i64;4]=[0;4]
+    for i in 0..4 {
+        for a in 0..112 {
+            if mask[i*112+a]!=0 { acts[i]=a.to_i64()
+                break }
+        }
+    }
+    let rew:[f32;4]=[0.0;4]
+    let done:[u8;4]=[0;4]
+    assert batch_rows(mut ls,4,acts,mut obs4,mut or4,mut mask,mut rew,mut done,mut dp,false,unk)==1
+    assert obs4[0]==4
+    let obs3:[u8;4096]=[0;4096]
+    let or3:[u8;1024]=[0;1024]
+    let empty:[u8;1]=[0]
+    assert batch_rows(mut ls,4,no_a[..0],mut obs3,mut or3,mut mask,mut no_r[..0],mut no_d[..0],mut dp,false,empty[..0])==1
+    assert obs3[296]==2
+}
+
+test "obs_v4::rule_cleanup_is_subframe_fingerprint_merge_idempotency_and_unified_initialize_clue" {
+    let g=po4_make_env(606)
+    let cp=g.active()
+    let op=1-cp
+    g.players[cp].mana=10
+    g.players[cp].maximum=10
+    let h1=po4_push_hand(mut g,cp,PO4_CLUE,false)
+    assert g.step(1+h1)
+    let h2=po4_push_hand(mut g,cp,PO4_CLUE,false)
+    assert g.step(1+h2)
+    let surv=at_board(g,cp,0)
+    g.tape.enabled=1
+    let sz_before=g.tape.size
+    let k_before=state_key(g)
+    merge_stacks(mut g,cp,surv)
+    assert g.tape.size==sz_before && state_key(g)==k_before
+    assert summon_via(mut g,op,definition(PO4_GOLIATH).packed,0,true,0)!=0
+    drive(mut g)
+    let outer=Frame {tag:JOB_PROGRAM,flags:8,seat:byte(cp),id:PO4_CLUE.to_u32(),pc:1}
+    let sub=Frame {tag:JOB_PROGRAM,flags:0,seat:byte(cp),id:PO4_CLUE.to_u32(),pc:1}
+    g.flow.running=1
+    g.flow.top=2
+    g.flow.stack[0]=outer
+    g.flow.stack[1]=sub
+    let extra=enter_card(mut g,cp,definition(PO4_CLUE).packed,0,true,false,0)
+    let before=g.players[cp].count
+    initialize_stack(mut g,cp,extra,1)
+    assert g.players[cp].count==before && g.flow.stack[0].merge==extra && g.flow.stack[1].merge==0
+}
+
+test "obs_v4::action_partitions_reject_unrepresentable_positions_before_enumeration" {
+    let cards:[u64;80]=[definition(PO4_SWORD_KING).packed;80]
+    let g=port_opened(cards,7,0,2,2)
+    let pi=decide(g)
+    while g.players[pi].cards<9 { give(mut g,pi,PO4_SWORD_KING) }
+    g.players[pi].mana=10
+    g.players[pi].maximum=10
+    let mask=g.mask()
+    assert mask.contains(79+8*3) && !mask.contains(106)
+    let bad_hand=g.clone()
+    bad_hand.players[pi].cards=10
+    assert !represented_position(bad_hand)
+    assert bad_hand.mask().lo==0 && bad_hand.mask().hi==0
+    assert !bad_hand.step(0)
+    let out:[u8;1792]=[0;1792]
+    assert !checked_observation(bad_hand,0,4,mut out) && !checked_observation(bad_hand,1,4,mut out)
+    for owner in 0..2 {
+        let bad_board=g.clone()
+        bad_board.players[owner].count=6
+        assert !represented_position(bad_board)
+        assert bad_board.mask().lo==0 && bad_board.mask().hi==0
+        assert !bad_board.step(0)
+        assert !checked_observation(bad_board,0,4,mut out) && !checked_observation(bad_board,1,4,mut out)
+    }
+}
+
+test "obs_v4::same_length_history_edits_follow_owners_in_both_views_and_leave_siblings_untouched" {
+    let original=po4_make_env(7)
+    for s in 0..2 {
+        original.players[s].history=History {}
+    }
+    let gtok=book_index(PO4_GOLIATH).to_u16()
+    let ctok=book_index(PO4_CLUE).to_u16()
+    for _ in 0..40 {
+        log_card(mut original.players[0].history,PO4_GOLIATH,1,1)
+        original.players[0].history.deaths[original.players[0].history.dead&7]=(gtok.to_u32())|(2<<16)|(1<<24)
+        original.players[0].history.dead+=1
+        original.players[0].history.shrines[original.players[0].history.lost&63]=LedgerEntry {token:ctok,turn:1,flags:3}
+        original.players[0].history.lost+=1
+        entry(mut original.players[0].history,PO4_GOLIATH,true,1)
+    }
+    let edited=original.clone()
+    edited.players[0].history.logs=39
+    edited.players[0].history.dead=39
+    edited.players[0].history.lost=39
+    edited.players[0].history.entered=39
+    log_card(mut edited.players[1].history,PO4_GOLIATH,1,1)
+    edited.players[1].history.deaths[0]=(gtok.to_u32())|(2<<16)|(1<<24)
+    edited.players[1].history.dead=1
+    edited.players[1].history.shrines[0]=LedgerEntry {token:ctok,turn:1,flags:3}
+    edited.players[1].history.lost=1
+    entry(mut edited.players[1].history,PO4_GOLIATH,true,1)
+    let cases:[u64;2]=[0,1]
+    for c in cases {
+        let g=if c==0 { edited.clone() } else { original.clone() }
+        let a:u8=if c==0 { 39 } else { 40 }
+        let b:u8=if c==0 { 1 } else { 0 }
+        for pi in 0..2 {
+            let out:[u8;1792]=[0;1792]
+            assert checked_observation(g,pi.to_i64(),4,mut out)
+            let e0=if pi==0 { a } else { b }
+            let e1=if pi==0 { b } else { a }
+            let offs:[u64;4]=[75,77,79,81]
+            for off in offs { assert out[off]==e0 && out[off+1]==e1 }
+        }
+    }
+}
+
+// =========================================================================
+// 2. Portable lib::* unit tests (8 tests)
+// =========================================================================
+
+test "lib::batch::decision_tests::invalid_columns_and_ranges_fail_before_the_first_write" {
+    let ls:[Lane;7]=[batch_case(),batch_case(),batch_case(),batch_case(),batch_case(),batch_case(),batch_case()]
+    let obs:[u8;3072]=[213;3072]
+    let or3:[u8;768]=[213;768]
+    let mask:[u8;336]=[213;336]
+    let dp:[u8;3]=[213;3]
+    let done:[u8;3]=[213;3]
+    let rew:[f32;3]=[213.0;3]
+    let acts:[i64;3]=[0;3]
+    let empty:[u8;1]=[0]
+    let before=ls[3].state.turn
+    assert batch_rows(mut ls[2..5],3,acts,mut obs[..2048],mut or3,mut mask,mut rew,mut done,mut dp,false,empty[..0])==0
+    assert batch_rows(mut ls[2..5],3,acts,mut obs,mut or3[..512],mut mask,mut rew,mut done,mut dp,false,empty[..0])==0
+    assert batch_rows(mut ls[2..5],3,acts,mut obs,mut or3,mut mask[..224],mut rew,mut done,mut dp,false,empty[..0])==0
+    assert batch_rows(mut ls[2..5],3,acts,mut obs,mut or3,mut mask,mut rew,mut done,mut dp[..2],false,empty[..0])==0
+    assert batch_rows(mut ls[2..5],3,acts[..2],mut obs,mut or3,mut mask,mut rew,mut done,mut dp,false,empty[..0])==0
+    assert batch_rows(mut ls[2..5],3,acts,mut obs,mut or3,mut mask,mut rew[..2],mut done,mut dp,false,empty[..0])==0
+    assert batch_rows(mut ls[2..5],3,acts,mut obs,mut or3,mut mask,mut rew,mut done[..2],mut dp,false,empty[..0])==0
+    assert batch_rows(mut ls[2..5],2,acts,mut obs,mut or3,mut mask,mut rew,mut done,mut dp,false,empty[..0])==0
+    assert batch_rows(mut ls[2..5],3,acts[..0],mut obs,mut or3,mut mask[..2],mut rew[..0],mut done[..0],mut dp,false,empty[..0])==0
+    for v in obs { assert v==213 }
+    for v in or3 { assert v==213 }
+    for v in mask { assert v==213 }
+    for v in dp { assert v==213 }
+    for v in done { assert v==213 }
+    for v in rew { assert v==213.0 }
+    assert ls[3].state.turn==before
+    assert batch_rows(mut ls[7..7],3,acts[..0],mut obs[..0],mut or3[..0],mut mask[..0],mut rew[..0],mut done[..0],mut dp[..0],false,empty[..0])==1
+}
+
+test "lib::batch::decision_tests::invalid_history_quarantines_only_one_row_until_reset" {
+    let ls:[Lane;2]=[batch_case(),batch_case()]
+    ls[1].state.players[0].history.events[0]=65535|(1<<16)|(1<<24)
+    ls[1].state.players[0].history.logs=1
+    let empty:[u8;1]=[0]
+    let acts:[i64;2]=[0,0]
+    for _ in 0..2 {
+        let obs:[u8;3584]=[234;3584]
+        let or4:[u8;512]=[234;512]
+        let mask:[u8;224]=[234;224]
+        let dp:[u8;2]=[234;2]
+        let rew:[f32;2]=[123.0;2]
+        let done:[u8;2]=[234;2]
+        assert batch_rows(mut ls,2,acts,mut obs,mut or4,mut mask,mut rew,mut done,mut dp,false,empty[..0])==1
+        assert done[0]==0 && done[1]==1
+        assert rew[1]==0.0 && dp[1]==0 && (ls[1].quarantined!=0) && ls[1].error==3 && ls[0].error==0
+        assert mask[0]==1 && mask[112]==0
+        for i in 1792..3584 { assert obs[i]==0 }
+        for i in 256..512 { assert or4[i]==0 }
+        for i in 112..224 { assert mask[i]==0 }
+    }
+    let obs_r:[u8;3584]=[0;3584]
+    let or_r:[u8;512]=[0;512]
+    let mask_r:[u8;224]=[0;224]
+    let dp_r:[u8;2]=[0;2]
+    let rew_r:[f32;1]=[0.0]
+    let done_r:[u8;1]=[0]
+    assert batch_rows(mut ls,2,acts[..0],mut obs_r,mut or_r,mut mask_r,mut rew_r[..0],mut done_r[..0],mut dp_r,false,empty[..0])==1
+    assert (ls[1].quarantined==0) && ls[1].error==0 && mask_r[112]==1
+}
+
+test "lib::batch::decision_tests::uneven_middle_slice_writes_each_row_once_at_local_offset" {
+    let ls:Vec<Lane>=Vec.new()
+    for _ in 0..17 { ls.push(batch_case()) }
+    let obs:[u8;11264]=[0;11264]
+    let or3:[u8;2816]=[0;2816]
+    let mask:[u8;1232]=[0;1232]
+    let dp:[u8;11]=[2;11]
+    let done:[u8;11]=[2;11]
+    let rew:[f32;11]=[1.0;11]
+    let acts:[i64;11]=[0;11]
+    acts[0]=-1
+    acts[8]=-1
+    let empty:[u8;1]=[0]
+    assert batch_rows(mut ls.items.slice_mut(3,14),17,acts,mut obs,mut or3,mut mask,mut rew,mut done,mut dp,false,empty[..0])==1
+    for i in 0..17 {
+        let bad=i==3 || i==11
+        let touched=i>=3 && i<14
+        assert ls[i].error==bit_if(bad,1)
+        assert ls[i].episodes==bit_if(bad,1)
+        assert ls[i].seed==if bad { 18 } else { 1 }
+        assert ls[i].steps==if touched && !bad { 1 } else { 0 }
+        if touched {
+            let row=i-3
+            assert dp[row].to_u64()==decide(ls[i].state)
+            assert done[row]==byte(bit_if(bad,1))
+            assert rew[row]==0.0
+            assert mask[row*112]==1
+        }
+    }
+}
+
+test "lib::batch::pool_tests::striped_bounds_partitions_slices_across_all_workers" {
+    let ns:[u64;4]=[0,1,5,17]
+    let ws:[u64;4]=[1,2,3,8]
+    for n in ns {
+        for w in ws {
+            let covered:u64=0
+            let prev:u64=0
+            let chunks=std.num.min(n,w)
+            for k in 0..chunks {
+                let start=(k*n)/chunks
+                let stop=((k+1)*n)/chunks
+                assert start==prev && stop>start && stop<=n
+                covered+=stop-start
+                prev=stop
+            }
+            assert covered==n
+        }
+    }
+}
+
+test "lib::batch::pool_tests::striped_half_step_matches_single_thread" {
+    let a:[Lane;6]=[batch_case(),batch_case(),batch_case(),batch_case(),batch_case(),batch_case()]
+    let b:[Lane;6]=[batch_case(),batch_case(),batch_case(),batch_case(),batch_case(),batch_case()]
+    for i in 0..6 {
+        a[i].seed=10+i
+        b[i].seed=10+i
+    }
+    let acts:[i64;6]=[0,0,-1,0,0,0]
+    let empty:[u8;1]=[0]
+    let o1:[u8;6144]=[0;6144]
+    let r1:[u8;1536]=[0;1536]
+    let m1:[u8;672]=[0;672]
+    let w1:[f32;6]=[0.0;6]
+    let d1:[u8;6]=[0;6]
+    let p1:[u8;6]=[0;6]
+    assert batch_rows(mut a,6,acts,mut o1,mut r1,mut m1,mut w1,mut d1,mut p1,false,empty[..0])==1
+    let o2:[u8;6144]=[0;6144]
+    let r2:[u8;1536]=[0;1536]
+    let m2:[u8;672]=[0;672]
+    let w2:[f32;6]=[0.0;6]
+    let d2:[u8;6]=[0;6]
+    let p2:[u8;6]=[0;6]
+    assert batch_rows(mut b[0..3],6,acts[0..3],mut o2[0..3072],mut r2[0..768],mut m2[0..336],mut w2[0..3],mut d2[0..3],mut p2[0..3],false,empty[..0])==1
+    assert batch_rows(mut b[3..6],6,acts[3..6],mut o2[3072..6144],mut r2[768..1536],mut m2[336..672],mut w2[3..6],mut d2[3..6],mut p2[3..6],false,empty[..0])==1
+    for i in 0..6144 { assert o1[i]==o2[i] }
+    for i in 0..1536 { assert r1[i]==r2[i] }
+    for i in 0..672 { assert m1[i]==m2[i] }
+    for i in 0..6 { assert w1[i]==w2[i] && d1[i]==d2[i] && p1[i]==p2[i] }
+}
+
+test "lib::obs::tests::deck_cache_accounts_for_cards_beyond_the_observation_slots" {
+    let g=po4_make_env(19)
+    let tails:[u64;5]=[0,2,1,3,0]
+    for t in tails {
+        g.players[0].left=40
+        for i in 0..40 { deck_set(mut g,0,i,BOOK[3].packed) }
+        if t!=0 {
+            g.players[0].left=41
+            deck_set(mut g,0,40,BOOK[t].packed)
+        }
+        build_bag(mut g,0)
+        let v3:[u8;80]=[0;80]
+        let v4:[u8;80]=[0;80]
+        sorted_bag(g.players[0],false,mut v3)
+        sorted_bag(g.players[0],true,mut v4)
+        let first_idx:u64=if t==0 { 3 } else { std.num.min(t,3) }
+        assert po4_u16(v3,0)==first_idx
+        assert po4_u16(v4,0)==first_idx+1
+    }
+}
+
+test "lib::state::draw_pile::tests::forks_share_until_first_edit_and_never_share_a_stale_multiset" {
+    let root=po4_make_env(29)
+    root.players[0].left=4
+    deck_set(mut root,0,0,BOOK[3].packed)
+    deck_set(mut root,0,1,BOOK[4].packed)
+    deck_set(mut root,0,2,BOOK[2].packed)
+    deck_set(mut root,0,3,BOOK[3].packed)
+    build_bag(mut root,0)
+    let fork=root.clone()
+    let b1:[u8;80]=[0;80]
+    sorted_bag(root.players[0],false,mut b1)
+    assert po4_u16(b1,0)==2 && po4_u16(b1,2)==3 && po4_u16(b1,4)==3 && po4_u16(b1,6)==4
+    deck_set(mut fork,0,3,BOOK[1].packed)
+    build_bag(mut fork,0)
+    let b2:[u8;80]=[0;80]
+    sorted_bag(fork.players[0],false,mut b2)
+    assert po4_u16(b2,0)==1 && po4_u16(b2,2)==2 && po4_u16(b2,4)==3 && po4_u16(b2,6)==4
+    sorted_bag(root.players[0],false,mut b1)
+    assert po4_u16(b1,0)==2 && po4_u16(b1,2)==3 && po4_u16(b1,4)==3 && po4_u16(b1,6)==4
+    fork.players[0].left=0
+    build_bag(mut fork,0)
+    let b3:[u8;80]=[0;80]
+    sorted_bag(fork.players[0],false,mut b3)
+    assert po4_u16(b3,0)==0
+}
+
+test "lib::state::status::tests::first_terminal_result_wins_even_if_a_later_check_disagrees" {
+    let g=po4_make_env(37)
+    let q=Request {kind:SELECT_MODE,seat:0,count:1,need:1}
+    q.objects[0]=1
+    g.request=q
+    let branch=g.clone()
+    assert g.request.count==1
+    branch.request=Request {}
+    assert branch.request.count==0
+    g.players[0].hp=1
+    burn(mut g,1,0,1)
+    assert g.winner==1
+    assert g.mask().lo==0 && g.mask().hi==0
+    assert !g.step(0) && !g.step(45)
+    assert g.winner==1 && branch.winner==2
+}

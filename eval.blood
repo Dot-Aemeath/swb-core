@@ -1,0 +1,282 @@
+namespace swb
+
+// Default heuristic. Keep f32 addition order stable across both engines.
+// No opponent card identities. Side header: HP, hand size, EP, SEP,
+// empty-deck outcome (-1, 0, 1), board count. Then five (atk,hp,flags).
+@derive(Copy)
+priv struct Value {
+    score: f32
+    health: i64
+    reach: i64
+    intercept: i64
+    guarded: bool
+}
+
+priv fn side(a: [i64]) -> Value {
+    let v = a[0].to_f32() - 0.6 * std.num.max(10 - a[0], 0).to_f32()
+    let total: i64 = 0
+    let largest: i64 = 0
+    let ward = false
+    for i in 0..a[5].to_u64() {
+        let k = 6 + 3*i
+        let flags = a[k+2].to_u64()
+        if (flags & 512) != 0 {
+            v += 1.5
+            continue
+        }
+        let attack = std.num.max(a[k], 0)
+        if (flags & 1024) == 0 {
+            total += attack
+            if (flags & 2048) == 0 { largest = std.num.max(largest, attack) }
+        }
+        let unit = attack.to_f32() + 0.8 * std.num.max(a[k+1], 0).to_f32()
+        if (flags & 148) == 4 {
+            ward = true
+            unit += 1.0
+        }
+        if (flags & 8) != 0 { unit += 1.5 }
+        if (flags & 32) != 0 { unit += 1.0 }
+        if (flags & 1) != 0 { unit += 0.5 }
+        if (flags & 2) != 0 { unit += 0.3 }
+        if (flags & 64) != 0 { unit += 1.5 }
+        if (flags & 256) != 0 { unit += 1.0 }
+        if (flags & 16) != 0 { unit += 1.0 }
+        if (flags & 128) != 0 { unit += 0.5 }
+        v += unit
+    }
+    v += 0.9 * std.num.min(a[1], 8).to_f32()
+    v += 0.8 * a[2].to_f32()
+    v += 1.4 * a[3].to_f32()
+    v += 30.0 * a[4].to_f32()
+    Value { score: v, health: a[0], reach: total, intercept: largest, guarded: ward }
+}
+
+priv fn threatens(a: Value, d: Value) -> bool {
+    let blocked: i64 = if d.guarded { a.intercept } else { 0 }
+    a.reach - blocked >= d.health
+}
+
+@export("swb_evaluate")
+pub fn evaluate(input: [i64], mut scores: [f32]) -> u32 {
+    if input.len() % 42 != 0 || scores.len() != input.len()/42 { return 0 }
+    for i in 0..scores.len() {
+        let k = 42*i
+        if input[k+5] < 0 || input[k+5] > 5 || input[k+26] < 0 || input[k+26] > 5 { return 0 }
+        let mine = side(input[k..k+21])
+        let other = side(input[k+21..k+42])
+        let v = mine.score - other.score
+        if threatens(other, mine) { v -= 25.0 }
+        if threatens(mine, other) { v += 25.0 }
+        scores[i] = v
+    }
+    1
+}
+
+priv struct EvalWeights {
+    leader: f32 = 1.0
+    leader_low_bonus: f32 = 0.6
+    low_hp: i64 = 10
+    unit_attack: f32 = 1.0
+    unit_health: f32 = 0.8
+    amulet: f32 = 1.5
+    hand_card: f32 = 0.9
+    hand_cap: u64 = 8
+    evo_point: f32 = 0.8
+    super_evo_point: f32 = 1.4
+    deck_empty_penalty: f32 = 30.0
+    kw_ward: f32 = 1.0
+    kw_bane: f32 = 1.5
+    kw_drain: f32 = 1.0
+    kw_storm: f32 = 0.5
+    kw_rush: f32 = 0.3
+    kw_barrier: f32 = 1.5
+    kw_aura: f32 = 1.0
+    kw_ambush: f32 = 1.0
+    kw_intimidate: f32 = 0.5
+    threat: f32 = 25.0
+    scale: f32 = 30.0
+    win: f32 = 1.0
+    ephemeral: f32 = 1.0
+    hand_power: f32 = 0.0
+    hand_power_cap: f32 = 10.0
+}
+
+priv fn self_removes_at_turn_end(tok: u64, immune: bool) -> bool {
+    let info = BOOK[tok]
+    let id = info.packed >> 32
+    let pc = entrypoint(id, TR_TURN_END)
+    while pc != 0 {
+        let op = PROGRAM[pc]
+        if op.target == T_SELF && op.condition == 0 && (op.kind == OP_BANISH || (!immune && op.kind == OP_DESTROY)) {
+            return true
+        }
+        pc = if op.more != 0 { pc + 1 } else { 0 }
+    }
+    let r = info.reactions.to_u64()
+    while r != 0 {
+        let rx = REACTIONS[r]
+        if rx.zone == ZONE_BOARD && rx.event == EV_TURN_ENDED && rx.condition == 0 {
+            let bpc = rx.body.to_u64()
+            while bpc != 0 {
+                let op = PROGRAM[bpc]
+                if op.target == T_SELF && op.condition == 0 && (op.kind == OP_BANISH || (!immune && op.kind == OP_DESTROY)) {
+                    return true
+                }
+                bpc = if op.more != 0 { bpc + 1 } else { 0 }
+            }
+        }
+        r = if rx.more != 0 { r + 1 } else { 0 }
+    }
+    false
+}
+
+priv fn unit_is_ephemeral(p: Player, j: u64) -> bool {
+    let u = p.board[j]
+    let a = p.perm[j]
+    let info = definition(u.id)
+    let immune = (a.immune!=0) || ((a.silenced==0) && (info.traits & PASS_CANNOT_BE_DESTROYED_BY_EFFECTS) != 0)
+    a.banish_timing != 0 || (a.destroy_timing != 0 && !immune) ||
+        ((a.silenced==0) && self_removes_at_turn_end(book_index(u.id), immune))
+}
+
+priv fn hand_card_power(tok: u64, w: EvalWeights, temporary: bool) -> f32 {
+    let info = BOOK[tok]
+    if info.category == CARD_FOLLOWER {
+        let atk = ((info.packed >> 14) & 127).to_f32()
+        let life = ((info.packed >> 7) & 127).to_f32()
+        let rt = info.original.to_u64()
+        let v = w.unit_attack * atk + w.unit_health * life
+        if (rt & 4) != 0 { v += w.kw_ward }
+        if (rt & 8) != 0 { v += w.kw_bane }
+        if (rt & 32) != 0 { v += w.kw_drain }
+        if (rt & 1) != 0 { v += w.kw_storm }
+        if (rt & 2) != 0 { v += w.kw_rush }
+        if (rt & 64) != 0 { v += w.kw_barrier }
+        if (rt & 256) != 0 { v += w.kw_aura }
+        if temporary { v *= w.ephemeral }
+        return v
+    }
+    1.2 * (info.packed & 127).to_f32()
+}
+
+priv fn weighted_side(p: Player, w: EvalWeights) -> Value {
+    let hp = p.hp.to_i64()
+    let v = w.leader * hp.to_f32() - w.leader_low_bonus * std.num.max(w.low_hp - hp, 0).to_f32()
+    let total: i64 = 0
+    let largest: i64 = 0
+    let ward = false
+    for i in 0..p.count {
+        let a = p.perm[i]
+        if (a.amulet!=0) {
+            v += w.amulet
+            continue
+        }
+        let u = p.board[i]
+        let flags = (unit_keywords(p, i).to_u64() & (511 ^ 80)) | (u.kw & 80)
+        let attack = u.attack.to_i64()
+        let can_hit = a.ban != 255 && a.ban_leader != 255 &&
+            ((a.silenced!=0) || (definition(u.id).traits & PASS_CANNOT_ATTACK) == 0)
+        if can_hit {
+            total += attack
+            let ignores = (a.ignore_ward!=0) || ((a.silenced==0) && (definition(u.id).traits & PASS_IGNORES_WARD) != 0)
+            if !ignores { largest = std.num.max(largest, attack) }
+        }
+        let blocks = (flags & 148) == 4
+        if blocks { ward = true }
+        let unit = w.unit_attack * attack.to_f32() + w.unit_health * u.hp.to_f32()
+        if w.ephemeral != 1.0 && unit_is_ephemeral(p, i) {
+            unit *= w.ephemeral
+            if blocks { unit += w.kw_ward }
+            v += unit
+            continue
+        }
+        if blocks { unit += w.kw_ward }
+        if (flags & 8) != 0 { unit += w.kw_bane }
+        if (flags & 32) != 0 { unit += w.kw_drain }
+        if (flags & 1) != 0 { unit += w.kw_storm }
+        if (flags & 2) != 0 { unit += w.kw_rush }
+        if (flags & 64) != 0 { unit += w.kw_barrier }
+        if (flags & 256) != 0 { unit += w.kw_aura }
+        if (flags & 16) != 0 { unit += w.kw_ambush }
+        if (flags & 128) != 0 { unit += w.kw_intimidate }
+        v += unit
+    }
+    if w.hand_power == 0.0 {
+        v += w.hand_card * std.num.min(p.cards, w.hand_cap).to_f32()
+    } else {
+        let vals: [f32; 9] = [0.0; 9]
+        for i in 0..p.cards {
+            let tok = book_index(p.hand[i] >> 32)
+            let temporary = w.ephemeral != 1.0 && BOOK[tok].category == CARD_FOLLOWER &&
+                self_removes_at_turn_end(tok, (p.held[i].flags & 16) != 0)
+            let power = hand_card_power(tok, w, temporary)
+            let item = if temporary { 1.1 * power + 0.02 }
+                else { w.hand_card + w.hand_power * std.num.min(power, w.hand_power_cap) }
+            let k = i
+            while k > 0 && vals[k - 1] < item {
+                vals[k] = vals[k - 1]
+                k -= 1
+            }
+            vals[k] = item
+        }
+        for i in 0..std.num.min(p.cards, w.hand_cap) { v += vals[i] }
+    }
+    v += w.evo_point * p.ep.to_f32()
+    v += w.super_evo_point * p.sep.to_f32()
+    if p.left == 0 {
+        v += if (p.won_empty!=0) { w.deck_empty_penalty } else { -w.deck_empty_penalty }
+    }
+    Value { score: v, health: hp, reach: total, intercept: largest, guarded: ward }
+}
+
+priv fn heuristic_battle(g: Battle, seat: u64, w: EvalWeights) -> f32 {
+    let mine = weighted_side(g.players[seat], w)
+    let other = weighted_side(g.players[1 - seat], w)
+    let v = mine.score - other.score
+    if w.threat != 0.0 {
+        if threatens(other, mine) { v -= w.threat }
+        if threatens(mine, other) { v += w.threat }
+    }
+    v
+}
+
+priv fn tanh_f64(x: f64) -> f64 {
+    if x > 20.0 { return 1.0 }
+    if x < -20.0 { return -1.0 }
+    if x >= 0.0 {
+        let e = std.f64.exp(-2.0 * x)
+        (1.0 - e) / (1.0 + e)
+    } else {
+        let e = std.f64.exp(2.0 * x)
+        (e - 1.0) / (e + 1.0)
+    }
+}
+
+priv fn atanh_f64(x: f64) -> f64 {
+    0.5 * std.f64.ln((1.0 + x) / (1.0 - x))
+}
+
+priv fn eval_tanh(g: Battle, seat: u64, w: EvalWeights) -> f32 {
+    if g.winner == seat { return w.win }
+    if g.winner != 2 { return -w.win }
+    let x = (heuristic_battle(g, seat, w) / w.scale).to_f64()
+    (0.5 * tanh_f64(x)).to_f32()
+}
+
+test "ward blocks one hit unless hidden" {
+    let a: [i64; 42] = [0; 42]
+    a[0] = 10
+    a[5] = 1
+    a[6] = 10
+    a[7] = 1
+    a[21] = 10
+    a[26] = 1
+    a[28] = 1
+    a[29] = 4
+    let score: [f32; 1] = [0.0; 1]
+    assert evaluate(a, mut score) == 1
+    assert score[0] > 8.99 && score[0] < 9.01
+    a[29] = 20
+    assert evaluate(a, mut score) == 1
+    assert score[0] > 33.99
+}

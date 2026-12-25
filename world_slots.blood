@@ -1,0 +1,37 @@
+namespace swb
+
+// A single assignment indexes ordinary hidden hand cards, remaining deck,
+// unknown on-class materials, overdraws and private banishes in that order.
+// Private copies and generated burns have distinct domains.
+@derive(Copy)
+priv struct DrawNeed {
+    slot:u64=0
+    tutor:Tutor=Tutor {}
+    material:u16=0
+}
+
+priv struct WorldSlots {
+    opp:u64=0
+    hidden:[u8;9]=[0;9]
+    nhand:u64=0
+    copies:[u8;9]=[0;9]
+    ncopies:u64=0
+    mats:[u8;128]=[0;128]
+    nmats:u64=0
+    private_mats:[u8;128]=[0;128]
+    nprivate:u64=0
+    burns:[u8;256]=[0;256]
+    nburns:u64=0
+    generated:[u8;256]=[0;256]
+    ngenerated:u64=0
+    deck_at:u64=0
+    materials_at:u64=0
+    burns_at:u64=0
+    banished_at:u64=0
+    count:u64=0
+    needs:[DrawNeed;144]=[DrawNeed {};144]
+    nneeds:u64=0
+    // Slot-linked evidence is filled before allocating the physical prior.
+    linked:[u16;9]=[0;9]
+    peers:[u8;9]=[0;9]
+}

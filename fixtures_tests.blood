@@ -1,0 +1,79 @@
+namespace swb
+
+// Native scenario fixtures do not spend mana or dispatch triggers while
+// installing the initial board. Later plays use the checked command path.
+priv fn scenario(seed:u64,pp:u64) ->Battle {
+    let filler=definition(90021120).packed
+    let table=SeedTable.new()
+    let g=Battle { first:0,turn:19,deck:[0;80],
+        players:[Player {cards:0,left:35,turns:10,class_id:6,mana:pp,maximum:10},
+            Player {cards:0,left:36,turns:9,class_id:2,maximum:9}],
+        seeded:1,random:table.seed(seed) }
+    for i in 0..80 { g.deck[i]=filler }
+    g
+}
+
+priv fn give(mut g:Battle,s:u64,id:u64) ->u64 {
+    let i=g.players[s].cards
+    assert i<9 && book_index(id)!=0
+    g.entities+=1
+    g.players[s].hand[i]=definition(id).packed
+    g.players[s].held[i]=CardState {entity:g.entities.to_u32()}
+    g.players[s].cards+=1
+    if hand_listener(id) { g.players[s].hand_watch+=1 }
+    i
+}
+
+priv fn place(mut g:Battle,s:u64,id:u64) ->u32 {
+    assert book_index(id)!=0 && g.players[s].count<5
+    let obj=enter_card(mut g,s,definition(id).packed,0,false,false,0)
+    let i=g.players[s].count-1
+    g.players[s].board[i].entered=0
+    if (g.players[s].perm[i].amulet==0) {
+        g.players[s].board[i].ready=1
+        g.players[s].board[i].rush=0
+    }
+    obj
+}
+
+priv fn hand_card(p:Player,id:u64) ->u64 {
+    for i in 0..p.cards {
+        if p.hand[i]>>32==id { return i }
+    }
+    9
+}
+
+priv fn use_card(mut g:Battle,id:u64,special:bool) {
+    let i=hand_card(g.players[g.active()],id)
+    assert i<9
+    assert g.step(if special { 79+3*i } else { 1+i })
+}
+
+priv fn unit_slot(p:Player,id:u64) ->u64 {
+    for i in 0..p.count {
+        if p.board[i].id==id { return i }
+    }
+    5
+}
+
+priv fn tape_count(g:Battle,kind:u64) ->u64 {
+    let n:u64=0
+    for j in 0..(g.tape.size/2) {
+        if (g.tape.words[2*j]&255)==kind { n+=1 }
+    }
+    n
+}
+priv fn tape_index(g:Battle,kind:u64,last:bool) ->u64 {
+    let at:u64=65535
+    for j in 0..(g.tape.size/2) {
+        if (g.tape.words[2*j]&255)==kind {
+            at=j*2
+            if !last { break }
+        }
+    }
+    at
+}
+priv fn check_slot(p:Player,j:u64,id:u64,price:u64) {
+    assert j<p.cards && p.hand[j]>>32==id && (p.hand[j]&127)==price
+}
+

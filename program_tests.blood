@@ -1,0 +1,48 @@
+namespace swb
+
+test "definition lookup keeps numeric identity and paid versus printed cost" {
+    let seen:u64=0
+    for i in 1..BOOK.len() {
+        let c=BOOK[i]
+        let cid=c.packed>>32
+        assert book_index(cid)==i
+        assert c.category>=CARD_FOLLOWER && c.category<=CARD_AMULET
+        assert c.name!=0 && c.capacity>=1
+        let text=TEXTS[c.effects.to_u64()]
+        assert text.p_play.to_u64()==entrypoint(cid,TR_PLAY)
+        if c.collectible==1 { seen+=1 }
+    }
+    assert BOOK.len()==983 && seen>0
+    assert book_index(12345)==0
+}
+
+test "intrinsic_keywords::spells_and_amulets_only_have_their_own_keywords" {
+    let cards:[u64;15]=[10272310,10321310,10362210,10413310,10413310,10553310,10562210,10633310,
+        90021330,90021340,90054310,90054320,90064210,90071110,10564110]
+    let bits:[u16;15]=[2,4,64,4,2,4,4,1,2,4,2,1,256,2,4]
+    for i in 0..15 {
+        let t=book_index(cards[i])
+        let c=BOOK[t]
+        let expect=i>=12
+        let word=bits[i]
+        let f=Filter { keyword:word }
+        assert ((intrinsic(c)&word)!=0)==expect
+        assert (((c.packed>>21)&word.to_u64())!=0)==expect
+        assert match_card(f,t,c.packed&127)==expect
+        assert match_info(f,t,c.category,c.packed&127,(c.packed>>7)&127,intrinsic(c))==expect
+    }
+}
+
+test "the catalog distinguishes references from live targets" {
+    let g=duel(1,10001110,false)
+    let f=frame_for(g,1,at_board(g,1,0),10001110,TR_FANFARE)
+    let op=Instruction { kind:OP_DAMAGE_UNIT,target:T_ANY_UNIT,count:1 }
+    let c=candidates(g,f,op,1)
+    assert c.n==2 && owner_of(c.ids[0])==1 && owner_of(c.ids[1])==0
+    request_choice(mut g,f,c,SELECT_BOARD,2)
+    assert !accept_choice(mut g,1) && g.request.count==1
+    assert accept_choice(mut g,0)
+    assert g.flow.selected==2 && g.flow.picks[0]==c.ids[1]
+    g.players[0].board[0].serial=2
+    assert locate(g,g.flow.picks[0])==5 && locate(g,g.flow.picks[1])==0
+}

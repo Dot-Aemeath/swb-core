@@ -1,0 +1,150 @@
+namespace swb
+
+test "winterfest::11131110_spellboost_summons_up_to_capacity_then_death_boosts_hand" {
+    for n in 0..7 {
+        let g=winter_fixture(11131110,2)
+        boost_hand(mut g.players[0],n)
+        give(mut g,0,11131310)
+        assert g.step(1) && g.players[0].count==1+std.num.min(n,4)
+        for i in 1..g.players[0].count { winter_body(g.players[0],i,90001120,1,1) }
+        winter_die(mut g,0,0)
+        check_slot(g.players[0],0,11131310,6)
+        assert g.players[0].spells[0]==1
+    }
+}
+
+test "winterfest::11131120_turn_end_counts_only_allied_snowmen" {
+    let g=winter_fixture(11131120,4)
+    place(mut g,1,90001120)
+    give(mut g,0,11131310)
+    assert g.step(1) && g.players[0].count==3
+    for i in 1..3 { winter_body(g.players[0],i,90001120,1,1) }
+    assert g.step(40)
+    winter_body(g.players[0],3,90001130,1,3)
+    assert g.step(0) && g.players[0].spells[0]==3
+    check_slot(g.players[0],0,11131310,4)
+}
+
+test "winterfest::11131310_discount_does_not_bypass_the_enemy_target" {
+    let g=winter_fixture(11131310,2)
+    boost_hand(mut g.players[0],5)
+    check_slot(g.players[0],0,11131310,2)
+    assert !g.mask().contains(1)
+    place(mut g,1,10002120)
+    assert g.step(1) && g.step(45) && g.players[1].count==0
+    assert g.players[0].mana==0 && g.players[1].history.dead==1
+}
+
+test "winterfest::11132110_two_pairs_and_super_buff_exclude_the_source" {
+    let g=winter_fixture(11132110,8)
+    place(mut g,1,90001120)
+    assert g.step(1) && g.players[0].count==5
+    assert g.step(106)
+    winter_body(g.players[0],0,11132110,7,7)
+    for i in 1..3 { winter_body(g.players[0],i,90001140,3,2) }
+    for i in 3..5 { winter_body(g.players[0],i,90001130,2,4) }
+    winter_body(g.players[1],0,90001120,1,1)
+}
+
+test "winterfest::11132120_draw_before_spellboost_on_entry_and_replay" {
+    let g=winter_fixture(11132120,2)
+    g.deck[34]=definition(11131310).packed
+    g.deck[33]=definition(11131310).packed
+    assert g.step(1) && g.players[0].cards==1 && g.players[0].spells[0]==1
+    assert g.step(40) && g.players[0].cards==2
+    check_slot(g.players[0],0,11131310,5)
+    check_slot(g.players[0],1,11131310,6)
+}
+
+test "winterfest::11132310_ignores_ward_only_for_the_selected_follower" {
+    let g=winter_fixture(11132310,1)
+    boost_hand(mut g.players[0],2)
+    check_slot(g.players[0],0,11132310,1)
+    assert !g.mask().contains(1)
+    place(mut g,1,90001130)
+    place(mut g,1,90021120)
+    place(mut g,0,90021120)
+    let chosen=place(mut g,0,90021120)
+    assert !g.mask().contains(10) && !g.mask().contains(16)
+    assert g.step(1)
+    winter_pick(mut g,chosen)
+    assert !g.mask().contains(10) && !g.mask().contains(12)
+    assert g.mask().contains(17) && g.mask().contains(18) && g.step(16)
+    assert g.players[1].hp==18
+}
+
+test "winterfest::11133110_earth_rite_requires_two_and_the_last_words_make_one" {
+    for n in 0..4 {
+        let g=winter_fixture(11133110,1)
+        g.players[0].hp=11
+        if n!=0 {
+            place(mut g,0,90031210)
+            g.players[0].perm[0].earth=byte(n)
+        }
+        assert g.step(1) && g.step(106+bit_if(n!=0,1))
+        let remaining=if n<2 { n } else { n-2 }
+        assert counts_on_board(g.players[0],true)==remaining
+        assert g.players[0].cards==bit_if(n>=2,2)
+        assert g.players[0].hp==11+bit_if(n>=2,2)
+        let slot=unit_slot(g.players[0],11133110)
+        winter_die(mut g,0,slot)
+        assert counts_on_board(g.players[0],true)==remaining+1
+    }
+}
+
+test "winterfest::11133310_fifth_boost_replaces_the_knight_with_one_berserker" {
+    for n in 4..7 {
+        let g=winter_fixture(11133310,2)
+        boost_hand(mut g.players[0],n)
+        assert g.step(1) && g.players[0].count==1
+        if n==4 { winter_body(g.players[0],0,90001130,1,3) }
+        else { winter_body(g.players[0],0,90001140,2,1) }
+    }
+}
+
+test "winterfest::11134110_granted_tribe_is_visible_to_entry_and_attack_reactions" {
+    let g=winter_fixture(11134110,6)
+    place(mut g,0,11113110)
+    place(mut g,1,10002120)
+    assert g.step(1) && g.players[0].count==5
+    for i in 2..5 { winter_body(g.players[0],i,90032110,2,1) }
+    assert g.step(41) && winter_crest(g.players[0],11134110).countdown==4
+    assert g.step(23)
+    assert g.players[1].board[0].hp==7 && g.players[0].count==4
+    winter_return(mut g)
+    assert g.players[0].count==5
+    winter_body(g.players[0],4,90032110,2,1)
+    assert winter_crest(g.players[0],11134110).countdown==3
+}
+
+test "winterfest::11134110_the_grant_is_per_copy_and_does_not_mutate_printed_data" {
+    let g=winter_fixture(11134110,6)
+    place(mut g,0,11131120)
+    place(mut g,0,90032110)
+    give(mut g,0,11131310)
+    assert g.step(1) && g.players[0].count==5
+    assert definition(90032110).tribe==0
+    assert g.step(0) && g.players[0].spells[0]==2
+}
+
+test "winterfest::11134120_cost_twelve_return_every_card_draw_six_then_boost_six" {
+    let g=winter_fixture(11134120,10)
+    assert !g.mask().contains(1)
+    boost_hand(mut g.players[0],1)
+    assert !g.mask().contains(1)
+    boost_hand(mut g.players[0],1)
+    check_slot(g.players[0],0,11134120,10)
+    g.players[0].left=3
+    for i in 0..3 {
+        g.deck[i]=definition(11131310).packed
+        give(mut g,0,11131310)
+    }
+    assert g.step(1) && g.winner==2 && g.players[0].mana==0
+    assert g.players[0].left==0 && g.players[0].cards==6
+    assert tape_count(g,35)==3 && tape_count(g,3)==6
+    assert tape_index(g,35,true)<tape_index(g,3,false)
+    for i in 0..6 {
+        check_slot(g.players[0],i,11131310,1)
+        assert g.players[0].spells[i]==6
+    }
+}

@@ -1,0 +1,104 @@
+namespace swb
+
+// Initialize using an arbitrary number of little-endian words. Keep the
+// two-word, seed-table fast path for ordinary game resets.
+@overflow(wrap)
+priv fn seed_from_words(table:SeedTable, key:[u32]) -> Mt {
+    let n=key.len()
+    while n>0 && key[n-1]==0 { n-=1 }
+    if n==0 { return table.seed(0) }
+    let w=table.words
+    let i:u64=1
+    let j:u64=0
+    let iterations:u64=std.num.max(n,624)
+    for _ in 0..iterations {
+        let last=w[i-1]
+        w[i]=(w[i]^((last^(last>>30))*1664525))+key[j]+j.to_u32()
+        i+=1
+        j+=1
+        if i==624 {
+            w[0]=w[623]
+            i=1
+        }
+        if j==n { j=0 }
+    }
+    for _ in 0..623 {
+        let last=w[i-1]
+        w[i]=(w[i]^((last^(last>>30))*1566083941))-i.to_u32()
+        i+=1
+        if i==624 {
+            w[0]=w[623]
+            i=1
+        }
+    }
+    w[0]=0x80000000
+    Mt {words:w,cursor:624}
+}
+
+priv fn restore_rng(mut g:Mt, words:[u64]) -> bool {
+    if words.len()!=625 || words[624]>624 { return false }
+    for i in 0..624 {
+        if words[i]>0xffffffff { return false }
+    }
+    for i in 0..624 { g.words[i]=words[i].to_u32() }
+    g.cursor=words[624]
+    true
+}
+
+priv fn rng_state(g:Mt) -> [u64;625] {
+    let data:[u64;625]=[0;625]
+    for i in 0..624 { data[i]=g.words[i].to_u64() }
+    data[624]=g.cursor
+    data
+}
+
+priv fn fraction(mut g:Mt) -> f64 {
+    let high=g.next()>>5
+    let low=g.next()>>6
+    (high.to_f64()*67108864.0+low.to_f64())/9007199254740992.0
+}
+
+// The sampling strategy is observable through the state of the next draw.
+priv fn sample_indices(mut g:Mt,n:u64,mut out:[u64]) -> bool {
+    let k=out.len()
+    if k>n { return false }
+    let limit:u64=21
+    if k>5 {
+        let power:u64=1
+        while power<3*k { power*=4 }
+        limit+=power
+    }
+    if n<=limit {
+        if n<=64 {
+            let pool:[u64;64]=[0;64]
+            for i in 0..n { pool[i]=i }
+            for i in 0..k {
+                let j=g.below(n-i)
+                out[i]=pool[j]
+                pool[j]=pool[n-i-1]
+            }
+        } else {
+            let pool=Vec.with_capacity<u64>(n)
+            for i in 0..n { pool.push(i) }
+            for i in 0..k {
+                let j=g.below(n-i)
+                out[i]=pool[j]
+                pool[j]=pool[n-i-1]
+            }
+        }
+    } else {
+        for i in 0..k {
+            loop {
+                let j=g.below(n)
+                let used=for m in 0..i {
+                    if out[m]==j { break true }
+                } else { false }
+                if !used {
+                    out[i]=j
+                    break
+                }
+            }
+        }
+    }
+    true
+}

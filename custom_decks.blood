@@ -1,0 +1,129 @@
+namespace swb
+
+// Constructed games use the fixed 40-card contract. Custom games can
+// start with a partial deck, including non-collectible scenario cards.
+// A custom row appends both active lengths to the regular 83 words.
+priv fn prepare_custom(row:[u64]) -> Option<[u64;80]> {
+    if row.len()!=85 || row[80]>7 || row[81]>7 { return .None }
+    let packed:[u64;80]=[0;80]
+    for s in 0..2 {
+        let n=row[83+s]
+        if n<4 || n>40 { return .None }
+        for j in 0..n {
+            let at=s*40+j
+            packed[at]=card_data(row[at])
+            if packed[at]==0 { return .None }
+        }
+    }
+    .Some(packed)
+}
+
+@export("swb_init_custom")
+pub fn init_custom(mut lanes:[Lane],input:[u64]) ->u32 {
+    if input.len()!=85*lanes.len() { return 0 }
+    // Check every row before shuffling or changing any live game.
+    let rows:Vec<[u64;80]>=[]
+    for i in 0..lanes.len() {
+        let .Some(cards)=prepare_custom(input[85*i..85*i+85]) else { return 0 }
+        rows.push(cards)
+    }
+    let base=SeedTable.new()
+    for i in 0..lanes.len() {
+        let at=85*i
+        lanes[i]=fresh(base,rows[i],input[at+82],input[at+80],input[at+81])
+    }
+    1
+}
+
+// Parse the exact option token issued to the active seat. In particular,
+// zero-padded decimal strings and signed integers are not alternate tokens.
+@export("swb_mulligan")
+pub fn direct_mulligan(mut lanes:[Lane],who:u64,answer:[u8]) ->u32 {
+    resolve_mulligan(mut lanes,who,answer)
+}
+
+priv fn resolve_mulligan(mut lanes:[Lane],who:u64,answer:[u8]) ->u32 {
+    if lanes.len()!=1 || lanes[0].state.phase>=2 || lanes[0].state.active()!=who { return 0 }
+    if answer.len()!=10 && answer.len()!=11 { return 0 }
+    if !std.slice.eq(answer[..9],"mulligan:") { return 0 }
+    if answer.len()==11 && answer[9]!=49 { return 0 }
+    let digit=answer[answer.len()-1]
+    if digit<48 || digit>57 { return 0 }
+    let bits=digit.to_u64()-48+(answer.len()-10)*10
+    if bits>15 || !advance(mut lanes[0],45+bits) { return 0 }
+    1
+}
+
+priv fn compiled_catalog() -> Option<Catalog> {
+    let c=Catalog.new()
+    for i in 1..BOOK.len() {
+        let r=BOOK[i]
+        if !c.add(r.packed>>32,i-1,r.name.to_u64(),r.leader.to_u64(),r.collectible!=0) { return .None }
+    }
+    .Some(c)
+}
+
+@export("swb_reconfigure")
+pub fn reconfigure_slots(mut lanes:[Lane],slots:[u64],input:[u64]) ->u32 {
+    if slots.len()>lanes.len() || input.len()!=slots.len()*83 { return 0 }
+    let .Some(c)=compiled_catalog() else { return 0 }
+    let used:Vec<u8>=[]
+    for _ in 0..lanes.len() { used.push(0) }
+    let rows:Vec<[u64;80]>=[]
+    for i in 0..slots.len() {
+        let index=slots[i]
+        if index>=lanes.len() || used[index]!=0 { return 0 }
+        used[index]=1
+        let at=83*i
+        let cards:[u64;80]=[0;80]
+        for seat in 0..2 {
+            let start=at+40*seat
+            let .Some(deck)=c.validate(input[start..start+40],input[at+80+seat]) else { return 0 }
+            for j in 0..40 {
+                let packed=card_data(BOOK[1+deck.rows[j]].packed>>32)
+                if packed==0 { return 0 }
+                cards[40*seat+j]=packed
+            }
+        }
+        rows.push(cards)
+    }
+    let base=SeedTable.new()
+    for i in 0..slots.len() {
+        let at=83*i
+        lanes[slots[i]]=fresh(base,rows[i],input[at+82],input[at+80],input[at+81])
+    }
+    1
+}
+
+priv fn replacement_candidates(b:Builder,index:u64) -> Option<Vec<u64>> {
+    if index>=b.size() { return .None }
+    .Some(b.candidates(index))
+}
+
+priv fn replace_print(mut b:Builder,index:u64,id:u64) -> Option<u64> {
+    if index>=b.size() { return .None }
+    let old=b.draft.cards[index]>>32
+    if b.put(index,id) { .Some(old) } else { .None }
+}
+
+priv fn pool_for_sets(b:Bundle,class_id:u64,sets:[i64]) -> Option<Catalog> {
+    for release in sets {
+        if release<0 { return .None }
+        let known=for c in b.cards {
+            if c.card_set_id==release.to_u64() { break true }
+        } else { false }
+        if !known { return .None }
+    }
+    let .Some(full)=catalog(b) else { return .None }
+    let ids:Vec<u64>=[]
+    for c in b.cards {
+        if !c.is_collectible || (c.class_id!=0 && c.class_id!=class_id) { continue }
+        for release in sets {
+            if c.card_set_id==release.to_u64() {
+                ids.push(c.card_id)
+                break
+            }
+        }
+    }
+    full.restrict(class_id,ids)
+}

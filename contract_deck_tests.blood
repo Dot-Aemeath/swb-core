@@ -1,0 +1,456 @@
+namespace swb
+
+// These independent source files are the original Rust test fixtures.
+// The generated catalog is exercised alongside a fresh decode of the data.
+priv fn contract_data(name:str) ->str needs { std.sys.Fs, std.sys.Env } {
+    let path=std.os.env("SWB_TEST_DATA") ?? "../swb-core/data"
+    std.sys.Fs.read_text("$path/$name") ?? ""
+}
+
+priv const TEST_RUNE_A:u64=10131320
+priv const TEST_RUNE_B:u64=10831310
+priv const TEST_TOKEN:u64=90071210
+priv const TEST_SETS:[i64;7]=[10000,10005,10006,10007,10008,10009,10010]
+
+priv fn sample_rune() ->[u64;40] {
+    let cards:[u64;40]=[0;40]
+    let n:u64=0
+    for row in BOOK {
+        let id=row.packed>>32
+        if row.collectible==0 || (row.leader!=0 && row.leader!=3) || id==TEST_RUNE_A || id==TEST_RUNE_B { continue }
+        cards[n]=id
+        n+=1
+        if n==40 { break }
+    }
+    cards
+}
+
+priv fn rune_row(n:u64,seed:u64) ->[u64;85] {
+    let ids=sample_rune()
+    let row:[u64;85]=[0;85]
+    for i in 0..n {
+        row[i]=ids[i]
+        row[40+i]=ids[i]
+    }
+    row[80]=3
+    row[81]=3
+    row[82]=seed
+    row[83]=n
+    row[84]=n
+    row
+}
+
+priv fn empty_lane() ->Lane {
+    Lane {state:Battle {players:[Player {}, Player {}],first:0,deck:[0;80]},decks:[0;80],seed:0}
+}
+
+test "deck_validation::fixtures_pass_constructed_validation" {
+    let data=provide { std.sys.Host } { contract_data("decks/fixtures.json") }
+    let .Ok(decks)=try std.json.decode<Vec<Fixture>>(data) else {
+        assert false
+        return
+    }
+    let .Some(c)=compiled_catalog() else { assert false
+        return }
+    assert decks.len()>0
+    for deck in decks { assert c.validate(deck.card_ids,deck.class_id) is .Some(_) }
+}
+
+test "deck_validation::every_custom_mulligan_button_is_executable_and_invalid_exchanges_are_atomic" {
+    let sizes:[u64;6]=[4,5,6,7,8,40]
+    for n in sizes {
+        let row=rune_row(n,19)
+        for seat in 0..2 {
+            let lanes=[empty_lane()]
+            assert init_custom(mut lanes,row)==1
+            assert set_starting(mut lanes,seat)==1
+            let choices=lanes[0].state.mask()
+            let before=state_key(lanes[0].state)
+            for bits in 0..16 {
+                let branch=lanes.clone()
+                let k:u64=0
+                for j in 0..4 { k+=(bits>>j)&1 }
+                let ok=k<=n-4
+                assert choices.contains(45+bits)==ok
+                assert advance(mut branch[0],45+bits)==ok
+                if ok {
+                    let p=branch[0].state.players[seat]
+                    let orig=lanes[0].state.players[seat]
+                    assert decide(branch[0].state)==1-seat
+                    assert p.cards==4 && p.left==n-4
+                    for j in 0..4 {
+                        let kept=(bits&(1<<j))==0
+                        assert (p.hand[j]==orig.hand[j])==kept
+                        assert (p.held[j].entity==orig.held[j].entity)==kept
+                    }
+                } else {
+                    assert state_key(branch[0].state)==before
+                    assert resolve_mulligan(mut branch,seat,"mulligan:$bits")==0
+                    assert state_key(branch[0].state)==before && branch[0].steps==0
+                }
+            }
+        }
+    }
+}
+
+test "deck_validation::custom_reset_rejects_insufficient_deck_or_invalid_class_before_dealing" {
+    let lanes=[empty_lane()]
+    let row=rune_row(8,1)
+    for i in 0..8 {
+        row[i]=10001110
+        row[40+i]=10001110
+    }
+    assert init_custom(mut lanes,row)==1
+    let before=state_key(lanes[0].state)
+    let digest=lanes[0].state.random.digest()
+    for s in 0..2 {
+        for trial in 0..6 {
+            let bad=row
+            bad[82]=33
+            if trial==0 { bad[83+s]=0 }
+            if trial==1 { bad[83+s]=3 }
+            if trial==2 { bad[80+s]=0xffffffffffffffff }
+            if trial==3 { bad[80+s]=8 }
+            if trial==4 { bad[83+s]=41 }
+            if trial==5 { bad[40*s+7]=1 }
+            assert init_custom(mut lanes,bad)==0
+            assert lanes[0].seed==1 && lanes[0].state.random.digest()==digest
+            assert state_key(lanes[0].state)==before
+        }
+    }
+}
+
+priv fn reject_exchange(mut lanes:[Lane],who:u64,answer:str) {
+    let before=state_key(lanes[0].state)
+    let steps=lanes[0].steps
+    let random=lanes[0].state.random.digest()
+    assert resolve_mulligan(mut lanes,who,answer)==0
+    assert state_key(lanes[0].state)==before && lanes[0].steps==steps
+    assert lanes[0].state.random.digest()==random
+}
+
+test "deck_validation::direct_mulligan_api_rejects_wrong_owner_fake_tokens_and_expired_answers_before_mutation" {
+    for seat in 0..2 {
+        let lanes=[empty_lane()]
+        assert init_custom(mut lanes,rune_row(40,41))==1
+        assert set_starting(mut lanes,seat)==1
+        for t in 0..2 {
+            let who=seat^t
+            reject_exchange(mut lanes,1-who,"mulligan:1")
+            for token in ["bogus:1","mulligan:01","mulligan:16","mulligan:+1","mulligan:1 ","mulligan:-1"] {
+                reject_exchange(mut lanes,who,token)
+            }
+            let policy=lanes.clone()
+            assert advance(mut policy[0],46)
+            assert resolve_mulligan(mut lanes,who,"mulligan:1")==1
+            assert state_key(lanes[0].state)==state_key(policy[0].state)
+            assert lanes[0].steps==policy[0].steps
+            reject_exchange(mut lanes,who,"mulligan:1")
+        }
+        reject_exchange(mut lanes,seat,"mulligan:0")
+    }
+}
+
+test "deck_validation::constructed_deck_rejects_invalid_inputs_and_same_name_reprints" {
+    let data=provide { std.sys.Host } { contract_data("bundle.json") }
+    let .Ok(b)=try std.json.decode<Bundle>(data) else { assert false
+        return }
+    let .Some(c)=compiled_catalog() else { assert false
+        return }
+    let base=sample_rune()
+    assert c.validate(base,3) is .Some(_)
+    assert c.validate(base,0) is .None
+    assert c.validate(base,8) is .None
+    assert c.validate(base[..39],3) is .None
+    let long:[u64;41]=[0;41]
+    for i in 0..40 { long[i]=base[i] }
+    long[40]=base[0]
+    assert c.validate(long,3) is .None
+    let wrong=base
+    wrong[0]=99999999
+    assert c.validate(wrong,3) is .None
+    wrong[0]=TEST_TOKEN
+    assert c.validate(wrong,3) is .None
+    wrong[0]=10011110
+    assert definition(wrong[0]).leader==1 && c.validate(wrong,3) is .None
+    let ids=base
+    for i in 0..4 { ids[i]=TEST_RUNE_A }
+    assert c.validate(ids,3) is .None
+    ids[2]=TEST_RUNE_B
+    ids[3]=base[3]
+    assert c.validate(ids,3) is .Some(_)
+    ids[3]=TEST_RUNE_B
+    let duplicate:u64=0
+    assert c.validate_prints(ids,3,mut duplicate) is .None
+    assert duplicate==TEST_RUNE_B
+    assert b.cards[book_index(duplicate)-1].name=="暴风破"
+    let row=rune_row(40,1)
+    let lanes=[empty_lane()]
+    assert init(mut lanes,row[..83])==1
+    assert set_starting(mut lanes,2)==0
+    assert set_starting(mut lanes,0)==1
+}
+
+test "deck_validation::incremental_replacements_match_complete_validation_and_reject_atomically" {
+    let .Some(c)=compiled_catalog() else { assert false
+        return }
+    let .Some(f)=Builder.new(c.clone(),3) else { assert false
+        return }
+    let ids=sample_rune()
+    ids[0]=TEST_RUNE_A
+    ids[1]=TEST_RUNE_A
+    ids[2]=TEST_RUNE_B
+    for i in 0..40 { assert f.put(i,ids[i]) }
+    assert replace_print(mut f,3,TEST_RUNE_A) is .None
+    assert replace_print(mut f,0,TEST_TOKEN) is .None
+    assert replace_print(mut f,40,TEST_RUNE_A) is .None
+    let .Some(original)=f.finish() else { assert false
+        return }
+    let .Some(valid)=c.validate(ids,3) else { assert false
+        return }
+    assert std.slice.eq(valid.rows,original.rows)
+    assert replace_print(mut f,0,TEST_RUNE_B) is .Some(10131320)
+    ids[0]=TEST_RUNE_B
+    assert replace_print(mut f,3,TEST_RUNE_A) is .None
+    assert !f.put(40,TEST_RUNE_A)
+    assert f.remove(40) is .None
+    assert f.remove(0) is .Some(10831310)
+    assert f.finish() is .None
+    assert f.put(39,TEST_RUNE_A)
+    for i in 0..39 { ids[i]=ids[i+1] }
+    ids[39]=TEST_RUNE_A
+    let .Some(got)=f.finish() else { assert false
+        return }
+    let .Some(want)=c.validate(ids,3) else { assert false
+        return }
+    assert std.slice.eq(want.rows,got.rows)
+}
+
+test "deck_validation::reconfigure_slots_is_atomic_on_error" {
+    let lanes=[empty_lane(),empty_lane()]
+    let rows:[u64;166]=[0;166]
+    let row=rune_row(40,100)
+    for i in 0..83 {
+        rows[i]=row[i]
+        rows[83+i]=row[i]
+    }
+    rows[165]=200
+    assert init(mut lanes,rows)==1
+    let a=state_key(lanes[0].state)
+    let b=state_key(lanes[1].state)
+    for i in 0..4 { rows[40*i+(i/2)*3]=TEST_RUNE_A }
+    rows[82]=999
+    rows[165]=888
+    rows[83]=TEST_TOKEN
+    assert reconfigure_slots(mut lanes,[0,1],rows)==0
+    assert lanes[0].seed==100 && lanes[1].seed==200
+    assert state_key(lanes[0].state)==a && state_key(lanes[1].state)==b
+    rows[83]=TEST_RUNE_A
+    rows[82]=777
+    rows[165]=666
+    assert reconfigure_slots(mut lanes,[0,0],rows)==0
+    assert reconfigure_slots(mut lanes,[0,5],rows)==0
+    assert lanes[0].seed==100 && lanes[1].seed==200
+    assert state_key(lanes[0].state)==a && state_key(lanes[1].state)==b
+    rows[82]=301
+    rows[83]=row[0]
+    rows[165]=302
+    assert reconfigure_slots(mut lanes,[0,1],rows)==1
+    assert lanes[0].seed==301 && lanes[1].seed==302
+    assert lanes[0].decks[0]>>32==TEST_RUNE_A && lanes[1].decks[0]>>32==row[0]
+    let check=[empty_lane(),empty_lane()]
+    assert init(mut check,rows)==1
+    for i in 0..2 { assert state_key(lanes[i].state)==state_key(check[i].state) }
+}
+
+priv fn in_rotation(card:Printing,cls:u64) -> bool {
+    let release=card.card_set_id
+    card.is_collectible && (card.class_id==0 || card.class_id==cls) &&
+        (release==10000 || (release>=10005 && release<=10010))
+}
+
+test "deck_pool::candidate_iterator_and_whole_deck_agree_for_all_slots_prints_and_classes" {
+    let data=provide { std.sys.Host } { contract_data("bundle.json") }
+    let .Ok(b)=try std.json.decode<Bundle>(data) else { assert false
+        return }
+    let .Some(all)=compiled_catalog() else { assert false
+        return }
+    for cls in 1..=7 {
+        let .Some(format)=pool_for_sets(b,cls,TEST_SETS) else { assert false
+            return }
+        let .Some(f)=Builder.new(format.clone(),cls) else { assert false
+            return }
+        let .Some(full)=Builder.new(all.clone(),cls) else { assert false
+            return }
+        let ids:[u64;40]=[0;40]
+        let used:[u8;4096]=[0;4096]
+        let pool=f.candidates(0)
+        for id in pool {
+            let name=definition(id).name.to_u64()
+            if used[name]!=0 { continue }
+            used[name]=1
+            for _ in 0..3 {
+                let j=f.size()
+                if j==40 { break }
+                assert f.candidates(j).contains(id)
+                assert f.put(j,id) && full.put(j,id)
+                ids[j]=id
+            }
+            if f.size()==40 { break }
+        }
+        assert f.size()==40
+        assert f.candidates(40).is_empty()
+        assert replacement_candidates(f,40) is .None
+        for i in 0..40 {
+            let .Some(local)=replacement_candidates(f,i) else { assert false
+                return }
+            let .Some(global)=replacement_candidates(full,i) else { assert false
+                return }
+            let old=ids[i]
+            for c in b.cards {
+                ids[i]=c.card_id
+                let ok=all.validate(ids,cls) is .Some(_)
+                let allowed=ok && in_rotation(c,cls)
+                assert global.contains(c.card_id)==ok
+                assert local.contains(c.card_id)==allowed
+                assert (format.validate(ids,cls) is .Some(_))==allowed
+            }
+            ids[i]=old
+        }
+        let .Some(got)=f.finish() else { assert false
+            return }
+        let .Some(want)=format.validate(ids,cls) else { assert false
+            return }
+        assert std.slice.eq(want.rows,got.rows)
+    }
+}
+
+test "deck_pool::an_excluded_print_cannot_replace_its_legal_reprint_even_at_the_same_name_limit" {
+    let data=provide { std.sys.Host } { contract_data("bundle.json") }
+    let .Ok(b)=try std.json.decode<Bundle>(data) else { assert false
+        return }
+    let .Some(c)=compiled_catalog() else { assert false
+        return }
+    let .Some(fmt)=pool_for_sets(b,3,TEST_SETS) else { assert false
+        return }
+    let .Some(local)=Builder.new(move fmt,3) else { assert false
+        return }
+    let .Some(full)=Builder.new(move c,3) else { assert false
+        return }
+    for i in 0..3 {
+        assert local.put(i,TEST_RUNE_B)
+        assert full.put(i,TEST_RUNE_B)
+    }
+    assert !local.candidates(3).contains(TEST_RUNE_B)
+    assert !full.candidates(3).contains(TEST_RUNE_A)
+    assert !full.candidates(3).contains(TEST_RUNE_B)
+    assert full.candidates(1).contains(TEST_RUNE_A)
+    assert local.candidates(1).contains(TEST_RUNE_B)
+    assert !local.candidates(1).contains(TEST_RUNE_A)
+    assert replace_print(mut full,1,TEST_RUNE_A) is .Some(10831310)
+    assert replace_print(mut local,1,TEST_RUNE_A) is .None
+    for i in 0..3 { assert local.draft.cards[i]>>32==TEST_RUNE_B }
+    assert !local.candidates(3).contains(TEST_RUNE_B)
+    assert local.remove(1) is .Some(10831310)
+    assert local.candidates(2).contains(TEST_RUNE_B)
+}
+
+test "deck_pool::pools_reject_unknown_ids_off_class_tokens_and_too_few_distinct_names" {
+    let data=provide { std.sys.Host } { contract_data("bundle.json") }
+    let .Ok(b)=try std.json.decode<Bundle>(data) else { assert false
+        return }
+    let .Some(c)=compiled_catalog() else { assert false
+        return }
+    let ids:Vec<u64>=[]
+    for card in b.cards {
+        if in_rotation(card,3) { ids.push(card.card_id) }
+    }
+    let twice=ids.clone()
+    for id in ids { twice.push(id) }
+    let .Some(fmt)=c.restrict(3,twice) else { assert false
+        return }
+    let .Some(full)=Builder.new(move fmt,3) else { assert false
+        return }
+    assert full.candidates(0).len()==ids.len()
+    assert full.draft.class_id==3
+    let invalid:[u64;3]=[1,90071110,10071130]
+    for id in invalid {
+        let bad=ids.clone()
+        bad.push(id)
+        assert c.restrict(3,bad) is .None
+    }
+    assert pool_for_sets(b,3,[10000,-1]) is .None
+    assert pool_for_sets(b,3,[10000,10006,12345]) is .None
+    assert c.restrict(0,ids) is .None
+    let small:Vec<u64>=[TEST_RUNE_A,TEST_RUNE_B]
+    let names:[u8;4096]=[0;4096]
+    names[definition(TEST_RUNE_A).name.to_u64()]=1
+    for id in ids {
+        let name=definition(id).name.to_u64()
+        if names[name]==1 { continue }
+        names[name]=1
+        small.push(id)
+        if small.len()==14 { break }
+    }
+    assert small.len()==14 && c.restrict(3,small) is .None
+}
+
+@derive(std.Json)
+priv struct ContractCardId {
+    card_id:u64
+}
+
+@derive(std.Json)
+priv struct ContractBundle {
+    cards:Vec<Printing>
+    rules:Vec<ContractCardId>
+}
+
+@derive(std.Json)
+priv struct ContractCatalog {
+    collectible:Vec<u64>
+    exclusions:Vec<ContractCardId>
+    trainable:Vec<u64>
+}
+
+test "bundle::load_bundle_and_catalog" {
+    let raw=provide { std.sys.Host } { contract_data("bundle.json") }
+    let index=provide { std.sys.Host } { contract_data("catalog.json") }
+    let fixtures=provide { std.sys.Host } { contract_data("decks/fixtures.json") }
+    let .Ok(b)=try std.json.decode<ContractBundle>(raw) else {
+        assert false
+        return
+    }
+    assert b.cards.len()==982
+    assert b.rules.len()==1277
+    let .Ok(c)=try std.json.decode<ContractCatalog>(index) else {
+        assert false
+        return
+    }
+    let excluded:Map<u64,bool> = Map.new()
+    for e in c.exclusions { excluded.insert(e.card_id,true) }
+    let collectible:Map<u64,bool> = Map.new()
+    let trainable:Map<u64,bool> = Map.new()
+    for id in c.collectible { collectible.insert(id,true) }
+    for id in c.trainable { trainable.insert(id,true) }
+    let nc:u64=0
+    let nt:u64=0
+    for card in b.cards {
+        let id=card.card_id
+        let eligible=card.is_collectible && !(excluded.lookup(id) ?? false)
+        assert (collectible.lookup(id) ?? false)==card.is_collectible
+        assert (trainable.lookup(id) ?? false)==eligible
+        if card.is_collectible { nc+=1 }
+        if eligible { nt+=1 }
+    }
+    assert nc==collectible.len() && nt==trainable.len()
+    let .Ok(decks)=try std.json.decode<Vec<Fixture>>(fixtures) else {
+        assert false
+        return
+    }
+    assert !decks.is_empty()
+    for deck in decks {
+        assert deck.card_ids.len()==40
+        for id in deck.card_ids { assert book_index(id)!=0 }
+    }
+}

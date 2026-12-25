@@ -1,0 +1,638 @@
+namespace swb
+
+priv const PTR_GUILD:u64=10002210
+priv const PTR_CUTTHROAT:u64=10974110
+priv const PTR_BANE:u64=10071130
+priv const PTR_ASSASSIN:u64=10171140
+priv const PTR_PUPPET:u64=90071110
+priv const PTR_CALL:u64=10241310
+priv const PTR_ORCA:u64=90041130
+priv const PTR_IMARI:u64=10574120
+
+priv fn ptr_live(raw:str) ->Lane {
+    let .Ok(spec)=try std.json.decode<LiveSpec>(raw) else {
+        assert false
+        return batch_case()
+    }
+    let .Some(lane)=build_live(spec) else {
+        assert false
+        return batch_case()
+    }
+    lane
+}
+
+priv fn ptr_rebuild(lane:Lane,viewer:u64,seed:u64) ->Lane {
+    let spec=project_live(lane,viewer,seed)
+    let wire=""
+    emit_LiveSpec(spec,mut wire)
+    ptr_live(wire)
+}
+
+priv fn ptr_view_wire(lane:Lane,viewer:u64,seed:u64) ->str {
+    let spec=project_live(lane,viewer,seed)
+    let wire=""
+    emit_LiveSpec(spec,mut wire)
+    wire
+}
+
+priv fn ptr_pool_belief(cls:u64,cards:[u64]) ->ParsedBelief {
+    let words:Vec<u64>=[]
+    words.push(BELIEF_POOL)
+    if cards.is_empty() {
+        words.push(0)
+    } else {
+        words.push(1)
+        words.push(cls)
+        words.push(cards.len())
+        for c in cards { words.push(c) }
+    }
+    let empty_f:[f64;1]=[0.0]
+    let .Some(b)=parse_belief(words,empty_f[0..0],false) else {
+        assert false
+        return ParsedBelief {mode:BELIEF_DEFAULT,classes:[]}
+    }
+    b
+}
+
+priv fn ptr_sample(g:Battle,viewer:u64,cls:u64,cards:[u64],seed:u64) ->Battle {
+    let b=ptr_pool_belief(cls,cards)
+    let rng=SearchRng.new(seed)
+    let out=Battle {players:[Player {},Player {}],first:0,deck:[0;80]}
+    assert determinize_battle(g,viewer,b,mut rng,false,mut out)
+    out
+}
+
+priv fn ptr_position(hand:[u64],deck:[u64]) ->Lane {
+    let s="{\"turn\":19,\"first\":0,\"me\":{\"class_id\":7,\"turns_started\":10,\"pp\":10,\"max_pp\":10,\"evo\":2,\"hand\":["
+    for i in 0..hand.len() {
+        if i>0 { s.push(",") }
+        std.text.push_u64(mut s,hand[i])
+    }
+    s.push("],\"deck\":[")
+    for i in 0..deck.len() {
+        if i>0 { s.push(",") }
+        std.text.push_u64(mut s,deck[i])
+    }
+    s.push("]},\"opp\":{\"class_id\":1,\"turns_started\":9,\"deck_count\":20}}")
+    ptr_live(s)
+}
+
+priv fn ptr_tutor_token(g:Battle) ->u64 {
+    let obs:[u8;1792]=[0;1792]
+    assert checked_observation(g,1,4,mut obs)
+    obs[200].to_u64() | (obs[201].to_u64()<<8)
+}
+
+priv fn ptr_bane_df() ->DeclaredFilter {
+    DeclaredFilter {category:CARD_FOLLOWER,leader:8,keyword:8}
+}
+
+priv fn ptr_card_stats(p:Player,i:u64,cid:u64,atk:u64,hp:u64,cost:u64) {
+    assert i<p.cards
+    let w=p.hand[i]
+    assert (w>>32)==cid && ((w>>14)&127)==atk && ((w>>7)&127)==hp && (w&127)==cost
+}
+
+priv fn ptr_known_lane(hand:[u64],board_json:str) ->Lane {
+    let s="{\"turn\":17,\"first\":0,\"me\":{\"turns_started\":9,\"class_id\":2,\"pp\":9,\"max_pp\":9,\"evo\":2,\"super_evo\":2,\"board\":"
+    s.push(board_json)
+    s.push(",\"hand\":[")
+    for i in 0..hand.len() {
+        if i>0 { s.push(",") }
+        std.text.push_u64(mut s,hand[i])
+    }
+    s.push("],\"hand_info\":[")
+    for i in 0..hand.len() {
+        if i>0 { s.push(",") }
+        s.push("{\"public_known\":true}")
+    }
+    s.push("],\"deck\":[10001110,10001110,10001110,10001110,10001110,10001110,10001110,10001110,10001110,10001110]},\"opp\":{\"class_id\":1,\"turns_started\":8,\"deck_count\":10}}")
+    ptr_live(s)
+}
+
+priv fn ptr_lane_with_decks(g:Battle,decks:[u64;80]) ->Lane {
+    Lane {state:g.clone(),decks,seed:0}
+}
+
+// =========================================================================
+// 1. tutor_evidence (13 tests)
+// =========================================================================
+
+test "tutor_evidence::rose_enhance_discounts_only_the_tutored_royal_follower" {
+    let e=ptr_live("{\"turn\":9,\"first\":0,\"me\":{\"class_id\":2,\"turns_started\":5,\"pp\":5,\"max_pp\":5,\"hand\":[10223110,10001110],\"deck\":[10022110,10002210]},\"opp\":{\"class_id\":3,\"turns_started\":4,\"deck_count\":20}}")
+    assert e.state.step(79)
+    assert e.state.players[0].cards==2
+    assert (e.state.players[0].hand[1]>>32)==10022110 && (e.state.players[0].hand[1]&127)==0
+    let prior:[u64;3]=[10001110,10021110,10002210]
+    let restored=ptr_rebuild(e,1,11)
+    for idx in 0..2 {
+        let g=if idx==0 { e.state.clone() } else { restored.state.clone() }
+        let viewer:u64=if idx==0 { 1 } else { 0 }
+        for seed in 0..32 {
+            let w=ptr_sample(g,viewer,2,prior,seed)
+            let p=w.players[1-viewer]
+            let free:Vec<u64>=[]
+            for i in 0..p.cards {
+                if (p.hand[i]&127)==0 { free.push(p.hand[i]>>32) }
+            }
+            assert free.len()==1 && free[0]==10021110
+        }
+    }
+}
+
+test "tutor_evidence::playing_a_spell_does_not_erase_the_royal_followers_public_zero_cost" {
+    let e=ptr_live("{\"turn\":11,\"first\":0,\"me\":{\"class_id\":2,\"turns_started\":6,\"pp\":6,\"max_pp\":6,\"hand\":[10223110,90021320],\"known_hand\":[{\"slot\":1,\"card\":90021320}],\"deck\":[10022110,10002210]},\"opp\":{\"class_id\":3,\"turns_started\":5,\"deck_count\":20}}")
+    assert e.state.step(79) && e.state.step(1)
+    assert e.state.players[0].mana==0
+    assert (e.state.players[0].hand[0]&127)==0
+    assert e.state.mask().contains(1)
+    assert e.state.players[0].history.tutor_count==1
+    let prior:[u64;2]=[10021110,10002210]
+    let restored=ptr_rebuild(e,1,11)
+    for idx in 0..2 {
+        let g=if idx==0 { e.state.clone() } else { restored.state.clone() }
+        let viewer:u64=if idx==0 { 1 } else { 0 }
+        let w=ptr_sample(g,viewer,2,prior,7)
+        let h=w.players[1-viewer].hand[0]
+        assert (h>>32)==10021110 && (h&127)==0
+        assert set_scenario_order(mut w,w.first.to_i64(),(1-viewer).to_i64(),w.turn.to_i64())
+        assert w.mask().contains(1)
+    }
+}
+
+test "tutor_evidence::multi_card_deck_summons_pick_one_physical_card_per_name" {
+    let sources:[u64;4]=[10164110,10264110,10754110,10813310]
+    let triggers:[u8;4]=[TR_FANFARE,TR_FANFARE,TR_FANFARE,TR_PLAY]
+    let avail:[[u64;3];4]=[[10062210,10161210,10162210],[10061120,10161140,10162110],
+        [10051130,10052110,0],[10111110,10001110,0]]
+    let lens:[u64;4]=[3,3,2,2]
+    for s in 0..4 {
+        for unique in 1..=lens[s] {
+            let deck:Vec<u64>=[]
+            for j in 0..unique {
+                deck.push(avail[s][j])
+                deck.push(avail[s][j])
+            }
+            let e=ptr_position([],deck)
+            let f=frame_for(e.state,0,0,sources[s],triggers[s])
+            let pc=f.pc.to_u64()
+            while pc<PROGRAM.len() && PROGRAM[pc].kind!=0 && PROGRAM[pc].kind!=OP_SUMMON_FROM_DECK { pc+=1 }
+            assert pc<PROGRAM.len() && PROGRAM[pc].kind==OP_SUMMON_FROM_DECK
+            let op=PROGRAM[pc]
+            let sub=Frame {seat:0,id:sources[s].to_u32(),pc:pc.to_u16()}
+            execute_effect(mut e.state,sub,op,object(REF_LEADER,0,0))
+            drive(mut e.state)
+            let p=e.state.players[0]
+            assert p.count==unique && p.left==unique
+            for j in 0..unique {
+                let cid=avail[s][j]
+                let bc:u64=0
+                for k in 0..p.count { if p.board[k].id==cid { bc+=1 } }
+                let dc:u64=0
+                for k in 0..p.left { if (deck_at(e.state,0,k)>>32)==cid { dc+=1 } }
+                assert bc==1 && dc==1
+            }
+        }
+    }
+}
+
+test "tutor_evidence::call_of_the_megalorca_in_overflow_draws_only_another_copy_or_nothing" {
+    let cases:[(u64,u64,u64);4]=[(7,0,0),(7,1,1),(10,2,1),(6,1,0)]
+    for c in cases {
+        let pp=c.0
+        let copies=c.1
+        let expected=c.2
+        let deck:Vec<u64>=[10001110,10002120,10002210]
+        for _ in 0..copies { deck.push(PTR_CALL) }
+        let s="{\"turn\":"
+        std.text.push_u64(mut s,2*pp-1)
+        s.push(",\"first\":0,\"me\":{\"class_id\":4,\"turns_started\":")
+        std.text.push_u64(mut s,pp)
+        s.push(",\"pp\":")
+        std.text.push_u64(mut s,pp)
+        s.push(",\"max_pp\":")
+        std.text.push_u64(mut s,pp)
+        s.push(",\"hand\":[10241310],\"deck\":[")
+        for i in 0..deck.len() {
+            if i>0 { s.push(",") }
+            std.text.push_u64(mut s,deck[i])
+        }
+        s.push("]},\"opp\":{\"class_id\":1,\"turns_started\":")
+        std.text.push_u64(mut s,pp-1)
+        s.push(",\"deck_count\":20}}")
+        let e=ptr_live(s)
+        assert e.state.step(1)
+        let p=e.state.players[0]
+        assert p.board[0].id==PTR_ORCA
+        assert p.cards==expected
+        for i in 0..expected { assert (p.hand[i]>>32)==PTR_CALL }
+        assert p.left==deck.len()-expected
+        let rem:u64=0
+        for i in 0..p.left { if (deck_at(e.state,0,i)>>32)==PTR_CALL { rem+=1 } }
+        assert rem==copies-expected
+        assert p.history.tutor_count==expected
+        if expected==1 {
+            let t=p.history.tutors[0]
+            assert tutor_filter(t).card.to_u64()+1==book_index(PTR_CALL)+1
+            let rebuilt=ptr_rebuild(e,1,0)
+            let w=ptr_sample(rebuilt.state,0,4,[],111)
+            assert (w.players[1].hand[0]>>32)==PTR_CALL
+        }
+    }
+}
+
+test "tutor_evidence::granting_bane_to_puppets_is_not_the_same_as_having_bane_in_the_deck" {
+    let e=ptr_position([PTR_CUTTHROAT,PTR_ASSASSIN],[PTR_ASSASSIN,10174120,10671120,PTR_BANE])
+    assert e.state.step(1) && e.state.step(40)
+    assert (e.state.players[0].hand[1]>>32)==PTR_BANE
+    assert ptr_tutor_token(e.state)==book_index(PTR_CUTTHROAT)+1
+    assert e.state.step(1)
+    assert ptr_tutor_token(e.state)==book_index(PTR_CUTTHROAT)+1
+    assert e.state.step(1)
+    assert ptr_tutor_token(e.state)==0
+}
+
+test "tutor_evidence::a_generated_public_puppet_cannot_be_the_unknown_guild_draw" {
+    let e=ptr_position([PTR_GUILD,PTR_PUPPET],[PTR_BANE])
+    e.state.players[0].shown[1]=1
+    assert e.state.step(1) && e.state.step(1)
+    assert ptr_tutor_token(e.state)==book_index(PTR_GUILD)+1
+    assert e.state.step(1)
+    assert ptr_tutor_token(e.state)==0
+}
+
+test "tutor_evidence::tutor_predicates_and_real_draws_agree_for_all_bane_and_fusion_candidates" {
+    let filters:[DeclaredFilter;2]=[ptr_bane_df(),DeclaredFilter {keyword:128}]
+    for df in filters {
+        let t=Tutor {source:1,spec:df}
+        let f=tutor_filter(t)
+        for tok in 1..BOOK.len() {
+            let word=BOOK[tok].packed
+            let real_ok=match_info(f,tok,BOOK[tok].category,word&127,(word>>7)&127,intrinsic(BOOK[tok]))
+            let pub_ok=tutor_reveal(t,tok,255)
+            assert pub_ok==real_ok
+        }
+    }
+}
+
+test "tutor_evidence::samples_match_public_filters_without_peeking_at_the_real_card" {
+    let a=ptr_position([PTR_GUILD],[PTR_BANE,PTR_GUILD])
+    let b=ptr_position([PTR_GUILD],[PTR_ASSASSIN,PTR_GUILD])
+    assert a.state.step(1) && b.state.step(1)
+    assert ptr_view_wire(a,1,0)==ptr_view_wire(b,1,0)
+    let rebuilt=ptr_rebuild(a,1,0)
+    let pool:[u64;2]=[PTR_BANE,PTR_GUILD]
+    for seed in 0..32 {
+        for idx in 0..3 {
+            let lane=if idx==0 { a.clone() } else if idx==1 { b.clone() } else { rebuilt.clone() }
+            let viewer:u64=if idx==2 { 0 } else { 1 }
+            let w=ptr_sample(lane.state,viewer,7,pool,seed)
+            let p=w.players[1-viewer]
+            assert (p.hand[0]>>32)==PTR_BANE
+            assert (deck_at(w,1-viewer,0)>>32)==PTR_GUILD
+            assert ptr_view_wire(lane,viewer,3)==ptr_view_wire(ptr_lane_with_decks(w,lane.decks),viewer,3)
+        }
+    }
+}
+
+test "tutor_evidence::imari_super_evolution_proves_two_different_names_even_with_duplicate_spells" {
+    let sa:u64=10171320
+    let sb:u64=10272310
+    let e=ptr_position([],[sa,sa,sb])
+    e.state.players[0].sep=1
+    assert summon_via(mut e.state,0,definition(PTR_IMARI).packed,0,false,0)!=0
+    drive(mut e.state)
+    assert e.state.step(106)
+    let p=e.state.players[0]
+    assert p.cards==2 && definition(p.hand[0]>>32).name!=definition(p.hand[1]>>32).name
+    assert p.history.tutor_count==2
+    let rebuilt=ptr_rebuild(e,1,9)
+    let w1=project_live(e,1,9)
+    let w2=project_live(rebuilt,0,9)
+    let s1=""
+    let s2=""
+    emit_LiveSide(w1.opp,mut s1)
+    emit_LiveSide(w2.opp,mut s2)
+    assert s1==s2
+    let p0:[u64;3]=[sa,sa,sb]
+    let p1:[u64;6]=[sa,sa,sa,sa,sa,sb]
+    let p2:[u64;3]=[sa,sa,sa]
+    for env_i in 0..2 {
+        let g=if env_i==0 { e.state.clone() } else { rebuilt.state.clone() }
+        let seat:u64=if env_i==0 { 1 } else { 0 }
+        for pr in 0..3 {
+            for seed in 0..64 {
+                let w=if pr==0 { ptr_sample(g,seat,7,p0,seed) }
+                    else if pr==1 { ptr_sample(g,seat,7,p1,seed) }
+                    else { ptr_sample(g,seat,7,p2,seed) }
+                let q=w.players[1-seat]
+                for i in 0..q.cards {
+                    let info=definition(q.hand[i]>>32)
+                    assert info.category==CARD_SPELL && (info.packed&127)==1
+                }
+                assert definition(q.hand[0]>>32).name!=definition(q.hand[1]>>32).name
+                if pr<2 {
+                    assert (q.hand[0]>>32)==sb || (q.hand[1]>>32)==sb
+                    assert (deck_at(w,1-seat,0)>>32)==sa
+                }
+            }
+        }
+    }
+}
+
+test "tutor_evidence::a_failed_or_overdrawn_second_name_does_not_claim_two_cards_in_hand" {
+    for c in 0..2 {
+        let initial:u64=if c==0 { 0 } else { 8 }
+        let burned:u64=if c==0 { 0 } else { 1 }
+        let hand:Vec<u64>=[]
+        for _ in 0..initial { hand.push(PTR_GUILD) }
+        let deck:[u64;2]=if c==0 { [10171320,10171320] } else { [10171320,10272310] }
+        let e=ptr_position(hand,deck)
+        e.state.players[0].sep=1
+        assert summon_via(mut e.state,0,definition(PTR_IMARI).packed,0,false,0)!=0
+        drive(mut e.state)
+        assert e.state.step(106)
+        assert e.state.players[0].cards==initial+1
+        assert e.state.players[0].history.gy==burned
+        assert e.state.players[0].history.tutor_count==1
+        assert e.state.players[0].history.tutors[0].group==0
+        let rebuilt=ptr_rebuild(e,1,0)
+        let s1=""
+        let s2=""
+        emit_LiveSide(project_live(e,1,0).opp,mut s1)
+        emit_LiveSide(project_live(rebuilt,0,0).opp,mut s2)
+        assert s1==s2
+    }
+}
+
+test "tutor_evidence::a_matching_card_beyond_the_first_sampled_slots_still_belongs_to_the_prior" {
+    let e=ptr_position([PTR_GUILD],[PTR_BANE,PTR_GUILD])
+    assert e.state.step(1)
+    let pool:[u64;5]=[PTR_GUILD,PTR_GUILD,PTR_GUILD,PTR_GUILD,PTR_BANE]
+    for seed in 0..16 {
+        let w=ptr_sample(e.state,1,7,pool,seed)
+        assert (w.players[0].hand[0]>>32)==PTR_BANE
+    }
+}
+
+test "tutor_evidence::two_tutors_need_two_distinct_physical_cards_and_can_overlap" {
+    let e=ptr_position([PTR_GUILD],[PTR_ASSASSIN,PTR_GUILD])
+    assert e.state.step(1)
+    let left=e.state.players[0].left
+    deck_set(mut e.state,0,left,definition(PTR_BANE).packed)
+    e.state.players[0].left=left+1
+    build_bag(mut e.state,0)
+    // Draw the Bane follower via a second filtered tutor.
+    let df=ptr_bane_df()
+    assert record_tutor(mut e.state.players[0].history,Tutor {source:(book_index(PTR_CUTTHROAT)+1).to_u16(),spec:df})
+    let drew:u64=e.state.players[0].left
+    deck_set(mut e.state,0,drew-1,0)
+    e.state.players[0].left=drew-1
+    build_bag(mut e.state,0)
+    give(mut e.state,0,PTR_BANE)
+    let with_one=e.state.clone()
+    retire_tutors(mut with_one.players[0].history,book_index(PTR_BANE),255,0)
+    assert public_key(with_one,1)!=public_key(e.state,1)
+    assert with_one.players[0].history.tutor_count==1
+    assert tutor_filter(with_one.players[0].history.tutors[0]).keyword==0
+    let pool:[u64;3]=[PTR_GUILD,PTR_ASSASSIN,PTR_BANE]
+    for seed in 0..32 {
+        let w=ptr_sample(e.state,1,7,pool,seed)
+        let a=w.players[0].hand[0]>>32
+        let b=w.players[0].hand[1]>>32
+        assert (a==PTR_BANE && b==PTR_ASSASSIN) || (a==PTR_ASSASSIN && b==PTR_BANE)
+        assert (deck_at(w,0,0)>>32)==PTR_GUILD
+    }
+}
+
+test "tutor_evidence::returning_the_whole_hand_to_the_deck_retires_the_search_constraint" {
+    let e=ptr_position([10761120,10554120],[10001110,PTR_GUILD,PTR_GUILD,PTR_GUILD])
+    assert e.state.step(1)
+    assert e.state.players[0].history.tutor_count==2
+    assert e.state.step(0) && e.state.step(0)
+    assert e.state.step(1)
+    assert e.state.players[0].history.tutor_count==0
+}
+
+// =========================================================================
+// 2. hand_listeners (8 tests)
+// =========================================================================
+
+priv fn ptr_hl_sample(g:Battle,viewer:u64) ->Battle {
+    ptr_sample(g,viewer,2,[],191)
+}
+
+priv fn ptr_hl_views(lane:Lane,owner:u64,check:Player -> ()) {
+    let viewer=1-owner
+    let projected=ptr_rebuild(lane,viewer,0)
+    check(projected.state.players[1])
+    let from_owner=ptr_rebuild(lane,owner,7)
+    check(ptr_hl_sample(from_owner.state,1).players[0])
+    let w=ptr_hl_sample(lane.state,viewer)
+    check(w.players[owner])
+    check(ptr_hl_sample(w,viewer).players[owner])
+}
+
+test "hand_listeners::returning_no_life_then_activating_evidence_preserves_the_seven_damage_storm" {
+    let e=ptr_live("{\"first\":0,\"turn\":21,\"me\":{\"class_id\":1,\"hp\":7,\"turns_started\":11,\"pp\":10,\"max_pp\":10,\"super_evo\":2,\"deck\":[10001110,10001110],\"board\":[{\"kind\":\"unit\",\"card\":10012120,\"atk\":4,\"hp\":6}]},\"opp\":{\"class_id\":2,\"turns_started\":10,\"max_pp\":10,\"deck_count\":10,\"board\":[{\"kind\":\"amulet\",\"card\":90001210},{\"kind\":\"unit\",\"card\":11024110,\"atk\":5,\"hp\":6}]}}")
+    assert e.state.step(106) && e.state.step(45) && e.state.step(0) && e.state.step(40)
+    assert (e.state.players[1].shown[0]!=0)
+    let g1=e.state.clone()
+    let g2=ptr_hl_sample(e.state,0)
+    ptr_card_stats(g1.players[1],0,11024110,7,5,9)
+    assert g1.step(1) && g1.step(10) && g1.winner==1
+    ptr_card_stats(g2.players[1],0,11024110,7,5,9)
+    assert g2.step(1) && g2.step(10) && g2.winner==1
+    ptr_hl_views(e,1) { p => ptr_card_stats(p,0,11024110,7,5,9) }
+}
+
+test "hand_listeners::a_board_health_threshold_is_public_for_a_known_dragon_follower" {
+    for hp in 3..5 {
+        let b=if hp==3 { "[{\"kind\":\"unit\",\"card\":10343110,\"atk\":5,\"hp\":3,\"max_hp\":7}]" }
+            else { "[{\"kind\":\"unit\",\"card\":10343110,\"atk\":5,\"hp\":4,\"max_hp\":7}]" }
+        let e=ptr_known_lane([10041110,10001110],b)
+        e.state.players[0].class_id=4
+        assert e.state.step(0)
+        let exp:u64=2+bit_if(hp<=3,1)
+        ptr_card_stats(e.state.players[0],0,10041110,exp,exp,2)
+        ptr_card_stats(e.state.players[0],1,10001110,2,2,2)
+        ptr_hl_views(e,0) { p =>
+            ptr_card_stats(p,0,10041110,exp,exp,2)
+            ptr_card_stats(p,1,10001110,2,2,2)
+        }
+    }
+}
+
+test "hand_listeners::all_four_evidence_swaps_and_two_amulet_discounts_survive_public_reconstruction" {
+    let e=ptr_known_lane([11021110,11022110,11023110,11024110,10462210,11032110],"[{\"kind\":\"amulet\",\"card\":90001210}]")
+    assert e.state.step(40)
+    let p0=e.state.players[0]
+    ptr_card_stats(p0,0,11021110,2,2,p0.hand[0]&127)
+    ptr_card_stats(p0,1,11022110,5,1,p0.hand[1]&127)
+    ptr_card_stats(p0,2,11023110,2,5,p0.hand[2]&127)
+    ptr_card_stats(p0,3,11024110,7,5,p0.hand[3]&127)
+    assert (p0.hand[4]&127)==3 && (p0.hand[5]&127)==3
+    ptr_hl_views(e,0) { p =>
+        ptr_card_stats(p,0,11021110,2,2,p.hand[0]&127)
+        ptr_card_stats(p,1,11022110,5,1,p.hand[1]&127)
+        ptr_card_stats(p,2,11023110,2,5,p.hand[2]&127)
+        ptr_card_stats(p,3,11024110,7,5,p.hand[3]&127)
+        assert (p.hand[4]&127)==3 && (p.hand[5]&127)==3
+    }
+}
+
+test "hand_listeners::a_hidden_hand_target_does_not_leak_through_a_later_public_swap" {
+    let base=ptr_known_lane([11024110,11022110],"[{\"kind\":\"unit\",\"card\":10853110,\"atk\":3,\"hp\":3},{\"kind\":\"amulet\",\"card\":90001210}]")
+    let a=base.clone()
+    let b=base
+    assert a.state.step(40) && a.state.step(45) && a.state.step(41)
+    assert b.state.step(40) && b.state.step(46) && b.state.step(41)
+    ptr_hl_views(a,0) { p =>
+        ptr_card_stats(p,0,11024110,7,5,9)
+        assert ((p.hand[1]>>14)&127)==5 && ((p.hand[1]>>7)&127)==1
+    }
+    ptr_hl_views(b,0) { p =>
+        ptr_card_stats(p,0,11024110,7,5,9)
+        assert ((p.hand[1]>>14)&127)==5 && ((p.hand[1]>>7)&127)==1
+    }
+    assert ((a.state.players[0].hand[0]>>7)&127)==8
+    assert ((b.state.players[0].hand[0]>>7)&127)==5
+    assert ptr_view_wire(a,1,0)==ptr_view_wire(b,1,0)
+    assert public_key(a.state,1)==public_key(b.state,1)
+}
+
+test "hand_listeners::two_public_boost_listeners_only_publish_the_automatic_spellboost" {
+    let a=ptr_known_lane([10131310,10131110,10434110],"[]")
+    let b=a.clone()
+    assert a.state.step(1) && a.state.step(45)
+    assert b.state.step(1) && b.state.step(46)
+    assert a.state.players[0].spells[0]==2 && b.state.players[0].spells[1]==2
+    ptr_hl_views(a,0) { p =>
+        ptr_card_stats(p,0,10131110,2,2,5)
+        ptr_card_stats(p,1,10434110,1,2,3)
+        assert p.spells[0]==1 && p.spells[1]==1
+    }
+    ptr_hl_views(b,0) { p =>
+        ptr_card_stats(p,0,10131110,2,2,5)
+        ptr_card_stats(p,1,10434110,1,2,3)
+        assert p.spells[0]==1 && p.spells[1]==1
+    }
+    assert ((a.state.players[0].hand[0]>>14)&127)==3
+    assert ((b.state.players[0].hand[0]>>14)&127)==2
+    assert public_key(a.state,1)==public_key(b.state,1)
+}
+
+test "hand_listeners::cost_listeners_keep_duration_and_turn_end_thresholds" {
+    let e=ptr_known_lane([10441120,10241110,10212120,10721110,10862120,90014320,10954120],"[{\"kind\":\"unit\",\"card\":10721110,\"atk\":2,\"hp\":2}]")
+    e.state.players[0].hp=12
+    assert e.state.step(106)
+    let after:[u64;7]=[0,7,1,1,3,6,8]
+    for i in 0..7 { assert (e.state.players[0].hand[i]&127)==after[i] }
+    ptr_hl_views(e,0) { p => for i in 0..7 { assert (p.hand[i]&127)==after[i] } }
+    assert e.state.step(0)
+    let exp:[u64;7]=[2,7,1,1,3,5,7]
+    for i in 0..7 { assert (e.state.players[0].hand[i]&127)==exp[i] }
+    ptr_hl_views(e,0) { p => for i in 0..7 { assert (p.hand[i]&127)==exp[i] } }
+}
+
+test "hand_listeners::summons_departures_and_evolution_have_distinct_discount_scopes" {
+    let e=ptr_known_lane([10631110,10704110,10012310,10634120,10673310,10612310,10113130,10914120,10913310],"[]")
+    assert e.state.step(1) && e.state.step(1) && e.state.step(40) && e.state.step(1) && e.state.step(45)
+    let after:[u64;6]=[9,2,4,7,6,4]
+    for i in 0..6 { assert (e.state.players[0].hand[i]&127)==after[i] }
+    ptr_hl_views(e,0) { p => for i in 0..6 { assert (p.hand[i]&127)==after[i] } }
+    assert e.state.step(0)
+    let exp:[u64;6]=[9,3,4,7,9,3]
+    for i in 0..6 { assert (e.state.players[0].hand[i]&127)==exp[i] }
+    ptr_hl_views(e,0) { p => for i in 0..6 { assert (p.hand[i]&127)==exp[i] } }
+}
+
+test "hand_listeners::public_earth_rite_preserves_one_discount_per_activation_not_per_sigil" {
+    for n in 0..3 {
+        let e=ptr_known_lane([10732310,10732310,10731310,10733310],"[{\"kind\":\"amulet\",\"card\":90031210,\"stack\":4}]")
+        for i in 0..2 {
+            assert e.state.step(1)
+            assert e.state.step(45+bit_if(i<n,1))
+        }
+        assert e.state.step(0)
+        assert (e.state.players[0].hand[0]&127)==4-n && (e.state.players[0].hand[1]&127)==4-n
+        ptr_hl_views(e,0) { p =>
+            assert (p.hand[0]&127)==4-n && (p.hand[1]&127)==4-n
+        }
+    }
+}
+
+// =========================================================================
+// 3. Portable replay_integrity tests (5 tests)
+// =========================================================================
+
+priv fn ptr_replay_scene() ->Lane {
+    ptr_live("{\"first\":0,\"turn\":15,\"me\":{\"class_id\":1,\"turns_started\":8,\"max_pp\":8,\"pp\":8,\"deck\":[10904110,10001110],\"hand\":[10001110],\"board\":[{\"kind\":\"unit\",\"card\":11021120,\"atk\":2,\"hp\":2}]},\"opp\":{\"class_id\":1,\"turns_started\":7,\"deck_count\":8,\"played\":[10001110]}}")
+}
+
+test "replay_integrity::observational_evidence_is_part_of_the_environment_replay_check" {
+    let a=ptr_replay_scene()
+    let base_k=state_key(a.state)
+    let v1=a.clone()
+    assert record_tutor(mut v1.state.players[1].history,Tutor {source:1,spec:DeclaredFilter {lower:3}})
+    let v2=a.clone()
+    public_banish(mut v2.state.players[0].history,10001110,3)
+    let v3=a.clone()
+    v3.state.players[1].history.events[0]=(v3.state.players[1].history.events[0]&0x00ffffff)|(1<<24)
+    assert public_key(a.state,0)!=public_key(v1.state,0)
+    assert state_key(a.state)==state_key(v1.state)
+    let o0=port_observation(a.state,0)
+    let o1=port_observation(v1.state,0)
+    let o2=port_observation(v2.state,0)
+    let o3=port_observation(v3.state,0)
+    assert !std.slice.eq(o0,o1) && !std.slice.eq(o0,o2) && !std.slice.eq(o0,o3)
+    let clone=a.clone()
+    let _=clone.state.mask()
+    clone.state.tape.enabled=1
+    assert state_key(clone.state)==base_k
+}
+
+test "replay_integrity::only_the_current_form_counts_prior_fusion_costs" {
+    let g=ptr_replay_scene().state
+    let mat=Material {token:book_index(90071220).to_u16(),entity:57,seat:0,parent:book_index(90071210).to_u16()}
+    let idx:u16=(g.materials.size+1).to_u16()
+    g.materials.rows[g.materials.size]=mat
+    g.materials.size+=1
+    g.players[0].held[0].fusion=idx
+    let old=state_key(g)
+    g.materials.rows[idx.to_u64()-1].parent=book_index(90072110).to_u16()
+    assert old!=state_key(g)
+}
+
+test "replay_integrity::visible_history_is_not_just_a_cost_list" {
+    let a=ptr_replay_scene().state
+    let b=a.clone()
+    let c_id:u64=10011120
+    assert (definition(c_id).packed&127)==(definition(10001110).packed&127)
+    b.players[1].history.events[0]=(book_index(c_id).to_u32())|(1<<16)|(b.players[1].history.events[0]&0xff000000)
+    let va=port_legacy(a,0)
+    let vb=port_legacy(b,0)
+    assert !std.slice.eq(va,vb)
+    let v4a=port_observation(a,0)
+    let v4b=port_observation(b,0)
+    assert !std.slice.eq(v4a,v4b)
+}
+
+test "replay_integrity::separate_public_evidence_for_private_world_sampling" {
+    let a=ptr_replay_scene().state
+    let v1=a.clone()
+    v1.players[1].history.initial=31
+    let v2=a.clone()
+    v2.players[1].history.discounts[0]=1
+    v2.players[1].history.ndiscounts=1
+    let v3=a.clone()
+    v3.players[0].uncertain_lo=0
+    v3.players[0].uncertain_hi=1
+    let v4=a.clone()
+    v4.players[0].history.fusion_links=1
+    let empty_decks:[u64;80]=[0;80]
+    assert ptr_view_wire(ptr_lane_with_decks(a,empty_decks),0,0)!=ptr_view_wire(ptr_lane_with_decks(v1,empty_decks),0,0)
+    assert ptr_view_wire(ptr_lane_with_decks(a,empty_decks),0,0)!=ptr_view_wire(ptr_lane_with_decks(v2,empty_decks),0,0)
+    assert public_key(a,1)!=public_key(v3,1)
+    assert public_key(a,1)!=public_key(v4,1)
+}

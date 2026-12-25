@@ -1,0 +1,1548 @@
+namespace swb
+
+// Ported faithful reference tests from source/swb-core/tests/public_deck.rs.
+// All 34 public_deck::* tests.
+// All file-local helpers and constants use the `ppd_` / `PPD_` prefix.
+
+priv const PPD_MAMMOTH: u64 = 10002120
+priv const PPD_ABYSS: u64 = 10104120
+priv const PPD_PHOENIX: u64 = 10244120
+priv const PPD_TABLET: u64 = 10303210
+priv const PPD_GUILD: u64 = 10002210
+priv const PPD_END_TURN: u64 = 0
+priv const PPD_PLAY: u64 = 1
+priv const PPD_EVOLVE: u64 = 40
+priv const PPD_CHOICE: u64 = 45
+priv const PPD_SUPER_EVOLVE: u64 = 106
+
+priv const PPD_APOCALYPSE: [u64; 10] = [
+    90004110, 90004110, 90004110,
+    90004120, 90004120, 90004120,
+    90004130, 90004130, 90004130,
+    90004310,
+]
+
+priv struct PpdBelief {
+    words: Vec<u64> = []
+    floats: Vec<f64> = []
+}
+
+priv fn ppd_empty_lane() -> Lane {
+    Lane { state: Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }, decks: [0; 80], seed: 0 }
+}
+
+priv fn ppd_bundle() -> Bundle needs { std.sys.Fs, std.sys.Env } {
+    let dir = std.os.env("SWB_TEST_DATA") ?? "../swb-core/data"
+    let text = std.sys.Fs.read_text("$dir/bundle.json") ?? ""
+    let .Ok(b) = try std.json.decode<Bundle>(text) else {
+        assert false
+        return Bundle { format: "", cards: [] }
+    }
+    b
+}
+
+priv fn ppd_rotation(c: Printing) -> bool {
+    c.is_collectible && (c.card_set_id == 10000 || (c.card_set_id >= 10005 && c.card_set_id <= 10010))
+}
+
+priv fn ppd_is_rotation_id(b: Bundle, cid: u64) -> bool {
+    let tok = book_index(cid)
+    if tok != 0 && tok - 1 < b.cards.len() && b.cards[tok - 1].card_id == cid {
+        return ppd_rotation(b.cards[tok - 1])
+    }
+    for c in b.cards {
+        if c.card_id == cid { return ppd_rotation(c) }
+    }
+    false
+}
+
+priv fn ppd_validate_deck(ids: [u64], cls: u64) -> bool {
+    let .Some(c) = compiled_catalog() else {
+        assert false
+        return false
+    }
+    c.validate(ids, cls) is .Some(_)
+}
+
+priv fn ppd_initial(l: Lane, owner: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..40 {
+        let id = l.decks[40 * owner + i] >> 32
+        if id != 0 { out.push(id) }
+    }
+    out
+}
+
+priv fn ppd_pool_belief(cls: u64, cards: [u64]) -> PpdBelief {
+    let words: Vec<u64> = [BELIEF_POOL]
+    if cards.is_empty() {
+        words.push(0)
+    } else {
+        words.push(1)
+        words.push(cls)
+        words.push(cards.len())
+        for c in cards { words.push(c) }
+    }
+    PpdBelief { words, floats: [] }
+}
+
+priv fn ppd_empty_pool_belief() -> PpdBelief {
+    PpdBelief { words: [BELIEF_POOL, 0], floats: [] }
+}
+
+priv fn ppd_arch_one_belief(cls: u64, entry_ids: [u64], allowed_ids: [u64], alpha: f64) -> PpdBelief {
+    let words: Vec<u64> = [BELIEF_ARCH, 1, cls, 1, allowed_ids.len()]
+    for a in allowed_ids { words.push(a) }
+    words.push(entry_ids.len())
+    words.push(0)
+    for c in entry_ids { words.push(c) }
+    let floats: Vec<f64> = [alpha, 0.0]
+    PpdBelief { words, floats }
+}
+
+priv fn ppd_view_json(l: Lane, viewer: u64, seed: u64) -> str {
+    let spec = project_live(l, viewer, seed)
+    let out = ""
+    emit_LiveSpec(spec, mut out)
+    out
+}
+
+priv fn ppd_side_json(r: LiveSide) -> str {
+    let out = ""
+    emit_LiveSide(r, mut out)
+    out
+}
+
+priv fn ppd_reload(l: Lane, viewer: u64, seed: u64) -> Lane {
+    let raw = ppd_view_json(l, viewer, seed)
+    let .Some(rebuilt) = decode_live(raw, false) else {
+        assert false
+        return l
+    }
+    rebuilt
+}
+
+priv fn ppd_determinize(l: Lane, viewer: u64, b: PpdBelief, seed: u64) -> Lane {
+    let input = [l.clone()]
+    let output = [ppd_empty_lane()]
+    assert sample_lane(input, viewer, b.words, b.floats, seed, 0, mut output) == 1
+    output[0].clone()
+}
+
+priv fn ppd_append_hand(mut g: Battle, seat: u64, cid: u64, origin: u8, shown: bool) -> u32 {
+    let idx = g.players[seat].cards
+    assert idx < 9
+    g.entities += 1
+    let eid = g.entities.to_u32()
+    g.players[seat].hand[idx] = definition(cid).packed
+    g.players[seat].held[idx] = CardState { entity: eid, origin }
+    g.players[seat].shown[idx] = bit8(shown)
+    g.players[seat].created[idx] = bit8(origin != 0 && origin != 8)
+    g.players[seat].spells[idx] = 0
+    g.players[seat].boosts[idx] = 0
+    g.players[seat].cards += 1
+    if hand_listener(cid) { g.players[seat].hand_watch += 1 }
+    eid
+}
+
+priv fn ppd_set_deck_list(mut l: Lane, owner: u64, ids: [u64]) {
+    assert ids.len() == 40
+    for i in 0..40 { l.decks[40 * owner + i] = definition(ids[i]).packed }
+}
+
+priv fn ppd_position(pi: u64, cls: u64, hand: [u64], deck: [u64]) -> Lane {
+    let cards: [u64; 80] = [0; 80]
+    let filler = definition(10001110).packed
+    for i in 0..80 { cards[i] = filler }
+    let l = fixed_first(SeedTable.new(), cards, 263, cls, cls, pi)
+    assert advance(mut l, 45)
+    assert advance(mut l, 45)
+    assert l.state.phase == 2 && l.state.active() == pi
+    l.state.players[pi].maximum = 10
+    l.state.players[pi].mana = 10
+    l.state.players[pi].cards = 0
+    l.state.players[pi].hand_watch = 0
+    l.state.players[pi].hand = [0; 9]
+    l.state.players[pi].held = [CardState {}; 9]
+    l.state.players[pi].shown = [0; 9]
+    l.state.players[pi].created = [0; 9]
+    l.state.players[pi].spells = [0; 9]
+    l.state.players[pi].boosts = [0; 9]
+    l.state.players[pi].left = deck.len()
+    l.state.players[pi].deck_prices = [DeckPrice {}; 128]
+    l.state.players[pi].boosts_deck = [0; 128]
+    l.state.players[pi].temporary_deck = 0
+    for i in 0..deck.len() { deck_set(mut l.state, pi, i, definition(deck[i]).packed) }
+    build_bag(mut l.state, pi)
+    for cid in hand { let _ = ppd_append_hand(mut l.state, pi, cid, 0, false) }
+    l
+}
+
+priv fn ppd_one_list(pi: u64, cls: u64, first: [u64]) -> (Lane, PpdBelief, Vec<u64>) {
+    let ids: Vec<u64> = []
+    let names: [bool; 4096] = [false; 4096]
+    for id in first {
+        ids.push(id)
+        names[definition(id).name.to_u64()] = true
+    }
+    for tok in 1..BOOK.len() {
+        if ids.len() >= 40 { break }
+        let info = BOOK[tok]
+        if info.leader.to_u64() == cls && info.collectible != 0 && !names[info.name.to_u64()] {
+            names[info.name.to_u64()] = true
+            ids.push(info.packed >> 32)
+        }
+    }
+    assert ids.len() == 40
+    assert ppd_validate_deck(ids, cls)
+    let e = ppd_position(pi, cls, ids[0..1], ids[1..])
+    ppd_set_deck_list(mut e, pi, ids)
+    let prior = ppd_arch_one_belief(cls, ids, [], 0.05)
+    let expected = ids.clone()
+    expected.sort()
+    (e, prior, expected)
+}
+
+priv fn ppd_rotation_spells(b: Bundle) -> (PpdBelief, Vec<u64>) {
+    let eligible: Vec<u64> = []
+    for c in b.cards {
+        if ppd_rotation(c) && (c.class_id == 0 || c.class_id == 3) {
+            eligible.push(c.card_id)
+        }
+    }
+    let ids: Vec<u64> = [PPD_GUILD]
+    for cid in eligible {
+        if ids.len() >= 40 { break }
+        if definition(cid).category != CARD_FOLLOWER && cid != PPD_GUILD {
+            for _ in 0..3 {
+                if ids.len() < 40 { ids.push(cid) }
+            }
+        }
+    }
+    assert ids.len() == 40
+    assert ppd_validate_deck(ids, 3)
+    let prior = ppd_arch_one_belief(3, ids, eligible, 0.05)
+    (prior, ids)
+}
+
+priv fn ppd_hand_deck_sig(g: Battle, owner: u64) -> Vec<u64> {
+    let p: view Player = g.players[owner]
+    let sig: Vec<u64> = [p.cards, p.left]
+    for i in 0..p.cards {
+        let w = p.hand[i]
+        sig.push(w >> 32)
+        sig.push(w & 127)
+    }
+    for j in 0..p.left {
+        let w = deck_at(g, owner, j)
+        sig.push(w >> 32)
+        sig.push(w & 127)
+        sig.push((w >> 14) & 127)
+    }
+    sig
+}
+
+priv fn ppd_both_worlds(e: Lane, pi: u64, b: PpdBelief, seed: u64) -> [Lane; 2] {
+    let other = ppd_reload(e, 1 - pi, 9)
+    let w0 = ppd_determinize(e, 1 - pi, b, seed)
+    assert public_key(e.state, 1 - pi) == public_key(w0.state, 1 - pi)
+    let w1 = ppd_determinize(other, 0, b, seed)
+    assert public_key(other.state, 0) == public_key(w1.state, 0)
+    assert ppd_hand_deck_sig(w0.state, pi) == ppd_hand_deck_sig(w1.state, 1)
+    [w0, w1]
+}
+
+priv fn ppd_revealed_count(g: Battle, owner: u64, cid: u64) -> u64 {
+    let h: view History = g.players[owner].history
+    let tok = book_index(cid).to_u16()
+    let count: u64 = 0
+    for i in 0..h.reveals.to_u64() {
+        if h.revealed[i] == tok { count += 1 }
+    }
+    count
+}
+
+priv fn ppd_assert_unique(g: Battle, seat: u64) {
+    let p: view Player = g.players[seat]
+    let seen: [bool; 4096] = [false; 4096]
+    for j in 0..p.left {
+        let nm = definition(deck_at(g, seat, j) >> 32).name.to_u64()
+        assert !seen[nm]
+        seen[nm] = true
+    }
+}
+
+priv fn ppd_deck_swap(mut g: Battle, seat: u64, a: u64, b: u64) {
+    let wa = deck_at(g, seat, a)
+    let wb = deck_at(g, seat, b)
+    deck_set(mut g, seat, a, wb)
+    deck_set(mut g, seat, b, wa)
+    let pa = g.players[seat].deck_prices[a]
+    g.players[seat].deck_prices[a] = g.players[seat].deck_prices[b]
+    g.players[seat].deck_prices[b] = pa
+    let ba = g.players[seat].boosts_deck[a]
+    g.players[seat].boosts_deck[a] = g.players[seat].boosts_deck[b]
+    g.players[seat].boosts_deck[b] = ba
+    build_bag(mut g, seat)
+}
+
+priv fn ppd_copy_leftmost(mut g: Battle, seat: u64) {
+    let ep = entrypoint(10502110, TR_EVOLVE)
+    assert ep != 0
+    let pc = ep + 1
+    assert PROGRAM[pc].kind == OP_COPY_LEFTMOST_HAND_TO_HAND && PROGRAM[pc].more == 0
+    submit(mut g, Frame { id: 10502110, seat: byte(seat), trigger: TR_EVOLVE, pc: pc.to_u16() })
+    drive(mut g)
+}
+
+priv fn ppd_banished_ids(p: Player) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = std.num.min(p.history.banished, 16)
+    for i in 0..n {
+        let tok = p.history.exile[(p.history.banished - n + i) & 15].to_u64()
+        if tok != 0 && tok < BOOK.len() { out.push(BOOK[tok].packed >> 32) }
+    }
+    out.sort()
+    out
+}
+
+priv fn ppd_vec_eq_u64(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn ppd_no_duplicates_play(pi: u64, cid: u64, targets: u64, duplicate: bool) -> Lane {
+    let deck: Vec<u64> = [10001110, 10001120, 10071130, PPD_GUILD, 10171320, PPD_MAMMOTH, 10473310]
+    if duplicate { deck[1] = deck[0] }
+    let hand: Vec<u64> = if cid == 10972310 { [cid, 10001120] } else { [cid] }
+    let e = ppd_position(pi, 7, hand, deck)
+    e.state.players[pi].hp = 10
+    for _ in 0..targets {
+        assert summon_via(mut e.state, 1 - pi, definition(10001110).packed, 0, false, 2) != 0
+    }
+    drive(mut e.state)
+    assert e.state.step(PPD_PLAY)
+    if e.state.request.count > 0 { assert e.state.step(PPD_CHOICE) }
+    assert e.state.request.count == 0
+    e
+}
+
+priv fn ppd_transform_hand(mut g: Battle, seat: u64, slot: u64, replacement: u64) {
+    let obj = hand_ref(g.players[seat], seat, slot)
+    let op = Instruction { kind: OP_TRANSFORM, target: T_OWN_HAND, card: book_index(replacement).to_u16() }
+    execute_effect(mut g, Frame { seat: byte(seat) }, op, obj)
+    drive(mut g)
+}
+
+// =========================================================================
+// Tests (all 34 public_deck::* cases from public_deck.rs)
+// =========================================================================
+
+test "public_deck::evidence_fallback_for_a_missing_follower_stays_in_format" {
+    let b = provide { std.sys.Host } { ppd_bundle() }
+    let pair = ppd_rotation_spells(b)
+    let belief = pair.0
+    let ids = pair.1
+    ids[1] = PPD_MAMMOTH
+    let outside: u64 = 0
+    let candidates: Set<u64> = Set.new()
+    for owner in 0..2 {
+        let e = ppd_position(owner, 3, ids[0..1], ids[1..])
+        assert ppd_validate_deck(ids, 3)
+        ppd_set_deck_list(mut e, owner, ids)
+        assert e.state.step(PPD_PLAY)
+        assert (e.state.players[owner].hand[0] >> 32) == PPD_MAMMOTH
+        for seed in 0..128 {
+            let w = ppd_determinize(e, 1 - owner, belief, seed)
+            let drawn = w.state.players[owner].hand[0] >> 32
+            assert definition(drawn).category == CARD_FOLLOWER
+            let _ = candidates.insert(drawn)
+            if !ppd_is_rotation_id(b, drawn) { outside += 1 }
+            assert ppd_validate_deck(ppd_initial(w, owner), 3)
+        }
+    }
+    assert candidates.len() > 1
+    assert outside == 0
+}
+
+test "public_deck::losing_the_slot_of_a_discounted_copy_does_not_create_an_extra_original" {
+    for pi in 0..2 {
+        for boost_i in 0..2 {
+            let boost = boost_i == 1
+            let res = ppd_one_list(pi, 1, [10802310, 10001120])
+            let e = res.0
+            let prior = res.1
+            let expected = res.2
+            let end = e.state.players[pi].left - 1
+            ppd_deck_swap(mut e.state, pi, 0, end)
+            draw_many(mut e.state, pi, 1)
+            drive(mut e.state)
+            e.state.players[1 - pi].cards = 0
+            e.state.players[1 - pi].hand_watch = 0
+            let _ = ppd_append_hand(mut e.state, 1 - pi, 10001130, 0, false)
+            assert e.state.step(PPD_PLAY)
+            assert (e.state.players[pi].hand[0] >> 32) == 10001120
+            assert (e.state.players[pi].hand[1] >> 32) == 10001130
+            if boost {
+                queue_boost(mut e.state, pi, 1)
+                drive(mut e.state)
+            }
+            assert e.state.step(PPD_PLAY)
+            assert (e.state.players[pi].hand[0] & 127) == 3
+            let v = project_live(e, 1 - pi, 9)
+            assert v.opp.unplaced_copy_discounts.len() == 1 && v.opp.unplaced_copy_discounts[0] == 1
+            let rebuilt = ppd_reload(e, pi, 9)
+            let pair: [Lane; 2] = [e, rebuilt]
+            for idx in 0..2 {
+                let g = pair[idx].clone()
+                let owner: u64 = if idx == 0 { pi } else { 0 }
+                assert g.state.step(PPD_PLAY)
+                assert project_live(g, 1 - owner, 9).opp.unplaced_copy_discounts.is_empty()
+                assert g.state.players[owner].history.reveals == 2
+                assert ppd_revealed_count(g.state, owner, 10802310) == 1
+                assert ppd_revealed_count(g.state, owner, 10001120) == 1
+                for seed in 0..8 {
+                    let ws = ppd_both_worlds(g, owner, prior, seed)
+                    for k in 0..2 {
+                        let o: u64 = if k == 0 { owner } else { 1 }
+                        assert ppd_vec_eq_u64(ppd_initial(ws[k], o), expected)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::an_oversubscribed_legacy_history_is_order_independent" {
+    for pi in 0..2 {
+        let res = ppd_one_list(pi, 1, [10001110])
+        let g = res.0
+        let prior = res.1
+        let ids = res.2
+        let extra: u64 = 10001120
+        // Build two 41-entry oversubscribed revealed histories in different orders
+        // via LiveSpec (since Battle.History.revealed is fixed-size [u16; 40]).
+        let spec_a = project_live(g, 1 - pi, 9)
+        spec_a.opp.deck_count = 0
+        spec_a.opp.hand = []
+        spec_a.opp.hand_hidden = 0
+        spec_a.opp.known_hand = []
+        spec_a.opp.revealed = []
+        for id in ids { spec_a.opp.revealed.push(id.to_i64()) }
+        spec_a.opp.revealed.push(extra.to_i64())
+        let spec_b = spec_a.clone()
+        spec_b.opp.revealed = [extra.to_i64()]
+        for id in ids { spec_b.opp.revealed.push(id.to_i64()) }
+        let .Some(ga) = build_live(spec_a) else {
+            assert false
+            return
+        }
+        let .Some(gb) = build_live(spec_b) else {
+            assert false
+            return
+        }
+        let first: Vec<u64> = []
+        for seed in 0..8 {
+            let wa = ppd_both_worlds(ga, 1, prior, seed)
+            let wb = ppd_both_worlds(gb, 1, prior, seed)
+            for k in 0..2 {
+                let da = ppd_initial(wa[k], 1)
+                let db = ppd_initial(wb[k], 1)
+                assert ppd_validate_deck(da, 1)
+                assert ppd_validate_deck(db, 1)
+                if first.is_empty() { first = da.clone() }
+                assert ppd_vec_eq_u64(da, first)
+                assert ppd_vec_eq_u64(db, first)
+            }
+        }
+    }
+}
+
+test "public_deck::revealing_one_card_of_three_pairs_does_not_break_the_other_pairs" {
+    for pi in 0..2 {
+        let first: u64 = 10001120
+        let res = ppd_one_list(pi, 3, [first])
+        let e = res.0
+        let prior = res.1
+        let expected = res.2
+        for _ in 0..2 {
+            draw_many(mut e.state, pi, 1)
+            drive(mut e.state)
+        }
+        ppd_copy_leftmost(mut e.state, pi)
+        assert e.state.players[pi].cards == 6
+        let control = ""
+        let slots: [u64; 2] = [0, 3]
+        for i in slots {
+            let branch = e.clone()
+            assert branch.state.step(PPD_PLAY + i)
+            let obs = ppd_view_json(branch, 1 - pi, 9)
+            if control.is_empty() { control = obs.clone() }
+            assert obs == control
+            for played in 1..=2 {
+                if played == 2 {
+                    let j: u64 = 9
+                    for h in 0..branch.state.players[pi].cards {
+                        if (branch.state.players[pi].hand[h] >> 32) == first {
+                            j = h
+                            break
+                        }
+                    }
+                    assert j < 9
+                    assert branch.state.step(PPD_PLAY + j)
+                }
+                assert ppd_revealed_count(branch.state, pi, first) == 1
+                for seed in 0..16 {
+                    let ws = ppd_both_worlds(branch, pi, prior, seed)
+                    for k in 0..2 {
+                        let owner: u64 = if k == 0 { pi } else { 1 }
+                        let p: view Player = ws[k].state.players[owner]
+                        let first_cnt: u64 = 0
+                        let rest: Vec<u64> = []
+                        for h in 0..p.cards {
+                            let id = p.hand[h] >> 32
+                            if id == first { first_cnt += 1 }
+                            else { rest.push(id) }
+                        }
+                        assert first_cnt == 2 - played
+                        assert rest.len() == 4
+                        assert rest[0] == rest[2] && rest[1] == rest[3] && rest[0] != rest[1]
+                        let originals: Vec<u64> = [rest[0], rest[1], first]
+                        for d in 0..p.left { originals.push(deck_at(ws[k].state, owner, d) >> 32) }
+                        originals.sort()
+                        assert ppd_vec_eq_u64(originals, expected)
+                        assert ppd_vec_eq_u64(ppd_initial(ws[k], owner), expected)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::known_return_is_the_only_possible_other_class_tutor_hit" {
+    for pi in 0..2 {
+        let res = ppd_one_list(pi, 4, [10443310, 10001120])
+        let e = res.0
+        let prior = res.1
+        let expected = res.2
+        let top = e.state.players[pi].left - 1
+        ppd_deck_swap(mut e.state, pi, 0, top)
+        draw_many(mut e.state, pi, 1)
+        assert summon_via(mut e.state, 1 - pi, definition(90021120).packed, 0, true, 2) != 0
+        drive(mut e.state)
+        assert e.state.step(PPD_PLAY)
+        if e.state.request.count > 0 { assert e.state.step(PPD_CHOICE) }
+        assert (e.state.players[pi].shown[1]!=0) && (e.state.players[pi].hand[1] >> 32) == 90021120
+        let _ = ppd_append_hand(mut e.state, pi, 10021310, 2, true)
+        e.state.players[pi].mana = 10
+        assert e.state.step(PPD_PLAY + 2)
+        assert e.state.step(PPD_CHOICE + 1)
+        let beliefs: [PpdBelief; 2] = [prior, ppd_empty_pool_belief()]
+        for played_i in 0..2 {
+            if played_i == 1 { assert e.state.step(PPD_PLAY) }
+            let last_slot = e.state.players[pi].cards - 1
+            assert (e.state.players[pi].hand[last_slot] >> 32) == 90021120
+            assert e.state.players[pi].history.tutor_count == 1
+            for bi in 0..2 {
+                for seed in 0..16 {
+                    let ws = ppd_both_worlds(e, pi, beliefs[bi], seed)
+                    for k in 0..2 {
+                        let owner: u64 = if k == 0 { pi } else { 1 }
+                        let p: view Player = ws[k].state.players[owner]
+                        assert (p.hand[p.cards - 1] >> 32) == 90021120
+                        for d in 0..p.left {
+                            assert definition(deck_at(ws[k].state, owner, d) >> 32).leader != 2
+                        }
+                        let list = ppd_initial(ws[k], owner)
+                        assert ppd_validate_deck(list, 4)
+                        if bi == 0 { assert ppd_vec_eq_u64(list, expected) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::opening_list_survives_replacement_or_transformation" {
+    for pi in 0..2 {
+        for fi in 0..2 {
+            let first: Vec<u64> = if fi == 0 { [PPD_ABYSS] } else { [10741310, 10741310, 10741310] }
+            let res = ppd_one_list(pi, 4, first)
+            let e = res.0
+            let prior = res.1
+            let expected = res.2
+            assert e.state.step(PPD_PLAY)
+            for seed in 0..8 {
+                let ws = ppd_both_worlds(e, pi, prior, seed)
+                for k in 0..2 {
+                    let owner: u64 = if k == 0 { pi } else { 1 }
+                    assert ppd_vec_eq_u64(ppd_initial(ws[k], owner), expected)
+                    let p: view Player = ws[k].state.players[owner]
+                    if fi == 0 {
+                        assert p.left == 10
+                    } else {
+                        for d in 0..p.left {
+                            assert (deck_at(ws[k].state, owner, d) >> 32) != 10741310
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::insertion_and_replay_do_not_buy_more_copies_in_the_starting_list" {
+    let fool: u64 = 10534110
+    for pi in 0..2 {
+        let res = ppd_one_list(pi, 3, [fool])
+        let e = res.0
+        let prior = res.1
+        let expected = res.2
+        e.state.players[pi].turns = 8
+        assert e.state.step(PPD_PLAY)
+        assert e.state.step(PPD_SUPER_EVOLVE)
+        for played in 0..=2 {
+            if played > 0 {
+                let top = e.state.players[pi].left - 1
+                let idx: u64 = 999
+                for d in 0..e.state.players[pi].left {
+                    if (deck_at(e.state, pi, d) >> 32) == fool {
+                        idx = d
+                        break
+                    }
+                }
+                assert idx < 999
+                ppd_deck_swap(mut e.state, pi, top, idx)
+                draw_many(mut e.state, pi, 1)
+                drive(mut e.state)
+                assert e.state.step(PPD_PLAY)
+            }
+            assert ppd_revealed_count(e.state, pi, fool) == 1
+            for seed in 0..16 {
+                let ws = ppd_both_worlds(e, pi, prior, seed)
+                for k in 0..2 {
+                    let owner: u64 = if k == 0 { pi } else { 1 }
+                    let p: view Player = ws[k].state.players[owner]
+                    assert p.left == 49 - played
+                    let fools: u64 = 0
+                    for d in 0..p.left {
+                        if (deck_at(ws[k].state, owner, d) >> 32) == fool { fools += 1 }
+                    }
+                    assert fools == 10 - played
+                    assert ppd_vec_eq_u64(ppd_initial(ws[k], owner), expected)
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::full_hand_additions_are_not_draws_and_never_identify_the_burn" {
+    for pi in 0..2 {
+        let res = ppd_one_list(pi, 3, [10031110])
+        let e = res.0
+        let prior = res.1
+        let expected = res.2
+        for _ in 0..9 {
+            draw_many(mut e.state, pi, 1)
+            drive(mut e.state)
+        }
+        for _ in 0..2 {
+            grave_arrival(mut e.state, pi, 90021350, 9, true, 0)
+        }
+        drive(mut e.state)
+        let other = e.clone()
+        other.state.players[pi].history.cemetery[1].token = book_index(10032310).to_u16()
+        assert ppd_view_json(e, 1 - pi, 0) == ppd_view_json(other, 1 - pi, 0)
+        for seed in 0..8 {
+            let ws = ppd_both_worlds(e, pi, prior, seed)
+            for k in 0..2 {
+                let owner: u64 = if k == 0 { pi } else { 1 }
+                assert ppd_vec_eq_u64(ppd_initial(ws[k], owner), expected)
+                let p: view Player = ws[k].state.players[owner]
+                let ids: Vec<u64> = []
+                for h in 0..p.cards { ids.push(p.hand[h] >> 32) }
+                for d in 0..p.left { ids.push(deck_at(ws[k].state, owner, d) >> 32) }
+                for j in 0..std.num.min(p.history.gy, 256) {
+                    let item = p.history.cemetery[j]
+                    if (item.flags & 15) == 8 {
+                        ids.push(BOOK[item.token.to_u64()].packed >> 32)
+                    }
+                }
+                ids.sort()
+                assert ppd_vec_eq_u64(ids, expected)
+            }
+        }
+    }
+}
+
+test "public_deck::cutthroats_crest_proves_the_deck_after_its_own_filtered_draw_is_unique" {
+    for owner in 0..2 {
+        let e = ppd_position(owner, 7, [10974110], [10071130, 10071130, 10001110, PPD_GUILD, 10171320])
+        e.state.players[owner].turns = 9
+        assert set_scenario_order(mut e.state, e.state.first.to_i64(), e.state.active().to_i64(), 17)
+        assert e.state.step(PPD_PLAY)
+        assert e.state.step(PPD_EVOLVE)
+        assert e.state.players[owner].emblems == 1
+        assert (e.state.players[owner].hand[0] >> 32) == 10071130
+        ppd_assert_unique(e.state, owner)
+        let prior = ppd_pool_belief(7, [10071130, 10071130, PPD_GUILD, PPD_GUILD, 10171320])
+        for extra in 0..=2 {
+            if extra > 0 {
+                draw_many(mut e.state, owner, 1)
+                drive(mut e.state)
+            }
+            for seed in 0..16 {
+                let ws = ppd_both_worlds(e, owner, prior, seed)
+                for k in 0..2 {
+                    let pi: u64 = if k == 0 { owner } else { 1 }
+                    ppd_assert_unique(ws[k].state, pi)
+                    let p: view Player = ws[k].state.players[pi]
+                    let slots: Set<u16> = Set.new()
+                    let has_bane = false
+                    for h in 0..p.cards {
+                        let cid = p.hand[h] >> 32
+                        if cid == 10071130 { has_bane = true }
+                        if p.held[h].deck_step != 0 {
+                            let _ = slots.insert(definition(cid).name)
+                        }
+                    }
+                    for d in 0..p.left {
+                        let _ = slots.insert(definition(deck_at(ws[k].state, pi, d) >> 32).name)
+                    }
+                    assert slots.len() == 4
+                    assert has_bane
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::each_visible_singleton_payoff_constrains_the_remaining_deck" {
+    let cases: [(u64, u64); 6] = [
+        (10301310, 0), (10971110, 1), (10972110, 0),
+        (10972310, 0), (10973110, 0), (10973310, 2),
+    ]
+    for pi in 0..2 {
+        let prior = ppd_pool_belief(7, [10071130, PPD_GUILD, PPD_GUILD, PPD_GUILD, PPD_MAMMOTH, PPD_MAMMOTH])
+        for c in cases {
+            let cid = c.0
+            let n = c.1
+            let e = ppd_no_duplicates_play(pi, cid, n, false)
+            let p: view Player = e.state.players[pi]
+            if cid == 10301310 { assert p.cards == 3 }
+            else if cid == 10971110 || cid == 10973310 { assert e.state.players[1 - pi].count == 0 }
+            else if cid == 10972110 { assert p.hp == 14 }
+            else if cid == 10972310 { assert p.cards == 3 }
+            else if cid == 10973110 { assert (unit_keywords(p, 0) & 1) != 0 }
+            ppd_assert_unique(e.state, pi)
+            let has_proof = false
+            for ci in 0..p.history.nchanges.to_u64() {
+                let dc = p.history.changes[ci]
+                if dc.kind == OP_BANISH_DECK_DUPLICATES && dc.count == 0 { has_proof = true }
+            }
+            assert has_proof
+            for seed in 0..8 {
+                let ws = ppd_both_worlds(e, pi, prior, seed)
+                for k in 0..2 {
+                    ppd_assert_unique(ws[k].state, if k == 0 { pi } else { 1 })
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::an_unobservable_condition_is_not_a_public_deck_oracle" {
+    let cids: [u64; 6] = [10301310, 10971110, 10972110, 10972310, 10973110, 10973310]
+    for pi in 0..2 {
+        let a = ppd_no_duplicates_play(pi, 10971110, 0, false)
+        let b = ppd_no_duplicates_play(pi, 10971110, 0, true)
+        assert a.state.players[pi].history.nchanges == 0
+        assert ppd_side_json(project_live(a, 1 - pi, 1).opp) == ppd_side_json(project_live(b, 1 - pi, 1).opp)
+        assert public_key(a.state, 1 - pi) == public_key(b.state, 1 - pi)
+        for cid in cids {
+            let e = ppd_no_duplicates_play(pi, cid, 2, true)
+            assert e.state.players[pi].history.nchanges == 0
+        }
+    }
+}
+
+test "public_deck::a_later_insertion_can_create_a_new_pair" {
+    for pi in 0..2 {
+        let e = ppd_position(pi, 7, [10971110, 10711120, PPD_GUILD], [PPD_GUILD, 10001120])
+        e.state.players[pi].shown[2] = 1
+        assert summon_via(mut e.state, 1 - pi, definition(10001110).packed, 0, false, 2) != 0
+        drive(mut e.state)
+        for _ in 0..2 {
+            assert e.state.step(PPD_PLAY)
+            if e.state.request.count > 0 { assert e.state.step(PPD_CHOICE) }
+        }
+        assert e.state.players[pi].history.nchanges == 2
+        let prior = ppd_pool_belief(7, [PPD_GUILD, 10001120])
+        let want: [u64; 3] = [10001120, PPD_GUILD, PPD_GUILD]
+        let ed: Vec<u64> = []
+        for d in 0..e.state.players[pi].left { ed.push(deck_at(e.state, pi, d) >> 32) }
+        ed.sort()
+        assert ppd_vec_eq_u64(ed, want)
+        for seed in 0..16 {
+            let ws = ppd_both_worlds(e, pi, prior, seed)
+            for k in 0..2 {
+                let owner: u64 = if k == 0 { pi } else { 1 }
+                let deck: Vec<u64> = []
+                for d in 0..ws[k].state.players[owner].left { deck.push(deck_at(ws[k].state, owner, d) >> 32) }
+                deck.sort()
+                assert ppd_vec_eq_u64(deck, want)
+            }
+        }
+    }
+}
+
+test "public_deck::the_visible_next_draw_removes_its_name_from_the_proved_deck" {
+    for pi in 0..2 {
+        let e = ppd_position(pi, 7, [10972110], [PPD_GUILD, 10001110, PPD_MAMMOTH, 10171320])
+        e.state.players[pi].hp = 8
+        assert e.state.step(PPD_PLAY)
+        draw_many(mut e.state, pi, 1)
+        drive(mut e.state)
+        assert e.state.step(PPD_PLAY)
+        let prior = ppd_pool_belief(7, [10171320, 10171320, 10171320, PPD_GUILD])
+        for seed in 0..32 {
+            let ws = ppd_both_worlds(e, pi, prior, seed)
+            for k in 0..2 {
+                let owner: u64 = if k == 0 { pi } else { 1 }
+                ppd_assert_unique(ws[k].state, owner)
+                for d in 0..ws[k].state.players[owner].left {
+                    assert (deck_at(ws[k].state, owner, d) >> 32) != 10171320
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::a_public_missed_search_excludes_followers_from_the_deck_and_later_draws" {
+    for pi in 0..2 {
+        let e = ppd_position(pi, 7, [PPD_GUILD], [10171320, 10171320, 10473310])
+        assert e.state.step(PPD_PLAY)
+        assert e.state.players[pi].history.tutor_count == 0
+        let prior = ppd_pool_belief(7, [10001110, PPD_MAMMOTH, 10974110])
+        for next in 0..=1 {
+            if next > 0 {
+                draw_many(mut e.state, pi, 1)
+                drive(mut e.state)
+            }
+            for seed in 0..12 {
+                let ws = ppd_both_worlds(e, pi, prior, seed)
+                for k in 0..2 {
+                    let owner: u64 = if k == 0 { pi } else { 1 }
+                    let p: view Player = ws[k].state.players[owner]
+                    assert p.cards == next
+                    for d in 0..p.left {
+                        assert definition(deck_at(ws[k].state, owner, d) >> 32).category != CARD_FOLLOWER
+                    }
+                    for h in 0..p.cards {
+                        assert definition(p.hand[h] >> 32).category != CARD_FOLLOWER
+                    }
+                    assert p.history.banished == 0
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::a_partial_search_applies_only_to_the_remainder_not_the_first_draw" {
+    for pi in 0..2 {
+        for available in 0..=2 {
+            let deck: Vec<u64> = [10001110, PPD_MAMMOTH]
+            for _ in 0..available { deck.push(PPD_GUILD) }
+            let e = ppd_position(pi, 6, [10661310], deck)
+            assert e.state.step(PPD_PLAY)
+            let prior = ppd_pool_belief(6, [PPD_GUILD, PPD_GUILD, PPD_GUILD, PPD_GUILD, PPD_GUILD])
+            for seed in 0..12 {
+                let ws = ppd_both_worlds(e, pi, prior, seed)
+                for k in 0..2 {
+                    let owner: u64 = if k == 0 { pi } else { 1 }
+                    let p: view Player = ws[k].state.players[owner]
+                    assert p.cards == available
+                    for h in 0..p.cards {
+                        assert definition(p.hand[h] >> 32).category == CARD_AMULET
+                    }
+                    let any_amulet = false
+                    for d in 0..p.left {
+                        if definition(deck_at(ws[k].state, owner, d) >> 32).category == CARD_AMULET {
+                            any_amulet = true
+                        }
+                    }
+                    if available < 2 { assert !any_amulet } else { assert any_amulet }
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::a_later_draw_cannot_take_the_slot_of_the_last_amulet" {
+    for pi in 0..2 {
+        let e = ppd_position(pi, 6, [10661310], [10001110, PPD_MAMMOTH, PPD_GUILD])
+        assert e.state.step(PPD_PLAY)
+        draw_many(mut e.state, pi, 1)
+        drive(mut e.state)
+        let prior = ppd_pool_belief(6, [PPD_GUILD, PPD_MAMMOTH, 10001110])
+        for seed in 0..64 {
+            let ws = ppd_both_worlds(e, pi, prior, seed)
+            for k in 0..2 {
+                let owner: u64 = if k == 0 { pi } else { 1 }
+                let p: view Player = ws[k].state.players[owner]
+                assert definition(p.hand[0] >> 32).category == CARD_AMULET
+                assert definition(p.hand[1] >> 32).category != CARD_AMULET
+                assert definition(deck_at(ws[k].state, owner, 0) >> 32).category != CARD_AMULET
+            }
+        }
+    }
+}
+
+test "public_deck::a_missed_second_distinct_name_does_not_exclude_the_first_name" {
+    for pi in 0..2 {
+        let e = ppd_position(pi, 7, [], [10171320, 10171320, 10171320])
+        assert summon_via(mut e.state, pi, definition(10574120).packed, 0, false, 2) != 0
+        drive(mut e.state)
+        e.state.players[pi].turns = 10
+        assert e.state.step(PPD_SUPER_EVOLVE)
+        assert e.state.players[pi].cards == 1
+        let prior = ppd_pool_belief(7, [10171320, 10171320, 10171320])
+        for seed in 0..8 {
+            let ws = ppd_both_worlds(e, pi, prior, seed)
+            for k in 0..2 {
+                let owner: u64 = if k == 0 { pi } else { 1 }
+                for d in 0..ws[k].state.players[owner].left {
+                    assert (deck_at(ws[k].state, owner, d) >> 32) == 10171320
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::a_search_that_never_triggered_tells_the_opponent_nothing" {
+    for pi in 0..2 {
+        let e = ppd_position(pi, 4, [10241310], [10001110, 10001120])
+        e.state.players[pi].maximum = 6
+        e.state.players[pi].mana = 6
+        assert e.state.step(PPD_PLAY)
+        assert e.state.players[pi].history.nchanges == 0
+        assert e.state.players[pi].history.tutor_count == 0
+    }
+}
+
+test "public_deck::a_short_deck_summon_excludes_only_other_matching_names" {
+    let knight: u64 = 10361120
+    let other: u64 = 10863110
+    let fills: [u64; 3] = [0, 3, 4]
+    let eligs: [u64; 2] = [0, 2]
+    for pi in 0..2 {
+        for filled in fills {
+            for eligible in eligs {
+                let deck: Vec<u64> = [PPD_MAMMOTH, 10473310]
+                for _ in 0..eligible { deck.push(knight) }
+                let e = ppd_position(pi, 6, [10264110], deck)
+                for _ in 0..filled {
+                    assert summon_via(mut e.state, pi, definition(10001110).packed, 0, false, 2) != 0
+                }
+                drive(mut e.state)
+                assert e.state.step(PPD_PLAY)
+                let hits: u64 = if eligible > 0 && filled < 4 { 1 } else { 0 }
+                assert e.state.players[pi].count == filled + 1 + hits
+                let prior = ppd_pool_belief(6, [other, other, knight, knight])
+                let seen_other = false
+                let cap = std.num.min(4 - filled, 3)
+                for seed in 0..16 {
+                    let ws = ppd_both_worlds(e, pi, prior, seed)
+                    for k in 0..2 {
+                        let owner: u64 = if k == 0 { pi } else { 1 }
+                        let p: view Player = ws[k].state.players[owner]
+                        let matching: Vec<u64> = []
+                        for d in 0..p.left {
+                            let w = deck_at(ws[k].state, owner, d)
+                            let cid = w >> 32
+                            if definition(cid).category == CARD_FOLLOWER && (w & 127) <= 3 {
+                                matching.push(cid)
+                            }
+                        }
+                        if hits < cap {
+                            if hits == 0 {
+                                assert matching.is_empty()
+                            } else {
+                                assert !matching.is_empty()
+                                for c in matching { assert c == knight }
+                            }
+                        } else {
+                            assert p.history.nchanges == 0
+                            for c in matching {
+                                if c == other { seen_other = true }
+                            }
+                        }
+                    }
+                }
+                if hits == cap { assert seen_other }
+            }
+        }
+    }
+}
+
+test "public_deck::an_off_class_material_is_not_a_card_from_the_starting_list" {
+    let secrets: [u64; 2] = [10414120, 10914120]
+    for pi in 0..2 {
+        for secret in secrets {
+            let res = ppd_one_list(pi, 4, [10001110])
+            let e = res.0
+            let prior = res.1
+            e.state.players[pi].left = 38
+            build_bag(mut e.state, pi)
+            let _ = ppd_append_hand(mut e.state, pi, 10213310, 4, true)
+            let _ = ppd_append_hand(mut e.state, pi, secret, 4, false)
+            begin_fusion(mut e.state, pi, 1)
+            // Select material at slot 2, then confirm (option == 10).
+            let pick_opt: u64 = 99
+            for oi in 0..e.state.request.count {
+                if e.state.request.options[oi] == 2 {
+                    pick_opt = oi
+                    break
+                }
+            }
+            assert pick_opt < 99
+            assert e.state.step(PPD_CHOICE + pick_opt)
+            let confirm_opt: u64 = 99
+            for oi in 0..e.state.request.count {
+                if e.state.request.options[oi] == 10 {
+                    confirm_opt = oi
+                    break
+                }
+            }
+            assert confirm_opt < 99
+            assert e.state.step(PPD_CHOICE + confirm_opt)
+            let v = project_live(e, 1 - pi, 0)
+            assert !v.opp.fusions.is_empty() && v.opp.fusions[0].materials[0].card is .None
+            let sampled: Set<u64> = Set.new()
+            for seed in 0..16 {
+                let ws = ppd_both_worlds(e, pi, prior, seed)
+                for k in 0..2 {
+                    let owner: u64 = if k == 0 { pi } else { 1 }
+                    assert ppd_validate_deck(ppd_initial(ws[k], owner), 4)
+                    let mat = ws[k].state.materials.rows[0]
+                    assert BOOK[mat.token.to_u64()].leader == 1
+                }
+                let w = ppd_determinize(e, 1 - pi, prior, seed)
+                let mat_id = BOOK[w.state.materials.rows[0].token.to_u64()].packed >> 32
+                let _ = sampled.insert(mat_id)
+            }
+            assert sampled.len() > 1
+        }
+    }
+}
+
+test "public_deck::an_origin_impossible_in_the_format_cannot_fill_a_hidden_material_slot" {
+    let b = provide { std.sys.Host } { ppd_bundle() }
+    let subject: u64 = 11074110
+    let allowed: Vec<u64> = [subject]
+    let names: [bool; 4096] = [false; 4096]
+    names[definition(subject).name.to_u64()] = true
+    for c in b.cards {
+        if allowed.len() >= 40 { break }
+        if c.class_id == 7 && ppd_rotation(c) && definition(c.card_id).category == CARD_FOLLOWER {
+            let nm = definition(c.card_id).name.to_u64()
+            if !names[nm] {
+                names[nm] = true
+                allowed.push(c.card_id)
+            }
+        }
+    }
+    assert allowed.len() == 40
+    let allowed_set: Set<u64> = Set.new()
+    for id in allowed { let _ = allowed_set.insert(id) }
+    let prior = ppd_arch_one_belief(7, allowed, allowed, 0.05)
+    let raw = "{\"turn\":9,\"me\":{\"class_id\":3,\"deck\":[10001110,10001120]},\"opp\":{\"class_id\":7,\"initial_deck_size\":40,\"deck_count\":38,\"hand\":[11074110],\"revealed\":[11074110],\"fusions\":[{\"zone\":\"hand\",\"slot\":0,\"materials\":[{\"into_card\":11074110}]}]}}"
+    let .Some(e) = decode_live(raw, false) else {
+        assert false
+        return
+    }
+    for seed in 0..32 {
+        let w = ppd_determinize(e, 0, prior, seed)
+        let m = w.state.materials.rows[0]
+        assert BOOK[m.token.to_u64()].category == CARD_AMULET
+        let list = ppd_initial(w, 1)
+        assert ppd_validate_deck(list, 7)
+        for id in list { assert allowed_set.contains(id) }
+    }
+}
+
+test "public_deck::missing_invocation_requires_a_satisfied_public_condition_and_an_open_slot" {
+    let sandal: u64 = 10404110
+    let zellel: u64 = 10904110
+    let cids: [u64; 2] = [sandal, zellel]
+    let configs: [(bool, u64, bool); 5] = [
+        (false, 0, false),
+        (true, 5, false),
+        (true, 4, true),
+        (true, 4, false),
+        (true, 0, false),
+    ]
+    let zellel_plays: [u64; 8] = [10201110, 10001110, 10002110, 10001130, 10101310, 10404110, 10002120, 10504110]
+    for pi in 0..2 {
+        for cid in cids {
+            for cfg in configs {
+                let ready = cfg.0
+                let fill = cfg.1
+                let crest = cfg.2
+                if cid == zellel && crest { continue }
+                let e = ppd_position(pi, 6, [], [PPD_MAMMOTH, 10001110, 10001120])
+                e.state.players[pi].turns = 7
+                assert set_scenario_order(mut e.state, e.state.first.to_i64(), e.state.active().to_i64(), 15)
+                for _ in 0..fill {
+                    assert summon_via(mut e.state, pi, definition(10001110).packed, 0, false, 2) != 0
+                }
+                drive(mut e.state)
+                if crest {
+                    manage_emblem(mut e.state, Frame { seat: byte(pi), id: 11064110 },
+                        Instruction { kind: OP_GAIN_EMBLEM, emblem: 37 }, pi)
+                    drive(mut e.state)
+                }
+                if cid == sandal {
+                    e.state.players[pi].evolved_count = if ready { 6 } else { 5 }
+                    assert start_scenario_turn(mut e.state, pi)
+                } else {
+                    if ready {
+                        for pcid in zellel_plays {
+                            record_play(mut e.state.players[pi].history, definition(pcid).packed, 13)
+                        }
+                    }
+                    assert e.state.step(PPD_END_TURN)
+                }
+                let proof = ready && fill < 5 && !crest
+                let prior = ppd_pool_belief(6, [cid, cid, cid, cid])
+                for seed in 0..6 {
+                    let ws = ppd_both_worlds(e, pi, prior, seed)
+                    for k in 0..2 {
+                        let owner: u64 = if k == 0 { pi } else { 1 }
+                        let p: view Player = ws[k].state.players[owner]
+                        let possible = false
+                        for d in 0..p.left {
+                            if (deck_at(ws[k].state, owner, d) >> 32) == cid { possible = true }
+                        }
+                        for h in 0..p.cards {
+                            if (p.hand[h] >> 32) == cid { possible = true }
+                        }
+                        assert possible == !proof
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::replace_deck_is_public_even_after_a_face_down_draw" {
+    for pi in 0..2 {
+        let e = ppd_position(pi, 4, [PPD_ABYSS, PPD_MAMMOTH],
+            [PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH])
+        assert e.state.step(PPD_PLAY)
+        assert e.state.players[pi].left == 10
+        let prior = ppd_pool_belief(4, [PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH])
+        for t in 0..=2 {
+            if t > 0 {
+                draw_many(mut e.state, pi, 1)
+                drive(mut e.state)
+            }
+            for seed in 0..12 {
+                let ws = ppd_both_worlds(e, pi, prior, seed)
+                for k in 0..2 {
+                    let owner: u64 = if k == 0 { pi } else { 1 }
+                    let p: view Player = ws[k].state.players[owner]
+                    assert (p.hand[0] >> 32) == PPD_MAMMOTH
+                    let ids: Vec<u64> = []
+                    for d in 0..p.left { ids.push(deck_at(ws[k].state, owner, d) >> 32) }
+                    for h in 1..p.cards { ids.push(p.hand[h] >> 32) }
+                    ids.sort()
+                    assert ppd_vec_eq_u64(ids, PPD_APOCALYPSE)
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::phoenix_halves_deck_and_future_draws_but_not_existing_hand" {
+    for pi in 0..2 {
+        let e = ppd_position(pi, 4, [PPD_PHOENIX, PPD_MAMMOTH], [PPD_MAMMOTH, PPD_MAMMOTH])
+        assert e.state.step(PPD_PLAY)
+        draw_many(mut e.state, pi, 1)
+        drive(mut e.state)
+        let prior = ppd_pool_belief(4, [PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH])
+        assert (deck_at(e.state, pi, 0) & 127) == 4
+        assert e.state.players[pi].cards == 2
+        assert (e.state.players[pi].hand[0] & 127) == 7
+        assert (e.state.players[pi].hand[1] & 127) == 4
+        let ws = ppd_both_worlds(e, pi, prior, 74)
+        for k in 0..2 {
+            let owner: u64 = if k == 0 { pi } else { 1 }
+            let p: view Player = ws[k].state.players[owner]
+            assert (deck_at(ws[k].state, owner, 0) & 127) == 4
+            assert p.cards == 2
+            assert (p.hand[0] & 127) == 7 && (p.hand[1] & 127) == 4
+        }
+    }
+}
+
+test "public_deck::tablet_leaves_only_distinct_names_in_the_sampled_deck" {
+    for pi in 0..2 {
+        let e = ppd_position(pi, 4, [PPD_TABLET], [10001110, 10002120, 10001110, 10002120])
+        assert e.state.step(PPD_PLAY)
+        let prior = ppd_pool_belief(4, [10001110, 10001110, PPD_MAMMOTH, PPD_MAMMOTH])
+        for seed in 0..32 {
+            let ws = ppd_both_worlds(e, pi, prior, seed)
+            for k in 0..2 {
+                let owner: u64 = if k == 0 { pi } else { 1 }
+                assert ws[k].state.players[owner].left == 2
+                let n0 = definition(deck_at(ws[k].state, owner, 0) >> 32).name
+                let n1 = definition(deck_at(ws[k].state, owner, 1) >> 32).name
+                assert n0 != n1
+            }
+        }
+    }
+}
+
+test "public_deck::ten_generated_copies_are_not_limited_to_three_or_charged_for_prior_reductions" {
+    let want: Vec<u64> = []
+    for _ in 0..3 { want.push((PPD_MAMMOTH << 8) | 4) }
+    for _ in 0..10 { want.push((10534110 << 8) | 1) }
+    want.sort()
+    for pi in 0..2 {
+        let e = ppd_position(pi, 3, [10334120], [PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH])
+        e.state.players[pi].turns = 8
+        assert e.state.step(PPD_PLAY)
+        let obj = summon_via(mut e.state, pi, definition(10534110).packed, 0, false, 1)
+        assert obj != 0
+        drive(mut e.state)
+        let slot = locate(e.state, obj)
+        assert slot < 5
+        assert e.state.step(PPD_SUPER_EVOLVE + slot)
+        let got0: Vec<u64> = []
+        for d in 0..e.state.players[pi].left {
+            let w = deck_at(e.state, pi, d)
+            got0.push(((w >> 32) << 8) | (w & 127))
+        }
+        got0.sort()
+        assert ppd_vec_eq_u64(got0, want)
+        let prior = ppd_pool_belief(3, [PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH])
+        for seed in 0..8 {
+            let ws = ppd_both_worlds(e, pi, prior, seed)
+            for k in 0..2 {
+                let owner: u64 = if k == 0 { pi } else { 1 }
+                let got: Vec<u64> = []
+                for d in 0..ws[k].state.players[owner].left {
+                    let w = deck_at(ws[k].state, owner, d)
+                    got.push(((w >> 32) << 8) | (w & 127))
+                }
+                got.sort()
+                assert ppd_vec_eq_u64(got, want)
+            }
+        }
+    }
+}
+
+test "public_deck::face_down_graveyard_insertion_keeps_candidates_without_disclosing_the_pick" {
+    let c0: u64 = 10001110
+    let c1: u64 = 10101110
+    for pi in 0..2 {
+        let base = ppd_position(pi, 4, [10901310], [])
+        let cands: [u64; 2] = [c0, c1]
+        for cid in cands {
+            base.state.entities += 1
+            let u = summon(definition(cid).packed)
+            u.entity = base.state.entities.to_u32()
+            depart(mut base.state.players[pi], u, 2, base.state.turn)
+        }
+        let prior = ppd_pool_belief(4, [PPD_MAMMOTH])
+        let seen0 = false
+        let seen1 = false
+        let sim0 = false
+        let sim1 = false
+        let same = ""
+        for seed in 0..32 {
+            let e = base.clone()
+            e.state.random = SeedTable.new().seed(seed)
+            e.state.seeded = 1
+            assert e.state.step(PPD_PLAY)
+            assert e.state.players[pi].cards == 1
+            let picked = e.state.players[pi].hand[0] >> 32
+            if picked == c0 { seen0 = true }
+            else if picked == c1 { seen1 = true }
+            else { assert false }
+            let frame = ppd_view_json(e, 1 - pi, 0)
+            if same.is_empty() { same = frame.clone() }
+            assert frame == same
+            let ws = ppd_both_worlds(e, pi, prior, seed)
+            for k in 0..2 {
+                let owner: u64 = if k == 0 { pi } else { 1 }
+                let hid = ws[k].state.players[owner].hand[0] >> 32
+                assert hid == c0 || hid == c1
+            }
+            let w = ppd_determinize(e, 1 - pi, prior, seed)
+            let sid = w.state.players[pi].hand[0] >> 32
+            if sid == c0 { sim0 = true }
+            else if sid == c1 { sim1 = true }
+            else { assert false }
+        }
+        assert seen0 && seen1
+        assert sim0 && sim1
+    }
+}
+
+test "public_deck::anonymous_transform_cannot_move_into_a_later_draw" {
+    for pi in 0..2 {
+        for halved_i in 0..2 {
+            let halved = halved_i == 1
+            let e = ppd_position(pi, 4, [PPD_PHOENIX, PPD_MAMMOTH, PPD_MAMMOTH], [PPD_MAMMOTH])
+            if halved { assert e.state.step(PPD_PLAY) }
+            let before = e.state.players[pi].cards
+            let same = ""
+            for target in 0..before {
+                let branch = e.clone()
+                ppd_transform_hand(mut branch.state, pi, target, 90072130)
+                draw_many(mut branch.state, pi, 1)
+                drive(mut branch.state)
+                let obs = ppd_view_json(branch, 1 - pi, 9)
+                if same.is_empty() { same = obs.clone() }
+                assert obs == same
+                let prior = ppd_pool_belief(4, [PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH])
+                for seed in 0..16 {
+                    let ws = ppd_both_worlds(branch, pi, prior, seed)
+                    for k in 0..2 {
+                        let owner: u64 = if k == 0 { pi } else { 1 }
+                        let p: view Player = ws[k].state.players[owner]
+                        assert (p.hand[before] >> 32) == PPD_MAMMOTH
+                        assert (p.hand[before] & 127) == (if halved { 4 } else { 7 })
+                        let xformed: u64 = 0
+                        for h in 0..before {
+                            if (p.hand[h] >> 32) == 90072130 { xformed += 1 }
+                        }
+                        assert xformed == 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::public_use_consumes_the_one_judgment_in_the_replacement_deck" {
+    for pi in 0..2 {
+        let e = ppd_position(pi, 4, [PPD_ABYSS], [PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH])
+        assert e.state.step(PPD_PLAY)
+        let last: u64 = 999
+        for d in 0..e.state.players[pi].left {
+            if (deck_at(e.state, pi, d) >> 32) == 90004310 {
+                last = d
+                break
+            }
+        }
+        assert last < 999
+        ppd_deck_swap(mut e.state, pi, 9, last)
+        e.state.players[pi].mana = 10
+        for _ in 0..2 {
+            draw_many(mut e.state, pi, 1)
+            drive(mut e.state)
+        }
+        assert e.state.step(PPD_PLAY)
+        assert e.state.players[1 - pi].max_hp == 1
+        let prior = ppd_pool_belief(4, [PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH])
+        for seed in 0..12 {
+            let ws = ppd_both_worlds(e, pi, prior, seed)
+            for k in 0..2 {
+                let owner: u64 = if k == 0 { pi } else { 1 }
+                let p: view Player = ws[k].state.players[owner]
+                let ids: Vec<u64> = []
+                for d in 0..p.left { ids.push(deck_at(ws[k].state, owner, d) >> 32) }
+                for h in 0..p.cards { ids.push(p.hand[h] >> 32) }
+                ids.sort()
+                assert ppd_vec_eq_u64(ids, PPD_APOCALYPSE[0..9])
+            }
+        }
+    }
+}
+
+test "public_deck::deck_cost_changes_apply_to_current_cost_filters_but_not_base_cost_filters" {
+    for pi in 0..2 {
+        for odd_i in 0..2 {
+            let odd = odd_i == 0
+            let second: u64 = if odd { 10543110 } else { 11044110 }
+            let e = ppd_position(pi, 4, [PPD_PHOENIX, second], [PPD_MAMMOTH, 10001110, 10104120])
+            e.state.players[pi].turns = 8
+            assert e.state.step(PPD_PLAY)
+            e.state.players[pi].mana = 10
+            assert e.state.step(PPD_PLAY)
+            if odd {
+                let slot = e.state.players[pi].count - 1
+                assert e.state.step(PPD_SUPER_EVOLVE + slot)
+            }
+            let want_deck: Vec<u64> = if odd { [(PPD_MAMMOTH << 8) | 4] } else { [(PPD_MAMMOTH << 8) | 4, (10104120 << 8) | 5] }
+            want_deck.sort()
+            let want_gone: Vec<u64> = if odd { [10001110, 10104120] } else { [10001110] }
+            want_gone.sort()
+            let check_deck0: Vec<u64> = []
+            for d in 0..e.state.players[pi].left {
+                let w = deck_at(e.state, pi, d)
+                check_deck0.push(((w >> 32) << 8) | (w & 127))
+            }
+            check_deck0.sort()
+            assert ppd_vec_eq_u64(check_deck0, want_deck)
+            assert ppd_vec_eq_u64(ppd_banished_ids(e.state.players[pi]), want_gone)
+            let prior = ppd_pool_belief(4, [10001110, PPD_MAMMOTH, 10104120])
+            for seed in 0..16 {
+                let ws = ppd_both_worlds(e, pi, prior, seed)
+                for k in 0..2 {
+                    let owner: u64 = if k == 0 { pi } else { 1 }
+                    let ids: Vec<u64> = []
+                    for d in 0..ws[k].state.players[owner].left {
+                        let w = deck_at(ws[k].state, owner, d)
+                        ids.push(((w >> 32) << 8) | (w & 127))
+                    }
+                    ids.sort()
+                    assert ppd_vec_eq_u64(ids, want_deck)
+                    assert ppd_vec_eq_u64(ppd_banished_ids(ws[k].state.players[owner]), want_gone)
+                }
+            }
+        }
+    }
+}
+
+test "public_deck::a_known_one_cost_insertion_is_gone_after_removing_all_low_costs" {
+    for pi in 0..2 {
+        let e = ppd_position(pi, 4, [10843310, 11044110], [PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH])
+        e.state.players[pi].maximum = 5
+        e.state.players[pi].mana = 5
+        assert e.state.step(PPD_PLAY)
+        if e.state.request.count > 0 { assert e.state.step(PPD_CHOICE) }
+        assert e.state.players[pi].left == 4
+        e.state.players[pi].maximum = 10
+        e.state.players[pi].mana = 10
+        assert e.state.step(PPD_PLAY)
+        assert e.state.players[pi].left == 3
+        for d in 0..3 { assert (deck_at(e.state, pi, d) >> 32) == PPD_MAMMOTH }
+        assert ppd_vec_eq_u64(ppd_banished_ids(e.state.players[pi]), [10843310])
+        let prior = ppd_pool_belief(4, [PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH])
+        for seed in 0..32 {
+            let ws = ppd_both_worlds(e, pi, prior, seed)
+            for k in 0..2 {
+                let owner: u64 = if k == 0 { pi } else { 1 }
+                assert ws[k].state.players[owner].left == 3
+                for d in 0..3 { assert (deck_at(ws[k].state, owner, d) >> 32) == PPD_MAMMOTH }
+                assert ppd_vec_eq_u64(ppd_banished_ids(ws[k].state.players[owner]), [10843310])
+            }
+        }
+    }
+}
+
+test "public_deck::transforming_the_deck_changes_all_other_copies_but_no_unrelated_cards" {
+    let spell: u64 = 10741310
+    let want: [u64; 3] = [PPD_MAMMOTH, 10742310, 10742310]
+    for pi in 0..2 {
+        let e = ppd_position(pi, 4, [spell], [PPD_MAMMOTH, spell, spell])
+        e.state.players[pi].mana = 6
+        e.state.players[pi].maximum = 6
+        assert e.state.step(PPD_PLAY)
+        draw_many(mut e.state, pi, 1)
+        drive(mut e.state)
+        let ids0: Vec<u64> = []
+        for d in 0..e.state.players[pi].left { ids0.push(deck_at(e.state, pi, d) >> 32) }
+        for h in 0..e.state.players[pi].cards { ids0.push(e.state.players[pi].hand[h] >> 32) }
+        ids0.sort()
+        assert ppd_vec_eq_u64(ids0, want)
+        let prior = ppd_pool_belief(4, [PPD_MAMMOTH, spell, spell])
+        for seed in 0..12 {
+            let ws = ppd_both_worlds(e, pi, prior, seed)
+            for k in 0..2 {
+                let owner: u64 = if k == 0 { pi } else { 1 }
+                let p: view Player = ws[k].state.players[owner]
+                let ids: Vec<u64> = []
+                for d in 0..p.left { ids.push(deck_at(ws[k].state, owner, d) >> 32) }
+                for h in 0..p.cards { ids.push(p.hand[h] >> 32) }
+                ids.sort()
+                assert ppd_vec_eq_u64(ids, want)
+            }
+        }
+    }
+}
+
+test "public_deck::thestaes_announced_buff_follows_the_next_draw_exactly_once" {
+    let base_atk = (definition(PPD_MAMMOTH).packed >> 14) & 127
+    for pi in 0..2 {
+        let e = ppd_position(pi, 1, [PPD_MAMMOTH], [PPD_MAMMOTH, PPD_MAMMOTH])
+        manage_emblem(mut e.state, Frame { seat: byte(pi), id: EMBLEMS[69].source },
+            Instruction { kind: OP_GAIN_EMBLEM, emblem: 69 }, pi)
+        drive(mut e.state)
+        e.state.players[pi].played = 3
+        for _ in 0..2 { assert e.state.step(PPD_END_TURN) }
+        let prior = ppd_pool_belief(1, [PPD_MAMMOTH, PPD_MAMMOTH, PPD_MAMMOTH])
+        let p0: view Player = e.state.players[pi]
+        assert ((p0.hand[0] >> 14) & 127) == base_atk
+        assert ((p0.hand[1] >> 14) & 127) == base_atk + 1
+        let d0 = deck_at(e.state, pi, 0)
+        assert ((d0 >> 14) & 127) == ((p0.hand[1] >> 14) & 127)
+        assert ((d0 >> 7) & 127) == ((p0.hand[1] >> 7) & 127)
+        let ws1 = ppd_both_worlds(e, pi, prior, 88)
+        for k in 0..2 {
+            let owner: u64 = if k == 0 { pi } else { 1 }
+            let p: view Player = ws1[k].state.players[owner]
+            assert ((p.hand[0] >> 14) & 127) == base_atk
+            assert ((p.hand[1] >> 14) & 127) == base_atk + 1
+            let dk = deck_at(ws1[k].state, owner, 0)
+            assert ((dk >> 14) & 127) == ((p.hand[1] >> 14) & 127)
+            assert ((dk >> 7) & 127) == ((p.hand[1] >> 7) & 127)
+        }
+        let again = ppd_determinize(e, 1 - pi, prior, 12)
+        let ws2 = ppd_both_worlds(again, pi, prior, 88)
+        for k in 0..2 {
+            let owner: u64 = if k == 0 { pi } else { 1 }
+            let p: view Player = ws2[k].state.players[owner]
+            assert ((p.hand[0] >> 14) & 127) == base_atk
+            assert ((p.hand[1] >> 14) & 127) == base_atk + 1
+            let dk = deck_at(ws2[k].state, owner, 0)
+            assert ((dk >> 14) & 127) == ((p.hand[1] >> 14) & 127)
+            assert ((dk >> 7) & 127) == ((p.hand[1] >> 7) & 127)
+        }
+    }
+}
+
+test "public_deck::mjerrabaine_draws_use_the_declared_cross_class_pool" {
+    for pi in 0..2 {
+        let e = ppd_position(pi, 4, [10304110], [PPD_MAMMOTH, PPD_MAMMOTH])
+        e.state.players[pi].turns = 6
+        assert e.state.step(PPD_PLAY)
+        assert e.state.step(PPD_EVOLVE)
+        let expected: Vec<u64> = []
+        for d in 0..e.state.players[pi].left { expected.push(deck_at(e.state, pi, d) >> 32) }
+        assert expected.len() == 76
+        expected.sort()
+        assert e.state.step(PPD_END_TURN)
+        assert e.state.players[pi].left == 70
+        let ids0: Vec<u64> = []
+        for d in 0..e.state.players[pi].left { ids0.push(deck_at(e.state, pi, d) >> 32) }
+        for h in 0..e.state.players[pi].cards {
+            if (e.state.players[pi].shown[h]==0) { ids0.push(e.state.players[pi].hand[h] >> 32) }
+        }
+        ids0.sort()
+        assert ppd_vec_eq_u64(ids0, expected)
+        let empty = ppd_empty_pool_belief()
+        for seed in 0..8 {
+            let ws = ppd_both_worlds(e, pi, empty, seed)
+            for k in 0..2 {
+                let owner: u64 = if k == 0 { pi } else { 1 }
+                let p: view Player = ws[k].state.players[owner]
+                assert p.left == 70
+                let ids: Vec<u64> = []
+                for d in 0..p.left { ids.push(deck_at(ws[k].state, owner, d) >> 32) }
+                for h in 0..p.cards {
+                    if (p.shown[h]==0) { ids.push(p.hand[h] >> 32) }
+                }
+                ids.sort()
+                assert ppd_vec_eq_u64(ids, expected)
+            }
+        }
+    }
+}

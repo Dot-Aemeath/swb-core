@@ -1,0 +1,148 @@
+namespace swb
+
+priv fn batch_case() ->Lane {
+    let card=card_data(10001110)
+    let cards:[u64;80]=[card;80]
+    let lane=fixed_first(SeedTable.new(),cards,1,2,3,0)
+    skip_opening(mut lane)
+    lane
+}
+
+priv fn decision_case() ->Lane {
+    let l=batch_case()
+    l.state.players[0].mana=2
+    l.state.players[0].maximum=2
+    l.state.players[0].turns=2
+    l.state.players[0].cards=1
+    l.state.players[0].class_id=1
+    l.state.players[1].class_id=4
+    for s in 0..2 { l.state.players[s].left=10
+        build_bag(mut l.state,s) }
+    l
+}
+
+test "decision_cache::direct_apply_invalidates_a_previously_encoded_decision" {
+    let l=decision_case()
+    assert prepare_decision(mut l).contains(1)
+    let fork=l.clone()
+    assert l.state.step(1)
+    assert !prepare_decision(mut l).contains(1) && !advance(mut l,1)
+    assert prepare_decision(mut fork).contains(1)
+    assert advance(mut fork,1)
+    let a=l.state.mask()
+    let b=fork.state.mask()
+    assert a.lo==b.lo && a.hi==b.hi
+    let v:[u8;1792]=[0;1792]
+    let w:[u8;1792]=[0;1792]
+    observe(l.state,0,true,mut v)
+    observe(fork.state,0,true,mut w)
+    for i in 0..v.len() { assert v[i]==w[i] }
+}
+
+test "decision_cache::replaced_entities_are_rechecked_even_if_state_version_did_not_change" {
+    let l=decision_case()
+    prepare_decision(mut l)
+    l.state.players[0].held[0].entity=0
+    prepare_decision(mut l)
+    assert l.state.players[0].held[0].entity>0 && l.ensure_fixes==1
+}
+
+test "decision_cache::explicit_edit_invalidation_and_truncation_refresh_the_mask" {
+    let l=decision_case()
+    assert prepare_decision(mut l).contains(1)
+    l.state.players[0].mana=1
+    assert !prepare_decision(mut l).contains(1)
+    l.truncated=1
+    let m=prepare_decision(mut l)
+    assert m.lo==0 && m.hi==0 && !advance(mut l,0)
+    l.truncated=0
+    assert prepare_decision(mut l).contains(0)
+}
+
+test "lib::batch::decision_tests::a_change_visible_in_v3_does_not_reuse_tried_actions" {
+    let l=decision_case()
+    let o:[u8;1024]=[0;1024]
+    let m:[u8;112]=[0;112]
+    observe(l.state,0,false,mut o)
+    write_mask(l.state,mut m)
+    suppress_repeats(mut l.visited,4,o,mut m)
+    assert m[1]==1
+    let before=o
+    let h=l.visited.last
+    remember_action(mut l.visited,1)
+    write_mask(l.state,mut m)
+    suppress_repeats(mut l.visited,4,o,mut m)
+    assert m[1]==0 && m[0]==1
+    l.state.players[0].shown[0]=1
+    observe(l.state,0,false,mut o)
+    write_mask(l.state,mut m)
+    suppress_repeats(mut l.visited,4,o,mut m)
+    for j in 0..896 { assert before[j]==o[j] }
+    assert o[984]!=before[984] && m[1]==1 && h!=l.visited.last
+}
+
+priv fn test_batch_advance(mut ls:[Lane],stride:u64,actions:[i64],mut reward:[f32],mut done:[u8]) ->u32 {
+    let n=ls.len()
+    let obs:[u8;17408]=[0;17408]
+    let mask:[u8;1904]=[0;1904]
+    let oracle:[u8;4352]=[0;4352]
+    let empty:[u8;1]=[0]
+    let who:[u8;17]=[0;17]
+    batch_rows(mut ls,stride,actions,mut obs[..1024*n],mut oracle[..256*n],mut mask[..112*n],mut reward,mut done,mut who[..n],true,empty[..0])
+}
+
+test "lib::batch::decision_tests::negative_actions_are_illegal_even_when_end_turn_is_legal" {
+    let acts:[i64;5]=[-1,-9223372036854775807-1,112,9223372036854775807,0]
+    for a in acts {
+        let ls:[Lane;1]=[batch_case()]
+        let done:[u8;1]=[0]
+        let rew:[f32;1]=[0.0]
+        assert ls[0].state.mask().contains(0)
+        let cmd:[i64;1]=[a]
+        assert test_batch_advance(mut ls,1,cmd,mut rew,mut done)==1
+        let bad=bit_if(a!=0,1)
+        assert ls[0].error==bad && done[0].to_u64()==bad && rew[0]==0.0
+    }
+}
+
+test "lib::batch::decision_tests::truncation_survives_auto_reset_but_not_the_next_step_or_explicit_reset" {
+    let ls:[Lane;3]=[batch_case(),batch_case(),batch_case()]
+    ls[0].max_agent_steps=1
+    let a:[i64;3]=[0,0,-1]
+    let done:[u8;3]=[0;3]
+    let rew:[f32;3]=[0.0;3]
+    assert test_batch_advance(mut ls,3,a,mut rew,mut done)==1
+    for i in 0..3 {
+        assert done[i]==byte(bit_if(i!=1,1)) && rew[i]==0.0 && ls[i].terminal==0
+        assert (ls[i].truncated==0) && ls[i].last_truncated==bit8((i==0)) && ls[i].error==bit_if(i==2,1)
+    }
+    a[0]=-1
+    assert test_batch_advance(mut ls,3,a,mut rew,mut done)==1
+    assert (ls[0].last_truncated==0) && ls[0].error==1
+    a[0]=0
+    assert test_batch_advance(mut ls,3,a,mut rew,mut done)==1
+    assert (ls[0].last_truncated!=0)
+    assert test_batch_advance(mut ls,3,a[..0],mut rew[..0],mut done[..0])==1
+    for i in 0..3 { assert (ls[i].last_truncated==0) && (ls[i].truncated==0) && ls[i].error==0 }
+}
+
+test "lib::batch::decision_tests::terminal_clock_includes_the_incoming_draw_and_is_local_to_a_slot" {
+    let ls:[Lane;3]=[batch_case(),batch_case(),batch_case()]
+    ls[0].state.players[1].left=0
+    ls[2].state.players[0].left=0
+    ls[2].state.players[0].cards=0
+    give(mut ls[2].state,0,10031310)
+    let a:[i64;3]=[0,0,1]
+    let done:[u8;3]=[0;3]
+    let rew:[f32;3]=[0.0;3]
+    assert test_batch_advance(mut ls,3,a,mut rew,mut done)==1
+    assert done[0]==1 && done[1]==0 && done[2]==1
+    assert rew[0]==1.0 && rew[1]==0.0 && rew[2]==-1.0
+    assert ls[0].terminal==2 && ls[1].terminal==0 && ls[2].terminal==1
+    assert test_batch_advance(mut ls[..1],3,a[..1],mut rew[..1],mut done[..1])==1
+    assert ls[0].terminal==0 && ls[2].terminal==1
+    ls[2]=fresh(SeedTable.new(),ls[2].decks,517,2,2)
+    assert ls[2].terminal==0 && ls[2].seed==517
+    assert test_batch_advance(mut ls,3,a[..0],mut rew[..0],mut done[..0])==1
+    for i in 0..3 { assert ls[i].terminal==0 }
+}

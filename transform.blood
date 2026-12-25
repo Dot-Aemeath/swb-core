@@ -1,0 +1,144 @@
+namespace swb
+
+priv fn transform_board(mut g:Battle,s:u64,j:u64,card:u64) {
+    let old=g.players[s].board[j]
+    let info=definition(card>>32)
+    assert info.category==CARD_FOLLOWER || info.category==CARD_AMULET
+    let fusion=g.players[s].perm[j].fusion
+    let a=Permanent { amulet:bit8(info.category==CARD_AMULET),transformed:1,countdown:info.countdown,fusion }
+    let u=if (a.amulet!=0) { Unit { id:card>>32,remaining:0 } } else { summon(card) }
+    u.entered=byte(g.turn)
+    u.entity=old.entity
+    u.generated=1
+    u.source_token=bit8((old.source_token!=0) || ((old.generated!=0) && old.id>=90000000 && (g.players[s].perm[j].transformed==0)))
+    g.players[s].history.auxiliary+=1
+    u.serial=(g.players[s].history.entered+g.players[s].history.auxiliary).to_u32()
+    if old.listens!=0 { g.players[s].listeners-=1 }
+    u.listens=if info.reactions!=0 { 1 } else { 0 }
+    if u.listens!=0 { g.players[s].listeners+=1 }
+    g.players[s].board[j]=u
+    g.players[s].perm[j]=a
+    let obj=at_board(g,s,j)
+    announce(mut g,EV_BOARD_CARD_TRANSFORMED,s,obj,u.id)
+    if (a.amulet!=0) { initialize_stack(mut g,s,obj,1) }
+}
+
+priv fn random_form(mut g:Battle,f:Frame,op:Instruction,obj:u32) {
+    let hand=op.kind==OP_TRANSFORM_HAND_FROM_RANDOM_ENEMY_DECK
+    let s=owner_of(obj)
+    let t=f.seat.to_u64()^bit_if(hand,1)
+    let i=if hand { hand_slot(g,obj) } else { locate(g,obj) }
+    if (hand && i>=9) || (!hand && i>=5) { return }
+    let pool:[u8;128]=[0;128]
+    let n:u64=0
+    for j in 0..g.players[t].left {
+        if hand || match_entry(op.filter,deck_at(g,t,j)) {
+            pool[n]=byte(j)
+            n+=1
+        }
+    }
+    if n==0 { return }
+    if (g.seeded==0) { g.chance=1
+        return }
+    let ix=pool[g.random.below(n)].to_u64()
+    let word=deck_at(g,t,ix)
+    if hand {
+        private_transform(mut g.players[s],i,op)
+        let width=anonymous_width(g.players[s],i)
+        let group=capture_foreign_deck(mut g,s)
+        replace_hand(mut g.players[s],i,word,false)
+        g.players[s].held[i].copy_group=group
+        g.players[s].held[i].anonymous_width=width
+        g.players[s].held[i].copy_kind=3
+        g.players[s].has_copies=1
+        inherit_deck_entry(mut g.players[s],i,word,g.players[t].deck_prices[ix],g.players[t].boosts_deck[ix])
+        announce(mut g,EV_HAND_CARD_TRANSFORMED,s,obj,word>>32)
+    } else { transform_board(mut g,s,i,word) }
+}
+
+priv fn silence(mut g:Battle,s:u64,i:u64) {
+    let u=g.players[s].board[i]
+    let a=g.players[s].perm[i]
+    let used=u.capacity-u.remaining
+    u.kw=0
+    u.given=0
+    u.spare=0
+    u.temporary_attacks=0
+    u.prior_capacity=0
+    u.temp_capacity=0
+    u.capacity=1
+    u.remaining=if used==0 { 1 } else { 0 }
+    u.spent=bit8(used!=0)
+    if (u.spent!=0) || (u.entered!=0 && (u.evolved==0)) { u.ready=0 }
+    if u.entered!=0 { u.rush=u.evolved }
+    a.silenced=1
+    a.last=0
+    a.retired_keywords=0
+    a.restore_keywords=0
+    a.expires_now=0
+    a.expires_later=0
+    a.immune=0
+    a.leave=0
+    a.banish_timing=0
+    a.destroy_timing=0
+    a.extra_last=0
+    a.extra_end=0
+    a.ban=0
+    a.ban_units=0
+    a.ban_leader=0
+    a.no_target=0
+    a.granted_attack=0
+    a.ignore_ward=0
+    a.need_overflow=0
+    a.turn_end=0
+    a.random_a=0
+    a.random_b=0
+    g.players[s].board[i]=u
+    g.players[s].perm[i]=a
+    announce(mut g,EV_FOLLOWER_ABILITIES_REMOVED,s,at_board(g,s,i),u.id)
+}
+
+priv fn same_name(mut g:Battle,f:Frame,op:Instruction,obj:u32) {
+    let id=bound_card(g,f,op,obj)
+    if id==0 { return }
+    let name=definition(id).name
+    let s=1-f.seat.to_u64()
+    let i:u64=0
+    while i<g.players[s].count {
+        let u=g.players[s].board[i]
+        let a=g.players[s].perm[i]
+        if (a.amulet==0) && definition(u.id).name==name {
+            if op.kind==OP_BANISH_SAME_NAME {
+                remove_board(mut g,s,i,3)
+                continue
+            }
+            if u.hp>0 && (a.immune==0) && !protected_from_destroy(g,s,u) { mark_dead(mut g,s,i,4) }
+        }
+        i+=1
+    }
+}
+
+priv fn bursts_for(mut g:Battle,f:Frame,info:CardInfo,gauge:u64) ->bool {
+    let i=info.burst.to_u64()
+    let start=i
+    let end=i
+    while i!=0 {
+        let r=BURSTS[i]
+        let threshold:u64=if r.kind==1 { 10 } else { 15 }
+        if gauge>=threshold {
+            if r.replace_lower!=0 { start=i }
+            end=i+1
+        }
+        if r.more==0 { break }
+        i+=1
+    }
+    let replace=false
+    while end>start {
+        end-=1
+        let r=BURSTS[end]
+        if r.replace!=0 { replace=true }
+        announce(mut g,EV_UNION_BURST_ACTIVATED,f.seat.to_u64(),f.source,f.id.to_u64())
+        delegate(mut g,f,r.body)
+    }
+    replace
+}

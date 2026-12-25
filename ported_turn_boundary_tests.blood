@@ -1,0 +1,798 @@
+namespace swb
+
+priv const PTB_GOLIATH:u64=10001130
+priv const PTB_BAHAMUT:u64=10804110
+priv const PTB_WITCH:u64=10532110
+priv const PTB_BELIAL:u64=10454120
+priv const PTB_WANDERER:u64=11074120
+priv const PTB_LIEUTENANT:u64=10951120
+priv const PTB_COLONEL:u64=10952110
+priv const PTB_REAPER:u64=10953310
+priv const PTB_FILLER:u64=10001110
+priv const PTB_ZELLEL:u64=10904110
+priv const PTB_MOONRING:u64=90064210
+priv const PTB_CHARON:u64=10254120
+priv const PTB_THESTAE:u64=10714110
+priv const PTB_ISTYNDET:u64=10954110
+
+priv fn ptb_banish_engine(seed:u64) ->Battle {
+    let g=fixture_start(0,seed,PTB_GOLIATH)
+    g.players[0].class_id=0
+    g.players[1].class_id=0
+    g.players[0].turns=1
+    g
+}
+
+test "banish_emblems::bahamut_banishing_emblems_does_not_fire_emblem_last_words" {
+    let g=ptb_banish_engine(41)
+    port_crest(mut g,0,PTB_WITCH)
+    port_crest(mut g,1,PTB_BELIAL)
+    port_crest(mut g,1,PTB_WANDERER)
+    drive(mut g)
+    assert g.players[0].emblems==1 && g.players[1].emblems==2
+    let enemy_unit=place(mut g,1,PTB_GOLIATH)
+    let slot=give(mut g,0,PTB_BAHAMUT)
+    g.players[0].maximum=10
+    g.players[0].mana=10
+    let own_hp=g.players[0].hp
+    let enemy_hp=g.players[1].hp
+    let enemy_board=g.players[1].count
+    assert g.step(1+slot)
+    assert g.request.count>0
+    assert g.step(port_bahamut_option(g,true))
+    assert g.request.count==0
+    assert g.winner==2
+    assert g.players[0].emblems==0 && g.players[1].emblems==0
+    assert g.players[0].hp==own_hp && g.players[1].hp==enemy_hp
+    let bslot=unit_slot(g.players[0],PTB_BAHAMUT)
+    assert bslot<5 && g.players[0].board[bslot].hp==13
+    let eslot=locate(g,enemy_unit)
+    assert eslot<5 && g.players[1].board[eslot].hp==5
+    assert g.players[1].count==enemy_board
+    assert g.flow.top==0
+}
+
+test "banish_emblems::destroying_own_witch_crest_on_evolve_still_fires_its_last_words" {
+    let g=ptb_banish_engine(42)
+    port_crest(mut g,0,PTB_WITCH)
+    drive(mut g)
+    let witch=place(mut g,0,PTB_WITCH)
+    let enemy_unit=place(mut g,1,PTB_GOLIATH)
+    g.players[0].turns=10
+    g.players[0].ep=2
+    assert g.step(40)
+    assert g.request.count==0
+    assert g.players[0].emblems==0
+    assert g.players[1].board[locate(g,enemy_unit)].hp==2
+    assert g.players[0].board[locate(g,witch)].hp==2
+}
+
+priv fn ptb_end_base(first:u64,turn:u64,me_cls:u64,me_turns:u64,me_hp:u64,me_left:u64,
+    opp_cls:u64,opp_turns:u64,opp_hp:u64,opp_left:u64) ->Battle {
+    let filler=definition(PTB_FILLER).packed
+    let g=Battle {
+        first,
+        turn,
+        deck:[filler;80],
+        players:[
+            Player {class_id:me_cls,turns:me_turns,hp:me_hp,cards:0,left:me_left},
+            Player {class_id:opp_cls,turns:opp_turns,hp:opp_hp,cards:0,left:opp_left}
+        ],
+        seeded:1,
+        random:SeedTable.new().seed(41)
+    }
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    g.tape.enabled=1
+    g.trace.enabled=1
+    g
+}
+
+priv fn ptb_place_stats(mut g:Battle,s:u64,id:u64,atk:u64,hp:u64) ->u32 {
+    let obj=place(mut g,s,id)
+    let i=locate(g,obj)
+    let u=g.players[s].board[i]
+    u.attack=atk
+    u.hp=hp
+    u.max_hp=hp
+    u.raw_attack=atk.to_i32()
+    u.raw_max=hp.to_i32()
+    g.players[s].board[i]=u
+    obj
+}
+
+priv fn ptb_set_hand_cost(mut g:Battle,s:u64,slot:u64,cost:u64) {
+    let base=(definition(g.players[s].hand[slot]>>32).packed&127).to_i64()
+    g.players[s].held[slot].cost=(cost.to_i64()-base).to_i16()
+    refresh_price(mut g.players[s],slot)
+}
+
+test "end_window::colonel_last_words_cannot_cancel_an_eligible_hand_discount" {
+    let hps:[u64;5]=[11,11,12,13,10]
+    let costs:[u64;5]=[6,7,6,6,6]
+    let expected:[u64;5]=[5,6,5,6,5]
+    for k in 0..5 {
+        let g=ptb_end_base(1,20,5,10,hps[k],1,1,10,20,5)
+        give(mut g,0,10954120)
+        ptb_set_hand_cost(mut g,0,0,costs[k])
+        port_crest(mut g,0,PTB_ISTYNDET)
+        drive(mut g)
+        ptb_place_stats(mut g,0,PTB_COLONEL,4,6)
+        ptb_place_stats(mut g,1,PTB_FILLER,2,2)
+        assert (g.players[0].hand[0]&127)==costs[k]
+        assert g.step(0)
+        assert g.players[0].count==0
+        assert g.players[0].hp==hps[k]+2
+        assert (g.players[0].hand[0]&127)==expected[k]
+    }
+}
+
+test "end_window::a_card_drawn_after_an_end_heal_does_not_inherit_earlier_health" {
+    let g=ptb_end_base(0,15,5,8,11,1,2,7,20,5)
+    deck_set(mut g,0,0,definition(10954120).packed)
+    build_bag(mut g,0)
+    give(mut g,0,10954120)
+    ptb_place_stats(mut g,0,10153110,1,1)
+    ptb_place_stats(mut g,0,10704120,1,3)
+    assert g.step(0)
+    let p=g.players[0]
+    assert p.hp==13
+    assert (p.hand[0]&127)==7 && (p.hand[1]&127)==8
+}
+
+test "end_window::a_hand_listener_survives_an_end_draw_without_triggering_twice" {
+    let cids:[u64;2]=[10954120,10913310]
+    for cid in cids {
+        let g=ptb_end_base(0,15,1,8,10,1,2,7,20,5)
+        g.players[0].played=3
+        deck_set(mut g,0,0,definition(cid).packed)
+        build_bag(mut g,0)
+        give(mut g,0,cid)
+        ptb_place_stats(mut g,0,10704120,1,3)
+        let base=g.players[0].hand[0]&127
+        assert g.step(0)
+        let p=g.players[0]
+        assert p.cards==2
+        assert p.hand[0]>>32==cid && (p.hand[0]&127)==base-1
+        assert p.hand[1]>>32==cid
+        let drawn_cost=p.hand[1]&127
+        assert drawn_cost>=base-1 && drawn_cost<=base
+    }
+}
+
+test "end_window::both_printed_and_listener_end_heals_survive_a_simultaneous_board_clear" {
+    let cids:[u64;3]=[10962110,10153110,10402110]
+    let heals:[u64;3]=[1,2,1]
+    for k in 0..3 {
+        for rev in 0..2 {
+            let g=ptb_end_base(0,15,6,8,10,1,4,7,20,3)
+            if rev==0 {
+                port_install_amulet(mut g,0,10603210,3)
+                ptb_place_stats(mut g,0,cids[k],1,1)
+            } else {
+                ptb_place_stats(mut g,0,cids[k],1,1)
+                port_install_amulet(mut g,0,10603210,3)
+            }
+            assert g.step(0)
+            assert g.players[0].hp==10+heals[k]
+        }
+    }
+}
+
+priv fn ptb_end_board(moon:bool,reverse:bool,lethal:bool) ->Battle {
+    let g=ptb_end_base(0,15,6,8,if moon { 11 } else { 20 },if lethal { 0 } else { 1 },
+        1,7,if lethal { 3 } else { 13 },8)
+    if moon {
+        port_install_amulet(mut g,0,10662210,2)
+        port_install_amulet(mut g,0,10663210,2)
+        ptb_place_stats(mut g,0,10764110,5,5)
+        if !reverse {
+            port_install_amulet(mut g,0,PTB_MOONRING,2)
+            port_install_amulet(mut g,0,10863210,3)
+        } else {
+            port_install_amulet(mut g,0,10863210,3)
+            port_install_amulet(mut g,0,PTB_MOONRING,2)
+        }
+        ptb_place_stats(mut g,1,10811130,2,2)
+        ptb_place_stats(mut g,1,10512120,3,7)
+        ptb_place_stats(mut g,1,10912110,3,3)
+    } else {
+        if !reverse {
+            port_install_amulet(mut g,0,10703210,2)
+            g.players[0].perm[0].progress=1
+            port_install_amulet(mut g,0,10072210,3)
+        } else {
+            port_install_amulet(mut g,0,10072210,3)
+            port_install_amulet(mut g,0,10703210,2)
+            g.players[0].perm[1].progress=1
+        }
+    }
+    if lethal { assert g.players[0].left==0 }
+    g.trace.size=0
+    assert g.step(0)
+    g
+}
+
+test "end_window::printed_and_listener_cards_follow_the_same_board_order" {
+    for rev in 0..2 {
+        for m in 0..2 {
+            let reverse=rev!=0
+            let moon=m!=0
+            let g=ptb_end_board(moon,reverse,false)
+            let first=if moon { EV_DAMAGE_APPLIED } else { EV_LEADER_HEALED }
+            let second=if moon { EV_CARD_DRAWN } else { EV_CARD_ADDED_TO_HAND }
+            let idx_first:u64=9999
+            let idx_second:u64=9999
+            let count_first:u64=0
+            let count_second:u64=0
+            let limit=std.num.min(g.trace.size,128)
+            for i in 0..limit {
+                let k=g.trace.rows[i].kind
+                if k==EV_TURN_STARTED { break }
+                if k==first {
+                    if idx_first==9999 { idx_first=i }
+                    count_first+=1
+                }
+                if k==second {
+                    if idx_second==9999 { idx_second=i }
+                    count_second+=1
+                }
+            }
+            assert idx_first<limit && idx_second<limit
+            assert (idx_first>idx_second)==reverse
+            assert count_second==1
+            assert count_first==if moon { 4 } else { 1 }
+            assert g.players[0].cards==1
+            assert g.players[1].hp==if moon { 10 } else { 13 }
+            assert g.flow.read==g.flow.written
+        }
+    }
+}
+
+test "end_window::reversing_the_last_two_amulets_decides_lethal_or_drawing_from_an_empty_deck" {
+    for rev in 0..2 {
+        let g=ptb_end_board(true,rev!=0,true)
+        assert g.winner==rev
+        assert g.players[1].hp==if rev!=0 { 3 } else { 0 }
+        let limit=std.num.min(g.trace.size,128)
+        for i in 0..limit { assert g.trace.rows[i].kind!=EV_TURN_STARTED }
+    }
+}
+
+priv fn ptb_damus_setup(card:u64) ->Battle {
+    let g=ptb_end_base(0,15,6,8,20,2,4,7,10,10)
+    g.players[0].mana=8
+    g.players[0].maximum=8
+    g.players[1].maximum=7
+    give(mut g,0,10261120)
+    let target=ptb_place_stats(mut g,1,card,2,4)
+    assert g.step(1)
+    if g.request.count>0 {
+        let picked=false
+        for i in 0..g.request.count {
+            if g.request.objects[i]==target {
+                assert g.step(45+i)
+                picked=true
+                break
+            }
+        }
+        assert picked
+    }
+    assert g.players[1].perm[locate(g,target)].destroy_timing!=0
+    assert g.step(0)
+    assert g.active()==1 && g.players[1].hp==10
+    g
+}
+
+test "end_window::the_generals_own_slot_is_still_occupied_before_the_later_grant" {
+    let g=ptb_damus_setup(10523110)
+    for _ in 0..4 { port_summon(mut g,1,PTB_FILLER) }
+    assert g.step(0)
+    assert g.players[1].count==4
+    for j in 0..4 { assert g.players[1].board[j].id==PTB_FILLER }
+}
+
+priv fn ptb_damus_check(card:u64,kind:u64,want:u64) {
+    let g=ptb_damus_setup(card)
+    let roundtrip=port_rebuild(g,1,27)
+    for pass in 0..2 {
+        let b=if pass==0 { g.clone() } else { roundtrip.clone() }
+        assert b.step(0)
+        let p=b.players[1]
+        for j in 0..p.count { assert p.board[j].id!=card }
+        if kind==0 { assert p.hp==want }
+        else if kind==1 { assert p.count==1 && p.board[0].id==want }
+        else {
+            let n:u64=0
+            for j in 0..p.cards { if p.hand[j]>>32==want { n+=1 } }
+            assert n==1
+        }
+    }
+}
+
+test "end_window::damus_does_not_cancel_an_artifacts_printed_heal" {
+    ptb_damus_check(90073110,0,13)
+}
+
+test "end_window::damus_does_not_cancel_ceres_printed_heal" {
+    ptb_damus_check(10153110,0,12)
+}
+
+test "end_window::damus_does_not_cancel_the_generals_summon" {
+    ptb_damus_check(10523110,1,90021120)
+}
+
+test "end_window::damus_does_not_cancel_the_sirens_hand_addition" {
+    ptb_damus_check(10842110,2,90041130)
+}
+
+priv fn ptb_lw_game() ->Battle {
+    let g=fixture_start(0,15,PTB_FILLER)
+    g.players[0].class_id=5
+    g.players[1].class_id=5
+    g.players[0].turns=1
+    port_crest(mut g,0,PTB_ISTYNDET)
+    drive(mut g)
+    port_summon(mut g,1,PTB_FILLER)
+    g
+}
+
+priv fn ptb_crystal_mode(cid:u64) ->u64 {
+    let mode=definition(cid).modes.to_u64()
+    while mode!=0 {
+        if FORMS[mode].kind==MODE_CRYSTALLIZE { return mode }
+        if FORMS[mode].more==0 { break }
+        mode+=1
+    }
+    assert false
+    0
+}
+
+priv fn ptb_lw_play(mut g:Battle,cid:u64,pp:u64,mode:u64) {
+    let slot=give(mut g,0,cid)
+    g.players[0].mana=pp
+    if g.players[0].maximum<pp { g.players[0].maximum=pp }
+    let action=fixture_form(g,0,slot,mode)
+    assert action<112
+    assert g.step(action)
+    if g.request.count>0 {
+        assert g.request.count==1
+        assert g.step(45)
+    }
+}
+
+test "last_words_presence::crystallize_only_last_words_do_not_make_the_follower_an_emblem_target" {
+    let cids:[u64;4]=[10661110,10662110,10663110,10962120]
+    for cid in cids {
+        let g=ptb_lw_game()
+        let obj=port_summon(mut g,0,cid)
+        assert g.step(0)
+        assert g.players[1].count==1
+        assert at_board(g,0,0)==obj
+    }
+}
+
+test "last_words_presence::crystallized_amulets_are_targets_and_summon_their_followers" {
+    let cids:[u64;5]=[10661110,10662110,10663110,10962120,PTB_COLONEL]
+    for cid in cids {
+        let g=ptb_lw_game()
+        let mode=ptb_crystal_mode(cid)
+        ptb_lw_play(mut g,cid,FORMS[mode].cost.to_u64(),mode)
+        assert (g.players[0].perm[0].amulet!=0)
+        assert g.step(0)
+        assert g.players[1].count==0
+        assert (g.players[0].perm[0].amulet==0) && g.players[0].board[0].id==cid
+    }
+}
+
+test "last_words_presence::colonel_has_its_own_follower_last_words_too" {
+    let g=ptb_lw_game()
+    g.players[0].hp=10
+    port_summon(mut g,0,PTB_COLONEL)
+    assert g.step(0)
+    assert g.players[1].count==0
+    assert g.players[0].count==0
+    assert g.players[0].hp==12
+}
+
+test "last_words_presence::a_grant_after_loss_of_printed_last_words_is_an_emblem_target" {
+    for do_silence in 0..2 {
+        let g=ptb_lw_game()
+        let first=port_summon(mut g,0,PTB_LIEUTENANT)
+        if do_silence!=0 {
+            silence(mut g,0,0)
+        } else {
+            port_destroy(mut g,first)
+            assert (g.players[0].perm[0].no_last!=0)
+        }
+        let copy_entity=g.players[0].board[0].entity
+        assert !words_present(g.players[0],0)
+        ptb_lw_play(mut g,PTB_REAPER,2,0)
+        assert g.players[0].perm[0].last!=0
+        assert g.step(0)
+        assert g.players[1].count==0
+        assert g.players[0].count==1
+        assert g.players[0].board[0].entity!=copy_entity
+        assert words_present(g.players[0],0)
+    }
+}
+
+priv fn ptb_tb_game(owner:u64) ->Battle {
+    let g=fixture_start(owner,41,FIXTURE_MAMMOTH)
+    g.trace.enabled=1
+    g
+}
+
+priv fn ptb_tb_unit(mut g:Battle,owner:u64,cid:u64) ->u32 {
+    let obj=summon_via(mut g,owner,definition(cid).packed,0,true,0)
+    assert obj!=0
+    obj
+}
+
+priv fn ptb_tb_amulet(mut g:Battle,owner:u64,cid:u64) {
+    assert enter_card(mut g,owner,definition(cid).packed,0,false,false,0)!=0
+}
+
+priv fn ptb_tb_end(mut g:Battle) {
+    assert g.step(0)
+    assert g.request.count==0
+}
+
+priv fn ptb_tb_moonring(mut g:Battle,owner:u64) {
+    ptb_tb_amulet(mut g,owner,PTB_MOONRING)
+    ptb_tb_amulet(mut g,owner,10062210)
+    ptb_tb_amulet(mut g,owner,10062210)
+}
+
+test "turn_boundary::charon_reanimates_once_per_owner_turn_including_emblem_expiry" {
+    let counts:[u64;6]=[0,1,1,2,2,2]
+    for owner in 0..2 {
+        let g=ptb_tb_game(owner)
+        let target=ptb_tb_unit(mut g,owner,PTB_FILLER)
+        port_destroy(mut g,target)
+        port_crest(mut g,owner,PTB_CHARON)
+        drive(mut g)
+        for c in counts {
+            ptb_tb_end(mut g)
+            let p=g.players[owner]
+            assert p.count==c
+            for j in 0..p.count {
+                assert p.board[j].id==PTB_FILLER && (p.perm[j].reanimated!=0)
+            }
+            assert (p.emblems==0)==(c==2)
+        }
+    }
+}
+
+test "turn_boundary::follower_deaths_match_the_current_half_turn_for_both_players" {
+    for first in 0..2 {
+        let g=ptb_tb_game(first)
+        for side in 0..2 {
+            let pi=first^side
+            let obj=ptb_tb_unit(mut g,pi,FIXTURE_MAMMOTH)
+            port_destroy(mut g,obj)
+            assert g.players[pi].destroyed==1
+        }
+        ptb_tb_end(mut g)
+        assert g.players[0].destroyed==0 && g.players[1].destroyed==0
+        let obj=ptb_tb_unit(mut g,first,FIXTURE_MAMMOTH)
+        port_destroy(mut g,obj)
+        assert g.players[first].destroyed==1 && g.players[1-first].destroyed==0
+        assert g.players[0].history.dead+g.players[1].history.dead==3
+    }
+}
+
+test "turn_boundary::death_on_expiry_at_the_start_of_a_turn_counts_for_the_new_turn" {
+    let g=ptb_tb_game(0)
+    ptb_tb_unit(mut g,1,FIXTURE_MAMMOTH)
+    g.players[1].board[0].max_hp+=1
+    g.players[1].board[0].raw_max+=1
+    g.players[1].board[0].hp=1
+    g.players[1].perm[0].life_start=1
+    g.players[1].perm[0].start_owner=1
+    ptb_tb_end(mut g)
+    assert g.players[1].count==0
+    assert g.players[1].history.dead==1
+    assert g.players[1].history.casualties[0].turn.to_u64()==g.turn
+    assert g.players[1].destroyed==1
+}
+
+test "turn_boundary::puppet_probe_separates_permission_to_hit_face_from_survival" {
+    let damages:[u64;3]=[1,3,4]
+    for can_attack in 0..2 {
+        let filler=definition(PTB_FILLER).packed
+        let base=Battle {
+            first:0,
+            turn:13,
+            deck:[filler;80],
+            players:[
+                Player {class_id:7,hp:18,mana:0,maximum:7,ep:1,sep:2,turns:7,cards:0,left:20},
+                Player {class_id:4,hp:20,mana:7,maximum:7,ep:2,sep:2,turns:7,cards:0,left:20}
+            ],
+            seeded:1,
+            random:SeedTable.new().seed(7)
+        }
+        build_bag(mut base,0)
+        build_bag(mut base,1)
+        let obj=enter_card(mut base,0,definition(90071110).packed,0,false,false,0)
+        assert obj!=0
+        if can_attack!=0 {
+            base.players[0].board[0].entered=0
+            base.players[0].board[0].ready=1
+            base.players[0].board[0].rush=0
+        } else {
+            base.players[0].board[0].entered=13
+            base.players[0].board[0].ready=1
+            base.players[0].board[0].rush=1
+        }
+        for damage in damages {
+            let g=base.clone()
+            if damage==3 { assert g.step(40) }
+            else if damage==4 { assert g.step(106) }
+            assert g.mask().contains(10)==(can_attack!=0)
+            if can_attack!=0 {
+                assert g.step(10)
+                assert g.players[1].hp==20-damage
+            }
+            ptb_tb_end(mut g)
+            ptb_tb_end(mut g)
+            assert g.players[0].count==0
+        }
+    }
+}
+
+test "turn_boundary::granted_destruction_applies_to_each_hand_copy_including_super_evolved" {
+    let g=ptb_tb_game(0)
+    g.players[0].mana=5
+    g.players[0].maximum=5
+    give(mut g,0,90071130)
+    give(mut g,0,90071140)
+    let slot=give(mut g,0,10172320)
+    fixture_settle(mut g,1+slot)
+    assert g.players[0].count==2
+    assert g.step(106)
+    ptb_tb_end(mut g)
+    assert g.players[0].count==2
+    ptb_tb_end(mut g)
+    assert g.players[0].count==0
+    assert g.players[0].history.dead==2
+}
+
+priv fn ptb_has_opp_end_self_destroy(cid:u64) ->bool {
+    let j=definition(cid).reactions.to_u64()
+    while j!=0 {
+        let r=REACTIONS[j]
+        if r.event==EV_TURN_ENDED && r.owner==WHO_OPPONENT_EVENT && r.condition==0 {
+            let pc=r.body.to_u64()
+            while pc!=0 {
+                let op=PROGRAM[pc]
+                if op.kind==OP_DESTROY && op.target==T_SELF && op.condition==0 { return true }
+                if op.more==0 { break }
+                pc+=1
+            }
+        }
+        if r.more==0 { break }
+        j+=1
+    }
+    false
+}
+
+test "turn_boundary::opponent_end_self_destruction_keeps_the_ending_turn_and_respects_silence" {
+    let seen_mask:u64=0
+    for idx in 1..BOOK.len() {
+        let cid=BOOK[idx].packed>>32
+        if !ptb_has_opp_end_self_destroy(cid) { continue }
+        if cid==90071110 { seen_mask=seen_mask|1 }
+        if cid==90071120 { seen_mask=seen_mask|2 }
+        if cid==90034130 { seen_mask=seen_mask|4 }
+        for seat in 0..2 {
+            for evo in 0..3 {
+                let g=ptb_tb_game(seat)
+                ptb_tb_unit(mut g,seat,cid)
+                let silenced=ptb_tb_unit(mut g,seat,cid)
+                silence(mut g,seat,1)
+                if evo==1 { assert g.step(40) }
+                else if evo==2 { assert g.step(106) }
+                assert !g.mask().contains(10)
+                ptb_tb_end(mut g)
+                assert g.players[seat].count==2
+                let ending=g.turn
+                ptb_tb_end(mut g)
+                assert g.players[seat].count==1 && at_board(g,seat,0)==silenced
+                assert g.players[seat].history.dead==1 && g.players[1-seat].history.dead==0
+                assert g.players[seat].history.casualties[0].turn.to_u64()==ending
+            }
+        }
+    }
+    assert seen_mask==7
+}
+
+test "turn_boundary::moonring_hits_super_evolved_enemies_before_their_turn" {
+    for seat in 0..2 {
+        let g=ptb_tb_game(seat)
+        ptb_tb_unit(mut g,seat,FIXTURE_MAMMOTH)
+        assert g.step(106)
+        let hp=g.players[seat].board[0].hp
+        ptb_tb_end(mut g)
+        ptb_tb_moonring(mut g,1-seat)
+        ptb_tb_end(mut g)
+        assert g.players[seat].board[0].hp==hp-3
+        assert g.players[seat].hp==17
+    }
+}
+
+test "turn_boundary::lethal_moonring_does_not_pass_the_turn_or_draw" {
+    let g=ptb_tb_game(0)
+    ptb_tb_moonring(mut g,0)
+    g.players[1].hp=3
+    let turn_before=g.turn
+    let left_before=g.players[1].left
+    ptb_tb_end(mut g)
+    assert g.winner==0
+    assert g.turn==turn_before && g.players[1].left==left_before
+}
+
+test "turn_boundary::zooey_protects_through_opponent_end_damage_then_expires" {
+    let g=ptb_tb_game(0)
+    g.players[0].mana=10
+    g.players[0].maximum=10
+    let slot=give(mut g,0,10444120)
+    let mode=enhance_index(definition(10444120),10)
+    assert mode!=0
+    let action=fixture_form(g,0,slot,mode)
+    assert action<112 && g.step(action)
+    ptb_tb_end(mut g)
+    assert g.players[0].hp==1 && (g.players[0].prevented!=0)
+    ptb_tb_moonring(mut g,1)
+    ptb_tb_end(mut g)
+    assert g.winner==2 && g.players[0].hp==1 && (g.players[0].prevented==0)
+}
+
+test "turn_boundary::hand_discounts_use_only_the_owners_ending_turn" {
+    let cids:[u64;5]=[90014320,10913310,10913310,10954120,10954120]
+    let combos:[u64;5]=[0,2,3,0,0]
+    let hps:[u64;5]=[20,20,20,13,12]
+    let discounts:[u64;5]=[1,0,1,0,1]
+    for k in 0..5 {
+        let g=ptb_tb_game(0)
+        let slot=give(mut g,0,cids[k])
+        let cost=g.players[0].hand[slot]&127
+        g.players[0].played=combos[k]
+        g.players[0].hp=hps[k]
+        ptb_tb_end(mut g)
+        assert (g.players[0].hand[slot]&127)==cost-discounts[k]
+        ptb_tb_end(mut g)
+        assert (g.players[0].hand[slot]&127)==cost-discounts[k]
+    }
+}
+
+test "turn_boundary::own_turn_healing_and_card_generation_fire_once_per_round" {
+    let cids:[u64;2]=[10153110,10402110]
+    let heals:[u64;2]=[2,1]
+    for k in 0..2 {
+        let g=ptb_tb_game(0)
+        ptb_tb_unit(mut g,0,cids[k])
+        ptb_tb_unit(mut g,0,10842110)
+        g.players[0].hp=10
+        for _ in 0..2 {
+            ptb_tb_end(mut g)
+            assert g.players[0].hp==10+heals[k]
+            let n:u64=0
+            for j in 0..g.players[0].cards {
+                if g.players[0].hand[j]>>32==90041130 { n+=1 }
+            }
+            assert n==1
+        }
+    }
+}
+
+test "turn_boundary::babel_counts_only_its_owners_turn_ends" {
+    let g=ptb_tb_game(0)
+    ptb_tb_amulet(mut g,0,10703210)
+    g.players[0].perm[0].countdown=4
+    ptb_tb_unit(mut g,1,FIXTURE_MAMMOTH)
+    let hp=g.players[1].board[0].hp
+    g.players[0].hp=15
+    ptb_tb_end(mut g)
+    assert g.players[1].board[0].hp==hp-2
+    ptb_tb_end(mut g)
+    assert g.players[0].hp==15
+    ptb_tb_end(mut g)
+    assert g.players[0].hp==17
+    ptb_tb_end(mut g)
+    assert g.players[1].hp==20
+    ptb_tb_end(mut g)
+    assert g.players[1].hp==18 && g.players[0].count==0
+}
+
+test "turn_boundary::soldier_summoned_at_turn_end_does_not_leave_temporary_attack" {
+    for owner in 0..2 {
+        let g=ptb_tb_game(owner)
+        ptb_tb_unit(mut g,owner,10122110)
+        ptb_tb_unit(mut g,owner,10523110)
+        let atk=g.players[owner].board[0].attack
+        ptb_tb_end(mut g)
+        let p=g.players[owner]
+        assert p.board[p.count-1].id==90021120
+        assert p.board[0].attack==atk
+    }
+}
+
+test "turn_boundary::invocation_preserves_deck_buffs_applied_on_a_previous_turn" {
+    for owner in 0..2 {
+        let g=fixture_invocation(owner)
+        let saved_plays=g.players[owner].history.plays
+        let saved_costs=g.players[owner].history.costs
+        let saved_prices=g.players[owner].history.prices
+        let saved_last=g.players[owner].history.last_price
+        g.players[owner].history.plays=0
+        g.players[owner].history.costs=0
+        g.players[owner].history.prices=0
+        g.players[owner].history.last_price=0
+        port_crest(mut g,owner,PTB_THESTAE)
+        drive(mut g)
+        g.players[owner].played=3
+        ptb_tb_end(mut g)
+        assert g.players[owner].count==0
+        ptb_tb_end(mut g)
+        let p=g.players[owner]
+        let drawn=p.hand[p.cards-1]
+        assert drawn>>32==PTB_ZELLEL
+        assert ((drawn>>14)&127)==10 && ((drawn>>7)&127)==10
+        let next=deck_at(g,owner,p.left-1)
+        assert next>>32==PTB_ZELLEL
+        assert ((next>>14)&127)==10 && ((next>>7)&127)==10
+        g.players[owner].history.plays=saved_plays
+        g.players[owner].history.costs=saved_costs
+        g.players[owner].history.prices=saved_prices
+        g.players[owner].history.last_price=saved_last
+        ptb_tb_end(mut g)
+        assert g.players[owner].count==1 && (g.players[owner].perm[0].amulet==0)
+        let invoked=g.players[owner].board[0]
+        assert invoked.id==PTB_ZELLEL && invoked.attack==10 && invoked.hp==10
+    }
+}
+
+test "turn_boundary::end_invocation_triggers_crown_once_and_skips_fanfare" {
+    for owner in 0..2 {
+        let g=fixture_invocation(owner)
+        ptb_tb_amulet(mut g,owner,10022210)
+        ptb_tb_unit(mut g,1-owner,FIXTURE_MAMMOTH)
+        let before=g.players[1-owner].board[0].hp
+        let turn=g.turn
+        g.tape.size=0
+        ptb_tb_end(mut g)
+        assert g.players[1-owner].board[0].hp==before
+        assert g.players[owner].count==2 && (g.players[owner].perm[1].amulet==0)
+        let u=g.players[owner].board[1]
+        assert u.id==PTB_ZELLEL && u.attack==10 && u.hp==10
+        let invokes:u64=0
+        for k in 0..(g.tape.size/2) {
+            let head=g.tape.words[2*k]
+            let body=g.tape.words[2*k+1]
+            if (head&255)==9 && ((head>>8)&1)==owner && ((head>>9)&255)==turn &&
+                (head>>33)==8 && (body&4294967295)==PTB_ZELLEL { invokes+=1 }
+        }
+        assert invokes==1
+    }
+}
+
+test "turn_boundary::forest_trap_can_destroy_end_invocation" {
+    let g=fixture_invocation(0)
+    ptb_tb_amulet(mut g,1,10911210)
+    let turn=g.turn
+    ptb_tb_end(mut g)
+    assert g.players[0].count==0 && g.players[1].count==0
+    assert g.players[0].history.dead==1 && g.players[0].history.casualties[0].turn.to_u64()==turn
+}
+
+test "turn_boundary::lethal_summon_listener_stops_before_the_next_player_draws" {
+    let g=fixture_invocation(0)
+    ptb_tb_unit(mut g,1,10224120)
+    g.players[0].hp=1
+    let turn_before=g.turn
+    let left_before=g.players[1].left
+    ptb_tb_end(mut g)
+    assert g.winner==1
+    assert g.turn==turn_before && g.players[1].left==left_before
+}

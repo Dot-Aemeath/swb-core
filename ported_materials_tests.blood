@@ -1,0 +1,250 @@
+namespace swb
+
+// Independent material clauses transcribed from the cards. Checking the
+// compiled fusion filters against themselves would miss a broken filter.
+priv fn port_printed_material(source:u64,c:CardInfo) ->bool {
+    let id=c.packed>>32
+    match source {
+        10213310 => c.leader==1,
+        90071220 | 90071210 => c.tribe==14 && c.category==CARD_AMULET,
+        90072120 | 90072110 => c.tribe==14,
+        90073110 => id==90073120 || id==90073130,
+        10324110 | 10323310 => c.tribe==18,
+        11073310 | 11074110 | 11072310 => c.category==CARD_AMULET,
+        10934110 | 10933110 => true,
+        _ => { assert false
+            false }
+    }
+}
+
+priv fn port_has_fusion(g:Battle,s:u64) ->bool {
+    let offers=play_choices(g,s,0)
+    for i in 0..offers.count.to_u64() { if offers.special[i]==FORM_FUSION { return true } }
+    false
+}
+
+priv fn port_commit_material(root:Battle,s:u64,source:u64,material:u64) {
+    let g=root.clone()
+    let key=state_key(root)
+    let src=root.players[s].held[0].entity
+    let mat=root.players[s].held[1].entity
+    assert g.step(79)
+    let start=port_observation(g,s)
+    assert port_u16(start,68)==token(source)+1 && port_u16(start,562)==token(material)+1
+    assert start[73]==2
+    for i in 0..2 {
+        let cancel=g.clone()
+        assert cancel.step(46) && state_key(cancel)==key
+        if i==1 {
+            let confirm=port_observation(g,s)
+            assert confirm[72]==1 && confirm[73]==2 && port_u16(confirm,68)==token(source)+1
+        }
+        assert g.step(45)
+    }
+    let p=g.players[s]
+    assert g.materials.size==1
+    let m=g.materials.rows[0]
+    assert m.entity.to_u32()==mat && m.seat.to_u64()==s && m.prev==0
+    let j=hand_slot(g,object(REF_HAND,s,src))
+    assert j<9 && (p.shown[j]!=0) && p.held[j].fusion==1
+    if p.hand[j]>>32==source {
+        assert !port_has_fusion(g,s) && p.held[j].fused_at.to_u64()==g.turn
+    }
+    if source==10934110 { assert p.mana==0 && p.count==1 }
+}
+
+test "action_contract::fusion_candidates_confirmation_and_cancel_match_printed_materials" {
+    let confirmed:u64=0
+    let pairs:u64=0
+    for s in 0..2 {
+        let root=port_action_game(s)
+        root.players[s].cards=2
+        root.players[s].mana=2
+        root.players[s].maximum=2
+        for i in 1..BOOK.len() {
+            let src=BOOK[i]
+            if src.fusion==0 { continue }
+            let g=root.clone()
+            port_replace_slot(mut g.players[s],0,src.packed)
+            let covered=false
+            for j in 1..BOOK.len() {
+                let card=BOOK[j]
+                port_replace_slot(mut g.players[s],1,card.packed)
+                let expected=port_printed_material(src.packed>>32,card)
+                let options=material_choices(g.players[s],s,0,src.fusion)
+                assert options.n==bit_if(expected,1)
+                if expected { assert options.ids[0]==hand_ref(g.players[s],s,1) }
+                assert port_has_fusion(g,s)==expected
+                pairs+=1
+                if !expected || covered { continue }
+                port_commit_material(g,s,src.packed>>32,card.packed>>32)
+                covered=true
+                confirmed+=1
+            }
+            assert covered
+        }
+    }
+    assert confirmed==26 && pairs==26*(BOOK.len()-1)
+}
+
+test "action_contract::discard_a_spell_checks_the_other_card_before_play_and_when_choosing" {
+    for s in 0..2 {
+        let base=port_hand_game(s,[10521310,10001110])
+        for i in 1..BOOK.len() {
+            let g=base.clone()
+            port_replace_slot(mut g.players[s],1,BOOK[i].packed)
+            assert g.mask().contains(1)==(BOOK[i].category==CARD_SPELL)
+        }
+        assert !port_hand_game(s,[10521310]).mask().contains(1)
+        let g=port_hand_game(s,[10001110,10021310,10521310,10002210,10521310])
+        let dst=port_summon(mut g,1-s,10001110)
+        g.players[1-s].board[0].hp=8
+        g.players[1-s].board[0].max_hp=8
+        let allowed=[hand_ref(g.players[s],s,1),hand_ref(g.players[s],s,4)]
+        assert g.step(3) && g.request.kind==SELECT_HAND && g.request.count==2
+        for i in 0..2 {
+            assert g.request.objects[i]==allowed[i]
+            let run=g.clone()
+            assert run.step(45+i)
+            assert hand_slot(run,allowed[i])==9 && run.players[s].cards==3
+            assert locate(run,dst)==0 && run.players[1-s].board[0].hp==2 && run.players[s].mana==8
+        }
+    }
+}
+
+test "action_contract::remi_rami_selects_a_golem_even_when_only_the_buff_can_apply" {
+    for s in 0..2 {
+        let g=port_hand_game(s,[90014330])
+        g.turn=15
+        g.players[s].turns=8
+        let ids:[u64;5]=[90031110,90031120,90031120,90021110,10032110]
+        let objects:[u32;5]=[0;5]
+        for j in 0..5 { objects[j]=summon_via(mut g,s,definition(ids[j]).packed,0,j!=4,0) }
+        advance_follower(mut g,s,1,false,false)
+        advance_follower(mut g,s,2,true,false)
+        drive(mut g)
+        let control=g.clone()
+        assert control.step(1) && control.request.count==3
+        assert control.request.objects[0]==objects[0] && control.request.objects[1]==objects[3]
+        assert control.request.objects[2]==objects[4]
+        assert g.step(110) && g.request.count==3
+        for j in 0..3 {
+            assert g.request.objects[j]==objects[j]
+            let run=g.clone()
+            let count=run.players[s].evolved_count
+            assert run.step(45+j)
+            let u=run.players[s].board[locate(run,objects[j])]
+            assert u.attack==7+j && u.hp==7+j && u.max_hp==7+j && (u.evolved!=0) && u.super==bit8((j==2))
+            assert run.players[s].evolved_count==count+bit_if(j==0,1)
+        }
+    }
+}
+
+test "action_contract::leftmost_counts_eligible_followers_not_physical_slots" {
+    for s in 0..2 {
+        let g=port_hand_game(s,[10423310,11043310])
+        let neutral=port_summon(mut g,s,10001110)
+        place(mut g,s,10002210)
+        let one=port_summon(mut g,s,90021110)
+        let two=port_summon(mut g,s,90021110)
+        let units=[neutral,one,two]
+        let knight=g.clone()
+        let before=g.players[s].board
+        assert knight.step(1) && knight.step(45)
+        assert g.step(2) && g.step(46) && g.step(46)
+        for i in 0..3 {
+            let j=locate(knight,units[i])
+            assert knight.players[s].board[j].capacity==if i==1 { 2 } else { 1 }
+            let k=locate(g,units[i])
+            assert g.players[s].board[k].attack==before[k].attack+bit_if(i<2,1)
+        }
+    }
+}
+
+test "action_contract::two_other_allies_exclude_the_source_and_previous_pick" {
+    for s in 0..2 {
+        for n in 0..5 {
+            let g=port_hand_game(s,[10902110])
+            let allies:[u32;4]=[0;4]
+            for j in 0..n { allies[j]=port_summon(mut g,s,10001110) }
+            assert g.step(1)
+            let source=at_board(g,s,n)
+            for j in 0..std.num.min(n,2) {
+                assert g.request.count==n-j && g.request.need.to_u64()==std.num.min(n,2)
+                for i in j..n { assert g.request.objects[i-j]==allies[i] }
+                assert g.step(45)
+            }
+            assert g.request.count==0 && locate(g,source)==n
+            assert g.players[s].board[n].attack==((definition(10902110).packed>>14)&127)
+            for i in 0..n {
+                let j=locate(g,allies[i])
+                assert g.players[s].board[j].attack==if i<2 { 5 } else { 2 }
+            }
+        }
+    }
+}
+
+test "action_contract::spells_requiring_full_target_counts_check_distinct_other_cards" {
+    let spells:[u64;3]=[10172320,10711310,10942310]
+    for s in 0..2 {
+        for n in 0..4 {
+            for spell in spells {
+                let g=port_action_game(s)
+                g.players[s].mana=10
+                g.players[s].maximum=10
+                g.players[s].cards=0
+                for _ in 0..n { give(mut g,s,if spell==10172320 { 90072110 } else { 10001110 }) }
+                give(mut g,s,spell)
+                assert g.mask().contains(1+n)==(n>=2)
+                if n>=2 {
+                    assert g.step(1+n) && g.step(45) && g.request.count==n-1
+                    assert g.step(45) && g.request.count==0
+                }
+            }
+            let g=port_hand_game(s,[10751310])
+            for _ in 0..n { port_summon(mut g,s,10001110) }
+            assert g.mask().contains(1)==(n>=2)
+        }
+    }
+}
+
+priv fn port_unit(mut g:Battle,s:u64,id:u64,atk:u64,life:u64) ->u32 {
+    let j=g.players[s].count
+    let obj=place(mut g,s,id)
+    g.players[s].board[j].attack=atk
+    g.players[s].board[j].hp=life
+    g.players[s].board[j].max_hp=life
+    obj
+}
+
+test "action_contract::adventure_guild_rush_grants_only_follower_attacks_to_the_selected_new_unit" {
+    let g=port_scene(1,14,7,4,0,0,0)
+    g.players[0].hp=8
+    g.players[0].maximum=7
+    port_unit(mut g,0,11071120,7,7)
+    g.players[0].board[0].evolved=1
+    g.players[0].board[0].super=1
+    port_unit(mut g,0,10072120,4,4)
+    g.players[0].board[1].entered=14
+    g.players[0].board[1].ready=0
+    g.players[0].board[1].kw=g.players[0].board[1].kw|4
+    place(mut g,0,10002210)
+    port_unit(mut g,1,90041130,2,2)
+    port_unit(mut g,1,10644110,7,6)
+    g.players[1].board[1].evolved=1
+    port_unit(mut g,1,90041130,2,2)
+    let before=g.mask()
+    assert before.contains(10) && before.contains(42)
+    for i in 16..22 { assert !before.contains(i) }
+    assert g.step(42)
+    for j in 0..2 {
+        let child=g.clone()
+        assert child.mask().contains(45+j) && describe_option(child,45+j).slot==j
+        assert child.step(45+j) && child.players[0].count==2
+        let after=child.mask()
+        assert after.contains(10) && !after.contains(16)
+        for i in 17..20 { assert after.contains(i)==(j==1) }
+        assert !after.contains(20) && !after.contains(21)
+        if j==1 { assert child.step(17) && child.players[1].count==2 }
+    }
+}

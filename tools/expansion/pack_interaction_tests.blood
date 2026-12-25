@@ -1,0 +1,287 @@
+namespace swb
+
+// The 11101310 FAQ starts with the detective at 7/5. One activation of
+// Evidence swaps the printed 5/6 and grants +1 attack in hand.
+test "winterfest::11101310_official_detective_faq_equal_stats_skip_both_grants" {
+    let g=winter_fixture(11101310,10)
+    give(mut g,0,11024110)
+    place(mut g,0,90001210)
+    g.players[0].perm[0].clues=1
+    assert g.step(40)
+    let before=g.players[0].hand[1]
+    assert ((before>>14)&127)==7 && ((before>>7)&127)==5
+    let detective=hand_ref(g.players[0],0,1)
+    assert g.step(1)
+    winter_pick(mut g,detective)
+    winter_return(mut g)
+    use_card(mut g,11024110,false)
+    assert g.players[0].count==2
+    for i in 0..2 {
+        winter_body(g.players[0],i,11024110,7,7)
+        assert g.players[0].board[i].kw==2
+    }
+}
+
+test "winterfest::10361120_elana_loop_stops_after_one_reactive_heal" {
+    let g=winter_fixture(11161310,2)
+    give(mut g,0,11161310)
+    place(mut g,0,90064220)
+    place(mut g,0,10361120)
+    g.players[0].hp=10
+    assert g.step(1) && g.players[0].hp==12 && tape_count(g,16)==2
+    winter_body(g.players[0],1,10361120,4,4)
+    assert g.step(1) && g.players[0].hp==13 && tape_count(g,16)==3
+    winter_body(g.players[0],1,10361120,5,5)
+    assert g.flow.read==g.flow.written && g.flow.top==0
+}
+
+test "winterfest::11121110_enemy_gift_is_relative_to_the_caster" {
+    let g=scenario(23,5)
+    assert g.step(0) && g.active()==1
+    give(mut g,1,11121110)
+    use_card(mut g,11121110,false)
+    assert g.players[0].cards==1 && g.players[1].cards==3
+    check_slot(g.players[0],0,90021350,0)
+    check_slot(g.players[1],1,90021330,1)
+    check_slot(g.players[1],2,90021340,1)
+    assert hand_card(g.players[1],90021350)==9
+}
+
+test "winterfest::11122120_failed_second_summon_does_not_reuse_the_first_binding" {
+    let g=winter_fixture(11122120,7)
+    for _ in 0..3 { place(mut g,0,90001130) }
+    assert g.step(79) && g.players[0].count==5
+    assert g.players[0].cards==1 && g.players[0].evolved_count==1
+    for i in 0..3 { assert (g.players[0].board[i].evolved==0) }
+    winter_body(g.players[0],4,90001130,3,5)
+}
+
+test "winterfest::11124110_silence_removes_both_granted_strike_and_ward_bypass" {
+    let g=winter_fixture(11124110,9)
+    place(mut g,1,10001130)
+    place(mut g,1,10002120)
+    assert g.step(79) && g.mask().contains(10)
+    silence(mut g,0,0)
+    winter_return(mut g)
+    assert !g.mask().contains(10) && g.mask().contains(11) && !g.mask().contains(12)
+    assert g.step(11)
+    assert g.players[1].board[0].hp==2 && g.players[1].board[1].hp==10
+}
+
+test "winterfest::11132310_ward_bypass_ends_when_the_affected_entity_is_replaced" {
+    let g=winter_fixture(11132310,3)
+    place(mut g,0,90021120)
+    place(mut g,1,90001130)
+    assert g.step(1) && g.step(45) && g.mask().contains(10)
+    transform_board(mut g,0,0,definition(90001140).packed)
+    drive(mut g)
+    assert (g.players[0].board[0].ready!=0) && !g.mask().contains(10) && g.mask().contains(11)
+}
+
+test "winterfest::11144120_bouncing_a_summoned_crystal_returns_the_parent" {
+    let g=winter_fixture(11144120,5)
+    g.players[0].maximum=6
+    give(mut g,0,11113310)
+    assert g.step(1) && g.players[0].count==2 && (g.players[0].perm[1].amulet!=0)
+    let crystal=at_board(g,0,1)
+    assert g.step(1)
+    winter_pick(mut g,crystal)
+    assert g.players[0].count==1 && g.players[0].history.lost==0
+    check_slot(g.players[0],0,11144120,4)
+    assert (g.players[0].shown[0]!=0)
+}
+
+test "winterfest::11154110_damage_received_by_the_opponent_does_not_open_your_crest" {
+    let g=winter_fixture(11154110,6)
+    give(mut g,0,11102310)
+    assert g.step(1) && g.players[0].count==2
+    assert g.step(1) && g.step(45)
+    assert g.players[0].count==2 && g.players[1].hp==18
+}
+
+test "winterfest::11172120_a_discounted_artifact_is_eligible_and_retains_hand_stats" {
+    let g=winter_fixture(11172120,3)
+    give(mut g,0,90074110)
+    give(mut g,0,11101310)
+    price_hand(mut g,0,1,Instruction {mode:COST_SET},5)
+    let item=hand_ref(g.players[0],0,1)
+    assert g.step(3)
+    winter_pick(mut g,item)
+    assert g.step(1) && g.step(106)
+    winter_pick(mut g,item)
+    winter_body(g.players[0],1,90074110,10,12)
+    check_slot(g.players[0],0,90074110,5)
+    assert g.players[0].cards==2
+}
+
+test "winterfest::11173110_either_maximum_follower_can_be_drawn_and_lower_costs_never_are" {
+    let have:u64=0
+    for seed in 0..32 {
+        let g=scenario(seed,10)
+        give(mut g,0,11173110)
+        g.players[0].left=3
+        g.deck[0]=definition(11161110).packed
+        g.deck[1]=definition(11132110).packed
+        g.deck[2]=definition(11151110).packed
+        assert g.step(79) && g.players[0].cards==1
+        let chosen=g.players[0].hand[0]>>32
+        assert chosen==11161110 || chosen==11132110
+        have=have|bit_if(chosen==11161110,1)|bit_if(chosen==11132110,2)
+    }
+    assert have==3
+}
+
+test "winterfest::11173310_strict_comparison_is_symmetric_for_the_second_player" {
+    for hp in 9..12 {
+        let g=scenario(34,7)
+        assert g.step(0) && g.active()==1
+        g.players[0].hp=10
+        g.players[1].hp=hp
+        give(mut g,1,11173310)
+        use_card(mut g,11173310,false)
+        assert g.players[1].hp==if hp==9 { 12 } else { hp }
+        assert g.players[0].hp==if hp==11 { 8 } else { 10 }
+    }
+}
+
+test "winterfest::11174120_discard_triggers_resume_only_after_the_entire_hand_leaves" {
+    let g=winter_fixture(11174120,10)
+    give(mut g,0,10643310)
+    give(mut g,0,90021110)
+    give(mut g,0,10643310)
+    assert g.step(1) && tape_count(g,34)==3
+    assert g.players[0].cards==2 && tape_index(g,34,true)<tape_index(g,4,false)
+    for i in 0..2 { check_slot(g.players[0],i,10643310,5) }
+}
+
+test "winterfest::11104120_silence_halts_remaining_step_rewards" {
+    let g=winter_fixture(11104120,10)
+    give(mut g,0,90001110)
+    give(mut g,0,90001110)
+    assert g.step(1) && g.step(1)
+    assert (g.players[0].board[1].kw&2)!=0
+    silence(mut g,0,0)
+    assert g.step(1)
+    assert (g.players[0].board[2].kw&(4|64))==0
+}
+
+test "winterfest::11131110_zero_boost_summons_none_and_high_boost_caps_at_board_space" {
+    let g0=winter_fixture(11131110,4)
+    assert g0.step(1) && g0.players[0].count==1
+    winter_die(mut g0,0,0)
+    assert g0.players[0].count==0
+    let g1=winter_fixture(11131110,4)
+    g1.players[0].spells[0]=6
+    assert g1.step(1) && g1.players[0].count==5
+    for i in 1..5 { assert g1.players[0].board[i].id==90001120 }
+}
+
+test "winterfest::11144110_sets_only_six_plus_deck_costs_and_gates_aoe_on_self_cost" {
+    let g1=winter_fixture(11144110,10)
+    g1.players[0].left=2
+    g1.deck[0]=definition(10002120).packed
+    g1.deck[1]=definition(10001110).packed
+    place(mut g1,1,10002120)
+    assert g1.step(1)
+    assert (g1.deck[0]&127)==5 && (g1.deck[1]&127)==2
+    assert g1.players[1].board[0].hp==10
+    let g2=winter_fixture(11144110,10)
+    price_hand(mut g2,0,0,Instruction {mode:COST_SET},5)
+    place(mut g2,1,10002120)
+    assert g2.step(1) && g2.players[1].board[0].hp==5
+}
+
+test "winterfest::11153110_grants_second_attack_only_once_per_turn_with_self_damage" {
+    let g=winter_fixture(11153110,10)
+    place(mut g,1,10002120)
+    g.players[1].board[0].attack=0
+    assert g.step(1)
+    g.players[0].board[0].entered=0
+    g.players[0].board[0].ready=1
+    g.players[0].board[0].rush=0
+    assert g.step(11)
+    assert g.players[0].hp==19 && g.players[0].board[0].remaining==1
+    assert g.step(10)
+    assert g.players[0].hp==18 && g.players[0].board[0].remaining==0
+}
+
+test "winterfest::11174120_last_words_resummons_into_its_own_freed_slot_on_full_board" {
+    let g=winter_fixture(11174120,10)
+    for _ in 0..4 { place(mut g,0,90001110) }
+    assert g.step(1) && g.players[0].count==5
+    winter_die(mut g,0,4)
+    assert g.players[0].count==5 && g.players[0].board[4].id==11174120
+}
+
+test "winterfest::11114110_super_evolve_immediately_pops_crest_into_evolved_storm_frosty" {
+    let g=winter_fixture(11114110,10)
+    assert g.step(1) && g.players[0].count==2
+    assert g.step(106)
+    assert g.players[0].emblems==0 && g.players[0].count==3
+    let u=g.players[0].board[2]
+    assert u.id==90001120 && (u.evolved!=0) && (u.kw&1)!=0
+}
+
+test "winterfest::11124120_snowman_summon_grows_crest_countdown_and_scales_end_damage" {
+    let g=winter_fixture(11124120,10)
+    give(mut g,0,90001120)
+    place(mut g,1,10002120)
+    assert g.step(79)
+    assert winter_crest(g.players[0],11124120).countdown==3
+    assert g.step(1)
+    assert winter_crest(g.players[0],11124120).countdown==4
+    assert g.step(0)
+    assert g.players[1].board[0].hp==7
+}
+
+test "winterfest::11134110_crest_turn_start_onion_gains_snowman_tribe_and_attack_buff" {
+    let g=winter_fixture(11134110,10)
+    assert g.step(1) && g.step(40)
+    assert winter_crest(g.players[0],11134110).countdown==4
+    winter_return(mut g)
+    let oi=unit_slot(g.players[0],90032110)
+    assert oi<5 && (g.players[0].perm[oi].tribes&(1<<22))!=0
+    let atk_before=g.players[0].board[oi].attack
+    g.players[0].board[oi].ready=1
+    g.players[0].board[oi].rush=0
+    assert g.step(10+6*oi)
+    assert g.players[0].board[oi].attack==atk_before+1
+}
+
+test "winterfest::11104110_crest_ignores_non_neutral_evolutions_and_caps_at_once_per_turn" {
+    let g=winter_fixture(11104110,10)
+    for _ in 0..12 { give(mut g,0,10001110)
+        if g.players[0].cards==9 { break } }
+    for i in 0..12 { g.deck[i]=definition(10001110).packed }
+    g.players[0].left=12
+    assert g.step(1) && g.step(40)
+    assert winter_crest(g.players[0],11104110).cid==11104110
+    place(mut g,0,10061120)
+    place(mut g,0,10001110)
+    g.players[0].ep=1
+    let ep_before=g.players[0].ep
+    let base_atk=g.players[0].board[0].attack
+    advance_follower(mut g,0,1,false,false)
+    drive(mut g)
+    assert g.players[0].ep==ep_before && g.players[0].board[0].attack==base_atk
+    advance_follower(mut g,0,2,false,false)
+    drive(mut g)
+    assert g.players[0].ep==ep_before+1 && g.players[0].board[0].attack==base_atk+1
+    advance_follower(mut g,0,2,true,false)
+    drive(mut g)
+    assert g.players[0].ep==ep_before+1 && g.players[0].board[0].attack==base_atk+1
+}
+
+test "winterfest::11174110_crest_grants_storm_and_ward_only_to_puppets" {
+    let g=winter_fixture(11174110,10)
+    assert g.step(1)
+    assert g.players[0].emblems==1
+    let p=summon_via(mut g,0,definition(90071110).packed,0,true,0)
+    let k=summon_via(mut g,0,definition(90021110).packed,0,true,0)
+    drive(mut g)
+    let pi=locate(g,p)
+    let ki=locate(g,k)
+    assert pi<5 && ki<5
+    assert (g.players[0].board[pi].kw&5)==5
+    assert (g.players[0].board[ki].kw&5)==0
+}

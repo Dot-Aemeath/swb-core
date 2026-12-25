@@ -1,0 +1,464 @@
+namespace swb
+
+priv const JOB_RELEASE:u8=19
+priv const JOB_ENTRIES:u8=20
+priv const JOB_PROGRAM:u8=1
+priv const JOB_EVENTS:u8=2
+priv const JOB_EVENT:u8=3
+priv const JOB_LISTENER:u8=4
+priv const JOB_LISTENER_END:u8=5
+priv const JOB_SETTLE:u8=6
+priv const JOB_PLAYED:u8=7
+priv const JOB_ATTACK:u8=8
+priv const JOB_TURN:u8=9
+priv const JOB_LAST:u8=10
+priv const JOB_EMBLEM:u8=11
+priv const JOB_DISCARD:u8=12
+
+priv const SIGNAL_TEXT:u16=1
+priv const SIGNAL_EVOLVE:u16=2
+priv const SIGNAL_ENHANCED:u16=4
+priv const SIGNAL_COST:u16=8
+priv const SIGNAL_DECREASE:u16=16
+priv const SIGNAL_BANISH:u16=32
+priv const SIGNAL_UNDEAD:u16=64
+priv const SIGNAL_DERIVED:u16=128
+priv const SIGNAL_TOKEN:u16=256
+priv const SIGNAL_CRESTS_ONLY:u16=512
+priv const SIGNAL_SKIP_CRESTS:u16=1024
+priv const SIGNAL_HELD_ENTRY:u16=2048
+
+@overflow(wrap)
+priv fn retain_notice(mut g:Battle,ev:Notice) ->Frame {
+    let n=g.flow.stored
+    assert n<24
+    g.flow.waiting[n]=ev
+    g.flow.stored+=1
+    Frame {tag:JOB_RELEASE,index:byte(n)}
+}
+
+@inline(never)
+priv fn deliver_notice(mut g:Battle,job:Frame) {
+    let ev=g.flow.waiting[job.index.to_u64()]
+    deliver(mut g,ev)
+    schedule_events(mut g)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn restart_entries(mut g:Battle) {
+    g.flow.hold_entry=0
+    for i in 0..g.flow.stored {
+        let ev=g.flow.waiting[i]
+        if (ev.flags&SIGNAL_HELD_ENTRY)!=0 { deliver(mut g,ev) }
+    }
+    schedule_events(mut g)
+}
+
+@overflow(wrap)
+priv fn captured(g:Battle,kind:u8,s:u64,source:u32,id:u64) -> Notice {
+    let c=definition(id)
+    let ev=Notice { kind,seat:byte(s),source,cid:id.to_u32(),cost:byte(c.packed&127),category:c.category,
+        kw:c.original,stamp:g.entities.to_u16(),revision:[g.players[0].revision,g.players[1].revision],boards:[(g.players[0].history.entered+g.players[0].history.auxiliary).to_u16(),(g.players[1].history.entered+g.players[1].history.auxiliary).to_u16()] }
+    for j in 0..g.players[s].nleader {
+        let a=g.players[s].leader[j]
+        if a.faith!=0 && a.stacks!=0 { ev.abilities=a.stacks }
+    }
+    if kind==EV_CARD_DRAWN {
+        let h=hand_slot(g,source)
+        if h<9 { ev.cost=byte(g.players[s].hand[h]&127) }
+    }
+    let i=locate(g,source)
+    if i<5 {
+        let p: view Player = g.players[owner_of(source)]
+        if (p.perm[i].reanimated!=0) { ev.flags=ev.flags|SIGNAL_UNDEAD }
+        ev.tribes=p.perm[i].tribes
+        ev.kw=unit_keywords(p,i)
+        ev.category=board_category(p,i)
+        ev.cost=byte(board_price(p,i))
+    }
+    ev
+}
+
+@inline
+@overflow(wrap)
+priv fn observing(g:Battle) -> bool {
+    (g.trace.enabled!=0) || (g.players[0].has_copies!=0) || (g.players[1].has_copies!=0) ||
+        (g.players[0].listeners|g.players[1].listeners|g.players[0].hand_watch|g.players[1].hand_watch|
+        g.players[0].nleader|g.players[1].nleader)!=0
+}
+
+@overflow(wrap)
+priv fn deliver(mut g:Battle,ev:Notice) {
+    if ev.kind==EV_FOLLOWER_SUMMONED && g.flow.holding!=0 {
+        let at=g.flow.holding.to_u64()-1
+        let job=retain_notice(mut g,ev)
+        if g.played.category==CARD_SPELL {
+            g.played.snapshot=job.index+1
+        } else { g.flow.stack[at]=job }
+        g.flow.holding=0
+        return
+    }
+    if ev.kind==EV_FOLLOWER_SUMMONED && (g.flow.hold_entry!=0) {
+        let entry=ev
+        entry.flags=entry.flags|SIGNAL_HELD_ENTRY
+        retain_notice(mut g,entry)
+        return
+    }
+    if (g.trace.enabled!=0) { trace_notice(mut g,ev) }
+    let n=g.flow.written
+    assert n-g.flow.read<64
+    g.flow.emitted[n&63]=ev
+    g.flow.written+=1
+}
+
+priv fn announce(mut g:Battle,kind:u8,s:u64,source:u32,id:u64) {
+    if !observing(g) { return }
+    let ev=captured(g,kind,s,source,id)
+    deliver(mut g,ev)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn suspend_callback(mut g:Battle) {
+    // Even a combo/cooperation event without a subscriber occupies the
+    // suspended event stack when a play first pauses before settlement.
+    if (g.flow.accounting!=0) || g.flow.dispatch!=0 { g.flow.awaiting_dispatch=1 }
+    if g.flow.dispatch==0 || g.flow.defer_events!=0 { return }
+    let i=g.flow.top
+    while i>0 {
+        let job=g.flow.stack[i-1]
+        if job.tag==JOB_EVENT {
+            if job.phase!=3 && job.phase!=4 {
+                let slot=byte(i)
+                let depth=g.flow.suspended
+                if (depth==0 || g.flow.suspended_stack[depth-1]!=slot) && depth<8 {
+                    g.flow.suspended_stack[depth]=slot
+                    g.flow.suspended=depth+1
+                }
+            }
+            return
+        }
+        i-=1
+    }
+}
+
+@overflow(wrap)
+priv fn schedule_events(mut g:Battle) {
+    while g.flow.suspended!=0 && g.flow.defer_events==0 {
+        // A completed choice reopens the innermost suspended event after its
+        // selected operation, before the next sentence of the source program.
+        g.flow.suspended-=1
+        let slot=g.flow.suspended_stack[g.flow.suspended].to_u64()
+        if slot==0 { continue }
+        let i=slot-1
+        if i<g.flow.top && g.flow.stack[i].tag==JOB_EVENT {
+            let resume=g.flow.stack[i]
+            g.flow.stack[i]=Frame {tag:JOB_EVENTS}
+            stage(mut g,resume)
+            break
+        }
+    }
+    if g.flow.read!=g.flow.written && g.flow.defer_events==0 {
+        stage(mut g,Frame { tag:JOB_EVENTS })
+    }
+}
+
+@overflow(wrap)
+priv fn submit(mut g:Battle,f:Frame) {
+    if f.pc==0 { return }
+    let job=f
+    job.tag=JOB_PROGRAM
+    job.mark=g.flow.bound.to_u16()
+    if job.scope==0 {
+        job.scope=byte(g.flow.top+1)
+        job.flags=job.flags|8
+    } else { job.flags=job.flags&65527 }
+    g.flow.running+=1
+    stage(mut g,job)
+}
+
+priv fn delegate(mut g:Battle,f:Frame,pc:u16) {
+    let branch=f
+    branch.pc=pc
+    branch.repeat=0
+    branch.flags=branch.flags&65407
+    branch.merge=0
+    submit(mut g,branch)
+}
+
+priv fn react_source(mut g:Battle,ev:Notice,trigger:u8,reverse:bool) {
+    let s=if reverse { 1-ev.seat.to_u64() } else { ev.seat.to_u64() }
+    let source=if reverse { ev.target } else { ev.source }
+    let id=if reverse { ev.other.to_u64() } else { ev.cid.to_u64() }
+    let i=locate(g,source)
+    if i<5 && (g.players[s].perm[i].silenced!=0) { return }
+    let f=frame_for(g,s,source,id,trigger)
+    f.target=if reverse { ev.source } else { ev.target }
+    submit(mut g,f)
+}
+
+priv fn dispatch_source(mut g:Battle,ev:Notice) {
+    if ev.kind==EV_ATTACK_DECLARED {
+        let i=locate(g,ev.source)
+        let s=ev.seat.to_u64()
+        if i<5 && g.players[s].perm[i].granted_attack!=0 {
+            let f=frame_for(g,s,ev.source,ev.cid.to_u64(),TR_ATTACK)
+            f.pc=g.players[s].perm[i].granted_attack
+            f.target=ev.target
+            submit(mut g,f)
+        }
+        react_source(mut g,ev,TR_ATTACK,false)
+    }
+    if ev.kind==EV_COMBAT_STARTED { react_source(mut g,ev,TR_CLASH,false) }
+    if ev.kind==EV_FOLLOWER_EVOLVED || ev.kind==EV_FOLLOWER_SUPER_EVOLVED {
+        let sup=ev.kind==EV_FOLLOWER_SUPER_EVOLVED
+        if (ev.flags&SIGNAL_TEXT)!=0 {
+            react_source(mut g,ev,if sup { TR_SUPER_EVOLVE } else { TR_EVOLVE },false)
+        }
+        if sup { react_source(mut g,ev,TR_SELF_SUPER_EVOLVED,false) }
+        if (ev.flags&SIGNAL_EVOLVE)!=0 { react_source(mut g,ev,TR_SELF_EVOLVED,false) }
+    }
+}
+
+priv fn scope_matches(r:Reactions,ev:Notice,s:u64,active:u64,source:u32) -> bool {
+    if r.event!=ev.kind && !(ev.kind==EV_FOLLOWER_SUPER_EVOLVED && (ev.flags&SIGNAL_EVOLVE)!=0 &&
+        r.event==EV_FOLLOWER_EVOLVED) { return false }
+    if r.owner==WHO_OWNER_EVENT && ev.seat.to_u64()!=s { return false }
+    if r.owner==WHO_OPPONENT_EVENT && ev.seat.to_u64()==s { return false }
+    if r.turn==WHEN_OWNER_TURN && s!=active { return false }
+    if r.turn==WHEN_OPPONENT_TURN && s==active { return false }
+    if r.relation==REL_SELF && source!=ev.source { return false }
+    if r.relation==REL_OTHER && (ev.source==0 || ev.source==source) { return false }
+    true
+}
+
+@overflow(wrap)
+priv fn event_filter(ev:Notice,code:u16) ->bool {
+    if code==0 { return true }
+    let f=FILTERS[code.to_u64()]
+    if ev.tribes!=0 {
+        if f.except_tribe!=0 && (ev.tribes&(1<<f.except_tribe.to_u32()))!=0 { return false }
+        if (ev.tribes&(1<<f.tribe.to_u32()))!=0 { f.tribe=0 }
+    }
+    if (ev.flags&SIGNAL_UNDEAD)!=0 {
+        if f.except_tribe==6 { return false }
+        if f.tribe==6 { f.tribe=0 }
+    }
+    if !test_flag(f.enhanced,(ev.flags&SIGNAL_ENHANCED)!=0) || !test_flag(f.changed,(ev.flags&SIGNAL_COST)!=0) ||
+        !test_flag(f.reduced,(ev.flags&SIGNAL_DECREASE)!=0) || (f.banished!=0 && (ev.flags&SIGNAL_BANISH)==0) { return false }
+    if f.current!=0 && (ev.cost>=16 || (f.current.to_u64()&(1<<ev.cost.to_u64()))==0) { return false }
+    let t=book_index(ev.cid.to_u64())
+    let c=BOOK[t]
+    t!=0 && match_info(f,t,ev.category,c.packed&127,(c.packed>>7)&127,ev.kw)
+}
+
+priv fn passes_event(g:Battle,ev:Notice,filter:u16) ->bool {
+    if filter==0 { return true }
+    if ev.kind!=EV_CARD_FUSED {
+        if ev.kind==EV_FOLLOWER_SUMMONED {
+            let i=locate(g,ev.source)
+            if i<5 {
+                let live=ev
+                live.kw=unit_keywords(g.players[owner_of(ev.source)],i)
+                return event_filter(live,filter)
+            }
+        }
+        return event_filter(ev,filter)
+    }
+    for i in 0..ev.amount.to_u64() {
+        let m=g.materials.rows[ev.materials.to_u64()+i]
+        if match_entry(filter,BOOK[m.token.to_u64()].packed) { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn capture_watch(mut g:Battle,ev:Notice,s:u64,id:u64,source:u32,zone:u8,start:u64,tag:u8) {
+    let index=start
+    if index==0 { return }
+    loop {
+        let r=REACTIONS[index]
+        if r.zone==zone && scope_matches(r,ev,s,g.active(),source) && passes_event(g,ev,r.filter) {
+            let f=Frame { tag,seat:byte(s),source,id:id.to_u32(),event:ev.source,event_id:ev.cid,
+                target:ev.target,saved:ev.snapshot,event_cost:ev.cost,pc:r.body,limit:index.to_u16(),price:byte(definition(id).packed&127) }
+            if ev.kind==EV_TURN_ENDED && zone==ZONE_HAND && s==ev.seat.to_u64() && source>>4<=ev.other {
+                f.health=ev.amount
+                f.flags=f.flags|1024
+            }
+            if ev.kind==EV_TURN_ENDED && zone==ZONE_BOARD {
+                let saved=frame_for(g,s,source,id,TR_TURN_END)
+                f.attack=saved.attack
+                f.health=saved.health
+                f.data=saved.data
+                f.flags=saved.flags|512
+                if condition(g,f,r.condition,0) { stage(mut g,f) }
+            } else { stage(mut g,f) }
+        }
+        if r.more==0 { break }
+        index+=1
+    }
+}
+
+@overflow(wrap)
+priv fn order_frames(mut g:Battle,base:u64) {
+    let count=g.flow.top-base
+    for i in 0..(count/2) {
+        let other=base+count-i-1
+        let temp=g.flow.stack[base+i]
+        g.flow.stack[base+i]=g.flow.stack[other]
+        g.flow.stack[other]=temp
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn enqueue_listeners(mut g:Battle,ev:Notice) {
+    if !observing(g) { return }
+    if (g.players[0].has_copies!=0) || (g.players[1].has_copies!=0) { copy_observer(mut g,ev) }
+    let base=g.flow.top
+    stage(mut g,Frame { tag:JOB_LISTENER_END })
+    for side in 0..2 {
+        let s=g.active()^side
+        if g.players[s].listeners!=0 && ev.kind!=EV_TURN_ENDED {
+            for i in 0..g.players[s].count {
+                let u=g.players[s].board[i]
+                if u.listens==0 || u.serial>ev.boards[s].to_u32() || (g.players[s].perm[i].silenced!=0) { continue }
+                let start=definition(u.id).reactions.to_u64()
+                capture_watch(mut g,ev,s,u.id,object(REF_BOARD,s,u.serial),ZONE_BOARD,start,JOB_LISTENER)
+            }
+        }
+        if g.players[s].hand_watch!=0 {
+            for i in 0..g.players[s].cards {
+                let key=g.players[s].held[i].entity
+                if key>ev.stamp.to_u32() || g.players[s].held[i].revision>ev.revision[s] { continue }
+                let id=g.players[s].hand[i]>>32
+                let start=definition(id).reactions.to_u64()
+                if start==0 { continue }
+                capture_watch(mut g,ev,s,id,object(REF_HAND,s,key),ZONE_HAND,start,JOB_LISTENER)
+            }
+        }
+        for i in 0..g.players[s].nleader {
+            let a=g.players[s].leader[i]
+            if a.entity>ev.stamp.to_u32() { continue }
+            let id=a.cid.to_u64()
+            let key=if a.faith==0 { REF_EMBLEM } else { REF_FAITH }
+            let start=definition(id).reactions.to_u64()
+            capture_watch(mut g,ev,s,id,object(key,s,a.entity),ZONE_LEADER_AREA,start,JOB_LISTENER)
+        }
+    }
+    if g.flow.top==base+1 {
+        g.flow.top=base
+        return
+    }
+    order_frames(mut g,base+1)
+    g.flow.defer_events+=1
+}
+
+priv fn leader_slot(g:Battle,source:u32) -> u64 {
+    let s=owner_of(source)
+    for i in 0..g.players[s].nleader {
+        if g.players[s].leader[i].entity==(source>>4) { return i }
+    }
+    12
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn listen(mut g:Battle,job:Frame) {
+    let s=job.seat.to_u64()
+    let r=REACTIONS[job.limit.to_u64()]
+    let f=job
+    let used:u8=0
+    let done:u16=0
+    let i:u64=0
+    let z=area(f.source)
+    if z==REF_BOARD {
+        i=locate(g,f.source)
+        if i==5 || g.players[s].board[i].id!=f.id.to_u64() || (g.players[s].perm[i].silenced!=0) {
+            if (f.flags&512)!=0 { f.source=0
+                submit(mut g,f) }
+            return
+        }
+        used=g.players[s].perm[i].activated
+        done=g.players[s].perm[i].progress
+    } else if z==REF_HAND {
+        i=hand_slot(g,f.source)
+        if i==9 || g.players[s].hand[i]>>32!=f.id.to_u64() { return }
+        used=g.players[s].held[i].activated
+        done=g.players[s].held[i].progress
+        f.spells=g.players[s].spells[i]
+    } else {
+        i=leader_slot(g,f.source)
+        if i==12 { return }
+        used=g.players[s].leader[i].activated
+        done=g.players[s].leader[i].progress
+    }
+    if (r.once!=0 && used.to_u64()==g.turn) || (r.limit!=0 && done>=r.limit.to_u16()) { return }
+    if (f.flags&512)==0 && !condition(g,f,r.condition,0) { return }
+    if r.once!=0 { used=byte(g.turn) }
+    if r.period!=0 || r.limit!=0 { done+=1 }
+    if z==REF_BOARD {
+        g.players[s].perm[i].activated=used
+        g.players[s].perm[i].progress=done
+    } else if z==REF_HAND {
+        g.players[s].held[i].activated=used
+        g.players[s].held[i].progress=done
+    } else {
+        g.players[s].leader[i].activated=used
+        g.players[s].leader[i].progress=done
+    }
+    f.active=if r.period!=0 { byte(1+(done.to_u64()-1)%r.period.to_u64()) } else { byte(done.to_u64()) }
+    submit(mut g,f)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn next_notice(mut g:Battle) {
+    if g.flow.defer_events!=0 { return }
+    if g.flow.read==g.flow.written {
+        if g.flow.dispatch==0 { g.flow.awaiting_dispatch=0 }
+        if g.flow.dispatch==0 && g.flow.pending_death!=0 {
+            finish_damage(mut g)
+            schedule_events(mut g)
+        }
+        return
+    }
+    if g.flow.activating!=0 && g.flow.emitted[g.flow.read&63].kind==EV_AMULET_DESTROYED { return }
+    let cursor=g.flow.dispatch
+    assert cursor<16
+    g.flow.events[cursor]=g.flow.emitted[g.flow.read&63]
+    g.flow.read+=1
+    g.flow.dispatch+=1
+    stage(mut g,Frame {tag:JOB_EVENTS})
+    stage(mut g,Frame {tag:JOB_EVENT,index:byte(cursor)})
+    if (g.flow.events[cursor].flags&SIGNAL_CRESTS_ONLY)==0 {
+        faith_event(mut g,g.flow.events[cursor])
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn next_stage(mut g:Battle,job:Frame) {
+    let ev=g.flow.events[job.index.to_u64()]
+    let next=job
+    if job.phase==0 {
+        next.phase=if ev.kind==EV_COMBAT_STARTED { 1 } else { 2 }
+        stage(mut g,next)
+        dispatch_source(mut g,ev)
+    } else if job.phase==1 {
+        next.phase=2
+        stage(mut g,next)
+        react_source(mut g,ev,TR_CLASH,true)
+    } else if job.phase==2 {
+        next.phase=3
+        stage(mut g,next)
+        if (ev.flags&SIGNAL_CRESTS_ONLY)==0 { enqueue_listeners(mut g,ev) }
+    } else if job.phase==3 && ev.kind!=EV_TURN_STARTED && ev.kind!=EV_TURN_ENDED {
+        next.phase=4
+        stage(mut g,next)
+        if (ev.flags&SIGNAL_SKIP_CRESTS)==0 { collect_emblems(mut g,ev,false) }
+    } else {
+        g.flow.dispatch-=1
+    }
+}

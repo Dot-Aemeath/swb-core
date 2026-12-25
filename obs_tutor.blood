@@ -1,0 +1,184 @@
+namespace swb
+
+// Public evidence is kept independently of the identities and positions that
+// the engine actually drew. A group identifies a single distinct-name draw.
+@repr(C) @derive(Copy)
+priv struct Tutor {
+    source:u16=0
+    filter:u16=0
+    price:u8=255
+    group:u8=0
+    step:u16=0
+    spec:DeclaredFilter=DeclaredFilter {}
+    names:[u16;4]=[0;4]
+}
+
+priv fn add_tutor(mut h:History,f:Frame,op:Instruction,price:u64,group:u8) {
+    if op.filter==0 && op.cost_expr==0 { return }
+    let source=(token(f.id.to_u64())+1).to_u16()
+    let exact=if op.cost_expr==0 { 255 } else { byte(std.num.min(price,254)) }
+    assert record_tutor(mut h,Tutor {source,filter:op.filter,price:exact,group,step:h.deck_step})
+}
+
+priv fn tutor_filter(t:Tutor) ->Filter {
+    let f=if t.filter!=0 { FILTERS[t.filter.to_u64()] } else { declared_filter(t.spec) }
+    if t.price!=255 { f.lower=t.price
+        f.upper=t.price+1 }
+    f
+}
+
+priv fn tutor_match(t:Tutor,word:u64) ->bool {
+    let f=tutor_filter(t)
+    let tok=token(word>>32)
+    if !tutor_identity(t,tok) { return false }
+    let c=BOOK[tok]
+    let price=if f.base_cost!=0 { c.packed&127 } else { word&127 }
+    match_info(f,tok,c.category,price,(word>>7)&127,intrinsic(c))
+}
+
+priv fn tutor_reveal(t:Tutor,tok:u64,paid:u8) ->bool {
+    let f=tutor_filter(t)
+    let c=BOOK[tok]
+    if !tutor_identity(t,tok) { return false }
+    let hp=(c.packed>>7)&127
+    if match_info(f,tok,c.category,c.packed&127,hp,intrinsic(c)) { return true }
+    paid!=255 && f.base_cost==0 && match_info(f,tok,c.category,paid.to_u64(),hp,intrinsic(c))
+}
+
+priv fn tutor_compatible(h:History,source:u16,tok:u64) ->bool {
+    if source==0 { return true }
+    let c=BOOK[tok]
+    let any=false
+    for i in 0..h.tutor_count {
+        let t=h.tutors[i]
+        if t.source!=source { continue }
+        any=true
+        if !tutor_identity(t,tok) { continue }
+        let f=tutor_filter(t)
+        f.lower=0
+        f.upper=0
+        f.costs=0
+        f.life_min=0
+        f.life_max=0
+        if match_info(f,tok,c.category,0,0,intrinsic(c)) { return true }
+    }
+    !any
+}
+
+priv fn tutor_subset(a:Tutor,b:Tutor) ->bool {
+    if a.filter!=0 && a.filter==b.filter && a.price==b.price { return true }
+    for tok in 1..BOOK.len() {
+        if tutor_reveal(a,tok,255) && !tutor_reveal(b,tok,255) { return false }
+    }
+    true
+}
+
+priv fn material_possible(t:Tutor,filter:u16) ->bool {
+    if filter==0 { return true }
+    for tok in 1..BOOK.len() {
+        if tutor_reveal(t,tok,255) && match_entry(filter,BOOK[tok].packed) { return true }
+    }
+    false
+}
+
+// A visible exit can consume any compatible tutor. Retain a weaker
+// guarantee in preference to assigning a secret slot to a stronger one.
+priv fn retire_tutors(mut h:History,tok:u64,paid:u8,material:u16) {
+    if h.tutor_count==0 { return }
+    let hits:u64=0
+    for i in 0..h.tutor_count {
+        let t=h.tutors[i]
+        let ok=if tok!=0 { tutor_reveal(t,tok,paid) } else { material_possible(t,material) }
+        if ok { hits=hits|(1<<i) }
+    }
+    if hits==0 { return }
+    let remove=hits
+    if (hits&(hits-1))!=0 {
+        for i in 0..h.tutor_count {
+            if (hits&(1<<i))==0 { continue }
+            let t=h.tutors[i]
+            for j in 0..h.tutor_count {
+                if i==j || (hits&(1<<j))==0 { continue }
+                let u=h.tutors[j]
+                if tutor_subset(u,t) && (j<i || !tutor_subset(t,u)) {
+                    remove=remove^(1<<i)
+                    break
+                }
+            }
+        }
+    }
+    let n:u64=0
+    for i in 0..h.tutor_count {
+        if (remove&(1<<i))!=0 { continue }
+        if n!=i { h.tutors[n]=h.tutors[i] }
+        n+=1
+    }
+    h.tutor_count=n
+}
+
+@overflow(wrap)
+priv fn tutor_slots(h:History,mut out:[u8]) {
+    if h.tutor_count==0 || out.len()<272 { return }
+    for i in 0..std.num.min(h.tutor_count,6) {
+        let t=h.tutors[h.tutor_count-i-1]
+        let f=tutor_filter(t)
+        let j=200+12*i
+        put16(mut out,j,t.source.to_u64())
+        if f.card!=0 { put16(mut out,j+2,f.card.to_u64()+1) }
+        out[j+4]=if f.category==0 { 8 } else if f.category==CARD_AMULET { 4 } else { f.category }
+        out[j+5]=if f.leader==0 { 255 } else { f.leader-1 }
+        out[j+6]=if f.lower==0 && t.price==255 { 255 } else { f.lower }
+        out[j+7]=if f.upper==0 { 255 } else { f.upper-1 }
+        if f.costs!=0 {
+            let min:u8=255
+            for k in 0..16 {
+                if (f.costs.to_u64()&(1<<k))==0 { continue }
+                min=std.num.min(min,byte(k))
+                out[j+7]=byte(k)
+            }
+            out[j+6]=min
+        }
+        out[j+8]=if f.life_min==0 { 255 } else { f.life_min }
+        out[j+9]=if f.life_max==0 { 255 } else { f.life_max-1 }
+        out[j+10]=if f.tribe==0 { 255 } else { f.tribe }
+        out[j+11]=byte(1 | bit_if(f.tribe!=0,2) | bit_if(f.keyword!=0,4) | bit_if(f.card!=0,8) |
+            bit_if(f.allowed!=0 || f.name!=0 || t.names[0]!=0,16) | bit_if(f.base_cost!=0,32) | bit_if(f.costs!=0,64) |
+            bit_if(f.life_min!=0 || f.life_max!=0,128))
+    }
+}
+
+// Most searches use a compiled filter. A restored public constraint may
+// instead contain an explicit intersection of price, name and ability.
+priv fn tutor_identity(t:Tutor,tok:u64) ->bool {
+    if t.names[0]==0 { return true }
+    for name in t.names { if name.to_u64()==tok { return true } }
+    false
+}
+
+priv fn record_tutor(mut h:History,t:Tutor) ->bool {
+    if h.tutor_count>=h.tutors.len() || t.filter.to_u64()>=FILTERS.len() { return false }
+    h.tutors[h.tutor_count]=t
+    h.tutor_count+=1
+    true
+}
+
+@repr(C) @derive(Copy)
+priv struct DeclaredFilter {
+    card:u16=0
+    name:u16=0
+    keyword:u16=0
+    costs:u16=0
+    category:u8=0
+    leader:u8=0
+    tribe:u8=0
+    base_cost:u8=0
+    lower:u8=0
+    upper:u8=0
+    life_min:u8=0
+    life_max:u8=0
+}
+
+priv fn declared_filter(d:DeclaredFilter) ->Filter {
+    Filter {card:d.card,name:d.name,keyword:d.keyword,costs:d.costs,category:d.category,leader:d.leader,
+        tribe:d.tribe,base_cost:d.base_cost,lower:d.lower,upper:d.upper,life_min:d.life_min,life_max:d.life_max}
+}

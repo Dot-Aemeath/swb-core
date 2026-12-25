@@ -1,0 +1,87 @@
+namespace swb
+
+// The suffix stores the hand in reverse draw order. The live deck is
+// always a contiguous prefix, so returning cards needs no allocation.
+pub struct Opening {
+    priv cards: [u64; 80]
+    priv size: [u64; 2]
+    priv rng: Mt
+    first: u64
+    priv exchanges: u64 = 0
+    priv replaced: u64 = 0
+    priv sequence:[u8;8]=[0;8]
+}
+
+pub fn SeedTable.deal(base: SeedTable, decks: [u64], seed: u64) -> Option<Opening> {
+    deal_sized(base,decks,seed,2,40,40)
+}
+
+priv fn deal_first(base: SeedTable,decks: [u64],seed: u64,first_seat: u64) -> Option<Opening> {
+    // Packed card words are never zero. Only custom games pad a short
+    // deck with zeroes. The raw SeedTable API still shuffles all 80 words.
+    if decks.len()!=80 { return .None }
+    let a:u64=40
+    let b:u64=40
+    while a>0 && decks[a-1]==0 { a-=1 }
+    while b>0 && decks[39+b]==0 { b-=1 }
+    deal_sized(base,decks,seed,first_seat,a,b)
+}
+
+priv fn deal_sized(base:SeedTable,decks:[u64],seed:u64,first_seat:u64,a:u64,b:u64) -> Option<Opening> {
+    if decks.len()!=80 || first_seat>2 || a<4 || b<4 || a>40 || b>40 { return .None }
+    let rng = base.seed(seed)
+    let first=if first_seat<2 { first_seat } else { rng.below(2) }
+    let cards: [u64; 80] = [0; 80]
+    for i in 0..80 { cards[i] = decks[i] }
+    rng.shuffle(mut cards[0..a])
+    rng.shuffle(mut cards[40..40+b])
+    .Some(Opening { cards, rng, first, size: [a,b] })
+}
+
+pub fn Opening.active(g: Opening) -> u64 { g.first ^ (g.exchanges & 1) }
+
+pub fn Opening.exchange(mut g: Opening, seat: u64, mask: u64) -> bool {
+    if g.exchanges >= 2 || seat != g.active() || mask >= 16 { return false }
+    let start = 40 * seat
+    let left = g.size[seat] - 4
+    if left<4 && !mulligan_mask(4,left).contains(45+mask) { return false }
+    let top = start + left
+    let returned: [u64; 4] = [0; 4]
+    let count: u64 = 0
+    for i in 0..4 {
+        if (mask & (1 << i)) != 0 {
+            let slot = top + 3 - i
+            returned[count] = g.cards[slot]
+            count += 1
+            g.sequence[seat*4+i]=byte(g.replaced+count)
+            g.cards[slot] = g.cards[top - count]
+        }
+    }
+    for j in 0..count { g.cards[top - count + j] = returned[j] }
+    g.rng.shuffle(mut g.cards[start..top])
+    g.replaced+=count
+    g.exchanges += 1
+    true
+}
+
+pub fn Opening.hand(g: Opening, seat: u64, slot: u64) -> u64 {
+    g.cards[seat * 40 + g.size[seat] - 1 - slot]
+}
+
+pub fn Opening.deck(g: Opening, seat: u64, index: u64) -> u64 {
+    g.cards[seat * 40 + index]
+}
+
+test "invalid exchanges preserve turn order" {
+    let base = SeedTable.new()
+    let decks: [u64; 80] = [1; 80]
+    let .Some(g) = base.deal(decks, 0) else { assert false
+        return }
+    let first = g.first
+    assert !g.exchange(1 - first, 0)
+    assert !g.exchange(first, 16)
+    assert g.exchange(first, 15)
+    assert g.exchange(1 - first, 0)
+    assert !g.exchange(first, 0)
+    assert g.active() == first
+}

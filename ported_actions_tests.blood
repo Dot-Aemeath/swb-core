@@ -1,0 +1,277 @@
+namespace swb
+
+priv fn port_action_game(s:u64) ->Battle {
+    let g=fixture_start(s,33,10001110)
+    g.players[0].class_id=4
+    g.players[1].class_id=5
+    g.players[s].turns=1
+    assert decide(g)==s
+    g
+}
+
+priv fn port_hand_game(s:u64,ids:[u64]) ->Battle {
+    let g=port_action_game(s)
+    g.players[s].cards=0
+    g.players[s].mana=10
+    g.players[s].maximum=10
+    for id in ids { give(mut g,s,id) }
+    g
+}
+
+priv fn port_replace_slot(mut p:Player,slot:u64,card:u64) {
+    if hand_listener(p.hand[slot]>>32) { p.hand_watch-=1 }
+    p.hand[slot]=card
+    p.held[slot]=CardState {entity:p.held[slot].entity}
+    if hand_listener(card>>32) { p.hand_watch+=1 }
+}
+
+priv fn port_opponent_request(s:u64,grave:bool) ->Battle {
+    let g=port_action_game(s)
+    let q=Request {kind:if grave { SELECT_GRAVE } else { SELECT_HAND },seat:byte(s),count:1}
+    if grave {
+        g.entities+=1
+        bury(mut g.players[1-s].history,10001110,8,false,g.entities.to_u32())
+        g.players[1-s].history.arrivals=0
+        q.objects[0]=object(REF_GRAVE,1-s,1)
+    } else { q.objects[0]=hand_ref(g.players[1-s],1-s,0) }
+    assert install_scenario_choice(mut g,q)
+    g
+}
+
+test "action_contract::choices_address_an_opposing_slot_without_describing_the_card" {
+    for s in 0..2 {
+        for i in 0..2 {
+            let g=port_opponent_request(s,i==1)
+            let v=describe_option(g,if i==1 { 63 } else { 45 })
+            assert v.valid && v.hidden && v.owner.to_u64()==1-s && v.slot==0
+            assert v.zone==if i==1 { REF_GRAVE } else { REF_HAND }
+            assert v.id==0 && v.entity==0 && v.cost==0 && v.label==0
+        }
+    }
+}
+
+test "action_contract::opposing_choice_identity_does_not_reenter_policy_inputs" {
+    for s in 0..2 {
+        for i in 0..2 {
+            let g=port_opponent_request(s,i==1)
+            let old=port_legacy(g,s)
+            let v=port_observation(g,s)
+            assert port_u16(old,226)==0 && old[225]==255
+            assert port_u16(v,562)==0 && v[564]==255
+            assert v[561]==if i==1 { 0 } else { 255 }
+        }
+    }
+}
+
+priv fn port_grave_prompt(s:u64) ->Battle {
+    let g=port_action_game(s)
+    for i in 1..BOOK.len() {
+        let c=BOOK[i]
+        if c.collectible==0 { continue }
+        g.entities+=1
+        bury(mut g.players[s].history,c.packed>>32,10,false,g.entities.to_u32())
+        if g.players[s].history.gy==35 { break }
+    }
+    g.players[s].history.arrivals=0
+    port_text(mut g,s,999101,TR_FANFARE)
+    assert g.request.kind==SELECT_GRAVE && g.request.count==35
+    g
+}
+
+// The Rust engine excludes the UI page. BLOOD keeps it on the request.
+// Normalize only that cursor (and its cached buttons) for the engine key.
+priv fn port_core_key(g:Battle) ->u64 {
+    let copy=g.clone()
+    if copy.request.kind==SELECT_GRAVE && copy.request.count!=0 {
+        copy.request.page=0
+        grave_page(mut copy)
+    }
+    state_key(copy)
+}
+
+test "action_contract::replay_fingerprint_distinguishes_pages_even_if_the_engine_did_not_step" {
+    for s in 0..2 {
+        let g=port_grave_prompt(s)
+        let initial=state_key(g)
+        let core=port_core_key(g)
+        assert g.step(62)
+        assert port_core_key(g)==core && state_key(g)!=initial
+        assert g.step(61) && state_key(g)==initial
+    }
+}
+
+test "action_contract::all_graveyard_pages_refer_to_the_card_delivered_to_the_hand" {
+    for s in 0..2 {
+        let g=port_grave_prompt(s)
+        let opponent=public_key(g,1-s)
+        let first=public_key(g,s)
+        let start=state_key(g)
+        let seen:[u64;35]=[0;35]
+        let n:u64=0
+        for page in 0..3 {
+            if page>0 {
+                assert g.step(62)
+                assert public_key(g,s)!=first && state_key(g)!=start
+            }
+            assert g.request.page.to_u64()==page && public_key(g,1-s)==opponent
+            let mask=g.mask()
+            assert mask.contains(61)==(page>0) && mask.contains(62)==(page<2)
+            for j in 0..61 { assert !mask.contains(j) }
+            for j in 79..112 { assert !mask.contains(j) }
+            let old=port_legacy(g,s)
+            let modern=port_observation(g,s)
+            for i in 0..16 {
+                let a=63+i
+                let option=page*16+i
+                let offset=560+6*i
+                let tok=port_u16(old,226+4*i)
+                let v4=port_u16(modern,offset+2)
+                assert mask.contains(a)==(option<35)
+                if option>=35 { assert tok==0 && v4==0
+                    continue }
+                let v=describe_option(g,a)
+                assert v.valid && !v.hidden && v.zone==REF_GRAVE && v.index==option
+                assert v.owner.to_u64()==s && v.slot<35
+                let r=g.players[s].history.cemetery[v.slot]
+                let card=BOOK[r.token.to_u64()].packed
+                assert v.id==card>>32 && v.entity==r.entity.to_u64()
+                assert tok==r.token.to_u64() && v4==tok+1
+                assert modern[offset]==5 && modern[offset+1]==byte(i) && modern[offset+4]==byte(card&127)
+                for j in 0..n { assert seen[j]!=v.entity }
+                seen[n]=v.entity
+                n+=1
+                let branch=g.clone()
+                assert branch.step(a)
+                assert branch.request.count==0 && branch.request.page==0
+                let p=branch.players[s]
+                assert p.history.gy==34
+                let j=p.cards-1
+                assert p.hand[j]>>32==v.id && p.held[j].entity.to_u64()==v.entity && (p.shown[j]!=0)
+            }
+            let other_old=port_legacy(g,1-s)
+            let other=port_observation(g,1-s)
+            for j in 224..288 { assert other_old[j]==0 }
+            for j in 560..656 { assert other[j]==0 }
+        }
+        assert n==35 && g.step(61) && g.step(61)
+        assert g.request.page==0 && state_key(g)==start && public_key(g,s)==first
+    }
+}
+
+priv fn port_mode_request(s:u64,id:u64) ->Battle {
+    let g=port_action_game(s)
+    g.players[s].mana=3
+    g.players[s].maximum=3
+    port_replace_slot(mut g.players[s],0,definition(id).packed)
+    g.players[1-s].hp=1
+    assert g.step(1)
+    assert g.request.kind==SELECT_MODE && g.request.count==4 && g.request.need==2
+    g
+}
+
+test "action_contract::different_first_modes_can_change_whether_the_same_next_button_wins" {
+    let face=port_mode_request(0,10852310)
+    let heal=face.clone()
+    assert face.step(45) && heal.step(46)
+    port_equal_mask(face.mask(),heal.mask())
+    port_compare_obs(face,heal,1,true)
+    port_compare_obs(face,heal,0,false)
+    assert face.step(46) && heal.step(46)
+    assert face.winner==0 && heal.winner==2
+}
+
+test "action_contract::choosing_which_copy_receives_a_second_treasure_can_change_lethal" {
+    let cards:[u64;4]=[10324110,10324110,90021320,90021330]
+    for s in 0..2 {
+        let same=port_action_game(s)
+        same.players[s].mana=5
+        same.players[s].maximum=5
+        for i in 0..4 { port_replace_slot(mut same.players[s],i,definition(cards[i]).packed) }
+        same.players[1-s].hp=2
+        assert same.step(79) && same.step(45) && same.step(46) && same.step(0) && same.step(0)
+        assert same.players[s].mana==6 && same.players[s].held[0].fusion==1 && same.materials.size==1
+        let split=same.clone()
+        assert same.step(79) && split.step(82)
+        for _ in 0..2 {
+            port_compare_obs(same,split,s,false)
+            port_compare_obs(same,split,1-s,true)
+            assert state_key(same)!=state_key(split) && public_key(same,1-s)==public_key(split,1-s)
+            port_equal_mask(same.mask(),split.mask())
+            assert same.step(45) && split.step(45)
+        }
+        assert same.step(1) && split.step(1)
+        assert same.winner==s && split.players[1-s].hp==1 && split.winner==2
+    }
+}
+
+test "action_contract::branching_selections_agree_with_a_fresh_step_and_leave_the_parent_intact" {
+    for s in 0..2 {
+        for j in 0..4 {
+            let g=if j==0 { port_action_game(s) } else if j==1 { port_mode_request(s,10353310) } else { port_grave_prompt(s) }
+            if j==3 { assert g.step(62) }
+            let original=port_limited(g)
+            let mask=lane_mask(original)
+            let before=state_key(original.state)
+            for i in 0..112 {
+                let branch=original.clone()
+                if !mask.contains(i) { assert !advance(mut branch,i)
+                    continue }
+                let expected=g.clone()
+                assert expected.step(i) && advance(mut branch,i)
+                assert expected.winner==branch.state.winner && (branch.truncated==0) && branch.steps==original.steps+1
+                port_equal_mask(expected.mask(),lane_mask(branch))
+                assert state_key(expected)==state_key(branch.state)
+            }
+            let invalid=original.clone()
+            assert !advance(mut invalid,0xffffffffffffffff)
+            port_equal_mask(mask,lane_mask(original))
+            assert before==state_key(original.state)
+        }
+    }
+}
+
+test "action_contract::choose_two_preserves_the_original_mode_index_in_each_remaining_option" {
+    let ids:[u64;3]=[10353310,10852310,11043310]
+    for s in 0..2 {
+        for id in ids {
+            let root=port_mode_request(s,id)
+            for first in 0..4 {
+                let g=root.clone()
+                assert g.step(45+first)
+                let old=port_legacy(g,s)
+                let modern=port_observation(g,s)
+                let i:u64=0
+                for pick in 0..4 {
+                    if pick==first { continue }
+                    let v=describe_option(g,45+i)
+                    assert v.valid && v.index==i && v.label==describe_option(root,45+pick).label
+                    assert g.request.objects[i]==root.request.objects[pick]
+                    assert old[225+i*4]==byte(pick) && modern[561+6*i]==byte(pick)
+                    i+=1
+                }
+            }
+        }
+    }
+}
+
+test "action_contract::stale_effect_answers_do_not_consume_the_real_request" {
+    for i in 0..2 {
+        let g=if i==0 { port_mode_request(0,10353310) } else { port_grave_prompt(1) }
+        let action:u64=if i==0 { 45 } else { 63 }
+        assert (g.request.bound!=0) && request_current(g)
+        for kind in 0..2 {
+            let bad=g.clone()
+            if kind==0 { bad.request.scope+=1 }
+            else { bad.request.pc+=1 }
+            let before=state_key(bad)
+            let stale=bad.request
+            assert !request_current(bad) && !bad.step(action)
+            assert bad.request.pc==stale.pc && bad.request.scope==stale.scope
+            assert bad.request.count==stale.count && state_key(bad)==before
+            let l=port_limited(bad)
+            assert !checked_step(mut l,CheckedCommand {tag:CMD_CHOOSE,seat:i.to_i64()})
+            assert state_key(l.state)==before && l.steps==0
+        }
+        assert g.step(action)
+    }
+}

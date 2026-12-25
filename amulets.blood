@@ -1,0 +1,196 @@
+namespace swb
+
+// All entry paths use one slot allocator. The lifetime of the hand entity
+// continues through Crystallize. An ordinary play receives a new entity.
+@inline(never)
+@overflow(wrap)
+priv fn enter_card(mut g:Battle,s:u64,card:u64,mode:u64,derived:bool,played:bool,entity:u32) ->u32 {
+    let i=g.players[s].count
+    if i==5 { return 0 }
+    let id=card>>32
+    let info=definition(id)
+    let form=FORMS[mode]
+    let amulet=form_category(info,form)==CARD_AMULET
+    let crystal=form.kind==MODE_CRYSTALLIZE
+    if amulet {
+        g.players[s].history.auxiliary+=1
+        g.players[s].board[i]=Unit {id,entered:byte(g.turn),generated:bit8(derived),remaining:0}
+    } else {
+        entry(mut g.players[s].history,id,played,g.turn)
+        g.players[s].board[i]=summon(card)
+        g.players[s].board[i].entered=byte(g.turn)
+        g.players[s].board[i].generated=bit8(derived)
+    }
+    g.players[s].count+=1
+    register_unit(mut g,s,i)
+    if !amulet && !played && entity!=0 {
+        g.players[s].board[i].entity=entity
+        g.entities-=1
+    }
+    if amulet {
+        g.players[s].rally-=1
+        let a=Permanent { amulet:1,countdown:info.countdown }
+        if crystal {
+            a.crystal=byte(mode)
+            a.countdown=form.countdown
+            if entity!=0 {
+                g.players[s].board[i].entity=entity
+                g.entities-=1
+            }
+        }
+        g.players[s].perm[i]=a
+    }
+    if !amulet { signal(mut g,EV_COOPERATION_CHANGED,s,at_board(g,s,i),id,1) }
+    at_board(g,s,i)
+}
+
+@overflow(wrap)
+priv fn lost_amulet(mut p:Player,u:Unit,a:Permanent,reason:u64,turn:u64) {
+    bury(mut p.history,u.id,reason,(u.generated!=0),u.entity)
+    flag_arrival(mut p.history,(u.concealed!=0),(a.transformed!=0),(u.source_token!=0))
+    let t=book_index(u.id)
+    let countdown=if a.crystal!=0 { FORMS[a.crystal.to_u64()].countdown } else { BOOK[t].countdown }
+    let flags=(reason-1) | bit_if(a.crystal!=0,16) | (origin_bits(u.id,(u.generated!=0))<<1) | bit_if((u.concealed!=0),128) | bit_if((u.source_token!=0),32)
+    let record=LedgerEntry {token:t.to_u16(),kind:a.crystal,turn:byte(turn),source:countdown,flags:byte(flags),entity:u.entity.to_u16()}
+    p.history.shrines[p.history.lost&63]=record
+    p.history.prior_deaths[p.history.lost&63]=std.num.min(p.history.dead,65535).to_u16()
+    p.history.lost+=1
+}
+
+priv fn change_countdown(mut g:Battle,obj:u32,delta:i64) {
+    let owner=owner_of(obj)
+    if area(obj)==REF_EMBLEM { emblem_clock(mut g,obj,delta,false)
+        return }
+    let j=locate(g,obj)
+    if j==5 { return }
+    let a=g.players[owner].perm[j]
+    if (a.amulet==0) || a.countdown==0 || a.leave_cause!=0 { return }
+    let now=natural(a.countdown.to_i64()-1+delta)
+    g.players[owner].perm[j].countdown=byte(now+1)
+    announce(mut g,EV_AMULET_COUNTDOWN_CHANGED,owner,obj,g.players[owner].board[j].id)
+    if now==0 { mark_dead(mut g,owner,j,5) }
+}
+
+@overflow(wrap)
+priv fn detach(mut p:Player,i:u64) {
+    if p.board[i].listens!=0 { p.listeners-=1 }
+    p.count-=1
+    for j in i..p.count {
+        p.board[j]=p.board[j+1]
+        p.perm[j]=p.perm[j+1]
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn remove_board(mut g:Battle,s:u64,j:u64,reason:u8) {
+    let obj=at_board(g,s,j)
+    let id=g.players[s].board[j].id
+    let f=frame_for(g,s,obj,id,TR_BANISHED)
+    if (g.players[s].perm[j].silenced==0) { submit(mut g,f) }
+    let ev=captured(g,EV_CARD_BANISHED,s,obj,id)
+    ev.flags=ev.flags|SIGNAL_BANISH
+    if ev.category==CARD_FOLLOWER && g.players[1-s].listeners!=0 {
+        ev.snapshot=remember_unit(mut g,s,j)
+    }
+    detach(mut g.players[s],j)
+    note(mut g,33,s,id,0,0,reason.to_u64())
+    log_card(mut g.players[s].history,id,5,g.turn)
+    public_banish(mut g.players[s].history,id,reason)
+    let h=g.players[s].history.banished
+    g.players[s].history.exile[h&15]=book_index(id).to_u16()
+    g.players[s].history.banished+=1
+    let after=(g.flow.turn_deferral!=0) && (g.flow.prior_departure!=0)
+    if observing(g) { deliver(mut g,ev) }
+    ev.kind=EV_ENTITY_LEFT_PLAY
+    if after {
+        // Captured eligibility cannot depend on an opponent's hidden hand.
+        let release=retain_notice(mut g,ev)
+        defer_words(mut g,release)
+    } else if observing(g) { deliver(mut g,ev) }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn merge_stacks(mut g:Battle,s:u64,obj:u32) {
+    let i=locate(g,obj)
+    if i==5 { return }
+    let earth=g.players[s].perm[i].earth!=0
+    let clues=g.players[s].perm[i].clues!=0
+    if !earth && !clues { return }
+    let j:u64=0
+    let count:u64=0
+    while j<g.players[s].count {
+        let a=g.players[s].perm[j]
+        let old=if earth { a.earth } else { a.clues }
+        if old==0 || at_board(g,s,j)==obj { j+=1
+            continue }
+        count+=old.to_u64()
+        remove_board(mut g,s,j,if earth { 2 } else { 1 })
+    }
+    let index=locate(g,obj)
+    if earth {
+        g.players[s].perm[index].earth+=byte(count)
+        if count!=0 {
+            signal(mut g,EV_EARTH_SIGILS_MERGED,s,obj,g.players[s].board[index].id,count)
+            signal(mut g,EV_EARTH_SIGILS_CHANGED,s,obj,g.players[s].board[index].id,count)
+        }
+    }
+    else { g.players[s].perm[index].clues+=byte(count) }
+}
+
+priv fn initialize_stack(mut g:Battle,s:u64,obj:u32,n:u64) {
+    let i=locate(g,obj)
+    if i>=5 || (g.players[s].perm[i].amulet==0) { return }
+    let c=definition(g.players[s].board[i].id)
+    if c.category!=CARD_AMULET { return }
+    if c.tribe==8 {
+        g.players[s].perm[i].earth=byte(n)
+        signal(mut g,EV_EARTH_SIGILS_CHANGED,s,obj,g.players[s].board[i].id,n)
+    }
+    else if c.tribe==21 { g.players[s].perm[i].clues=byte(n) }
+    else { return }
+    if g.flow.running==0 { merge_stacks(mut g,s,obj)
+        return }
+    let top=g.flow.top
+    while top>0 {
+        top-=1
+        if g.flow.stack[top].tag==JOB_PROGRAM && (g.flow.stack[top].flags&8)!=0 {
+            g.flow.stack[top].merge=obj
+            return
+        }
+    }
+    merge_stacks(mut g,s,obj)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn spend_stack(mut g:Battle,f:Frame,op:Instruction,n:u64) {
+    let s=f.seat.to_u64()
+    let clue=op.kind==OP_CONSUME_CLUES
+    let gain=op.kind==OP_ADD_EARTH_SIGILS
+    for j in 0..g.players[s].count {
+        let a=g.players[s].perm[j]
+        let m=if clue { a.clues.to_u64() } else { a.earth.to_u64() }
+        if m==0 { continue }
+        if gain { g.players[s].perm[j].earth=byte(m+n)
+            signal(mut g,EV_EARTH_SIGILS_CHANGED,s,at_board(g,s,j),g.players[s].board[j].id,n)
+            return }
+        if m<n { return }
+        if clue { g.players[s].perm[j].clues=byte(m-n) }
+        else {
+            g.players[s].perm[j].earth=byte(m-n)
+            signal(mut g,EV_EARTH_SIGILS_CHANGED,s,at_board(g,s,j),g.players[s].board[j].id,65536-n)
+        }
+        if m==n { mark_dead(mut g,s,j,if clue { 4 } else { 6 }) }
+        if !clue { announce(mut g,EV_EARTH_RITE_ACTIVATED,s,f.source,f.id.to_u64()) }
+        delegate(mut g,f,op.body)
+        return
+    }
+    if gain && n>0 && g.players[s].count<5 {
+        let source=enter_card(mut g,s,definition(90031210).packed,0,true,false,0)
+        note(mut g,30,s,90031210,0,0,1)
+        initialize_stack(mut g,s,source,n)
+        announce(mut g,EV_AMULET_ENTERED,s,source,90031210)
+    }
+}

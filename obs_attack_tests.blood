@@ -1,0 +1,271 @@
+namespace swb
+
+// Public views used by the attack scenarios have no pending ability. Restore
+// the projected state in the viewing player's coordinate system.
+priv fn attack_view(g:Battle,who:u64,seed:u64) ->Battle {
+    assert g.request.count==0
+    let copy=projection_for(g,who)
+    if who!=0 {
+        let p=copy.players[0].clone()
+        copy.players[0]=copy.players[1].clone()
+        copy.players[1]=p
+        copy.first=1-copy.first
+        for i in 0..40 {
+            copy.deck[i]=copy.deck[40+i]
+            copy.deck[40+i]=0
+        }
+    }
+    let table=SeedTable.new()
+    copy.random=table.seed(seed)
+    copy.seeded=1
+    for i in 0..copy.players[1].left { deck_set(mut copy,1,i,definition(10001110).packed) }
+    build_bag(mut copy,1)
+    copy
+}
+
+priv fn obs_diff_pair(a:[u8],b:[u8],first:u64,second:u64) {
+    assert a.len()==b.len() && first<second && second<a.len()
+    for i in 0..a.len() { assert (a[i]!=b[i])==(i==first || i==second) }
+}
+
+priv fn attack_base(seed:u64) ->Battle {
+    let g=scenario(seed,8)
+    g.turn=15
+    g.players[0].turns=8
+    g.players[0].maximum=8
+    g.players[0].ep=1
+    g.players[0].sep=1
+    g.players[0].left=3
+    g.players[1].turns=7
+    g.players[1].maximum=7
+    g.players[1].left=8
+    for i in 0..80 { g.deck[i]=definition(10001110).packed }
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    g
+}
+
+priv fn attack_reduce(g:Battle,slot:u64,deficit:u16) ->Battle {
+    let table=SeedTable.new()
+    for seed in 0..64 {
+        let next=g.clone()
+        next.random=table.seed(seed)
+        assert next.step(0)
+        assert next.step(0)
+        if next.players[0].perm[slot].minus==deficit { return next }
+    }
+    assert false
+    g.clone()
+}
+
+priv fn attack_floor_position(slot:u64) ->Battle {
+    let g=attack_base(0)
+    g.players[1].hp=2
+    g.deck[0]=definition(10061110).packed
+    g.deck[1]=definition(10002120).packed
+    build_bag(mut g,0)
+    give(mut g,0,10001120)
+    give(mut g,0,10001120)
+    give(mut g,0,10361110)
+    for _ in 0..3 { assert g.step(1) }
+    attack_reduce(g,slot,2)
+}
+
+priv fn evolve_and_attack(g:Battle) ->u64 {
+    let copy=g.clone()
+    assert copy.step(40)
+    assert copy.step(10)
+    copy.winner
+}
+
+test "attack_floor::only_evolving_the_other_ward_deals_two" {
+    let a=attack_floor_position(0)
+    let b=attack_floor_position(1)
+    assert obs_same_legal(a,b)
+    assert evolve_and_attack(a)==2 && evolve_and_attack(b)==0
+    for s in 0..2 {
+        let v:[u8;1024]=[0;1024]
+        let w:[u8;1024]=[0;1024]
+        let x:[u8;1792]=[0;1792]
+        let y:[u8;1792]=[0;1792]
+        obs_check_prefix(a,s,mut v)
+        obs_check_prefix(b,s,mut w)
+        observe(a,s,true,mut x)
+        observe(b,s,true,mut y)
+        obs_diff_pair(v,w,827,828)
+        let k=1652+5*s
+        obs_diff_pair(x,y,k,k+1)
+        assert (v[827].to_u64()>>(4+2*s))==2 && x[k]==2
+    }
+}
+
+test "attack_floor::repeated_attack_reductions_keep_the_display_at_zero_and_survive_both_views" {
+    let base=attack_floor_position(0)
+    let g=attack_reduce(base,0,4)
+    assert g.players[0].board[0].attack==0
+    for s in 0..2 {
+        let v:[u8;1024]=[0;1024]
+        let x:[u8;1792]=[0;1792]
+        obs_check_prefix(g,s,mut v)
+        observe(g,s,true,mut x)
+        assert ((v[827].to_u64()>>(4+2*s))&3)==3
+        assert x[1652+5*s]==4
+    }
+    for i in 0..2 {
+        let copy=if i==0 { g.clone() } else { attack_view(g,0,9) }
+        assert copy.step(106)
+        assert copy.players[0].board[0].attack==0
+        let v:[u8;1024]=[0;1024]
+        let x:[u8;1792]=[0;1792]
+        obs_check_prefix(copy,0,mut v)
+        observe(copy,0,true,mut x)
+        assert ((v[827]>>4)&3)==1 && x[1652]==1
+    }
+}
+
+test "attack_floor::two_node_search_skips_the_ineffective_evolution" {
+    for slot in 0..2 {
+        let base=attack_floor_position(slot)
+        for i in 0..2 {
+            let g=if i==0 { base.clone() } else { attack_view(base,0,15) }
+            let search=Search {left:2}
+            assert dfs(g,mut search,0)
+            assert search.length==2
+            assert search.path[0]==40+(1-slot) && search.path[1]==10+6*(1-slot)
+            for j in 0..search.length { assert g.step(search.path[j]) }
+            assert g.winner==0
+        }
+    }
+}
+
+priv fn attack_twins(first:u64) ->Battle {
+    let g=attack_base(0)
+    g.players[0].left=1
+    g.players[0].mana=0
+    g.players[0].class_id=4
+    g.players[1].class_id=6
+    build_bag(mut g,0)
+    for i in 0..2 {
+        place(mut g,0,10843110)
+        keyword(mut g.players[0].board[i],64)
+        g.players[0].board[i].attack=6
+        g.players[0].board[i].hp=2
+        g.players[0].board[i].max_hp=2
+    }
+    place(mut g,1,10001110)
+    g.players[1].board[0].hp=14
+    g.players[1].board[0].max_hp=14
+    assert g.step(first)
+    g
+}
+
+test "attack_capacity::which_of_the_two_dragons_has_already_attacked" {
+    let a=attack_twins(11)
+    let b=attack_twins(17)
+    assert obs_same_legal(a,b)
+    let x=attack_view(a,0,19)
+    let y=attack_view(b,0,19)
+    assert x.step(11) && y.step(11)
+    assert !x.mask().contains(10) && y.mask().contains(10)
+    for s in 0..2 {
+        let v:[u8;1024]=[0;1024]
+        let w:[u8;1024]=[0;1024]
+        let one:[u8;1792]=[0;1792]
+        let two:[u8;1792]=[0;1792]
+        obs_check_prefix(a,s,mut v)
+        obs_check_prefix(b,s,mut w)
+        observe(a,s,true,mut one)
+        observe(b,s,true,mut two)
+        let j=113+s*60
+        let k=285+s*80
+        obs_diff_pair(v,w,j,j+12)
+        obs_diff_pair(one,two,k,k+16)
+    }
+}
+
+priv fn deny_one(card:u64) ->Battle {
+    let g=attack_base(0)
+    g.players[0].class_id=definition(card).leader.to_u64()
+    g.players[0].hp=4
+    g.players[1].class_id=3
+    g.players[1].ep=0
+    g.players[1].sep=0
+    g.players[1].left=10
+    build_bag(mut g,1)
+    for i in 0..2 {
+        place(mut g,1,10001110)
+        g.players[1].board[i].attack=1+3*i
+        g.players[1].board[i].hp=1
+        g.players[1].board[i].max_hp=1
+        g.players[1].board[i].spent=1
+        g.players[1].board[i].ready=0
+        g.players[1].board[i].remaining=0
+    }
+    give(mut g,0,card)
+    assert g.step(1)
+    if card==10821120 { assert g.step(40) }
+    assert g.request.count==2
+    g
+}
+
+priv fn obs_check_bans(g:Battle,owner:u64,index:u64,units:u8,leader:u8) {
+    for s in 0..2 {
+        let slot=(s^owner)*5+index
+        let v:[u8;1024]=[0;1024]
+        let x:[u8;1792]=[0;1792]
+        obs_check_prefix(g,s,mut v)
+        observe(g,s,true,mut x)
+        let bits=units|(leader<<2)
+        assert ((v[110+slot*12]>>1)&15)==bits
+        assert x[1665+slot]==bits
+    }
+}
+
+test "attack_capacity::freezing_the_wrong_exhausted_follower_allows_lethal_next_turn" {
+    let cards:[u64;3]=[10552120,10821120,10132320]
+    for card in cards {
+        let weak=deny_one(card)
+        let strong=weak.clone()
+        assert weak.step(45) && strong.step(46)
+        assert obs_same_legal(weak,strong)
+        let v:[u8;1024]=[0;1024]
+        let w:[u8;1024]=[0;1024]
+        obs_check_prefix(weak,0,mut v)
+        obs_check_prefix(strong,0,mut w)
+        obs_diff_pair(v,w,170,182)
+        let loss=weak.clone()
+        let safe=strong.clone()
+        assert loss.step(0) && safe.step(0)
+        assert loss.mask().contains(16) && !safe.mask().contains(16)
+        assert loss.step(16) && loss.winner==1
+        obs_check_bans(weak,1,0,2,2)
+        obs_check_bans(strong,1,1,2,2)
+        obs_check_bans(safe,1,1,1,1)
+        let reverse=attack_view(safe,1,77)
+        obs_check_bans(reverse,0,1,1,1)
+        assert !reverse.mask().contains(16)
+        assert safe.step(0)
+        obs_check_bans(safe,1,1,0,0)
+    }
+}
+
+test "attack_capacity::restrictions_expire_independently_and_preserve_keyword_bits" {
+    let g=deny_one(10552120)
+    assert g.step(45)
+    keyword(mut g.players[1].board[1],256)
+    keyword(mut g.players[1].board[1],4)
+    g.players[1].perm[1].ban_leader=255
+    g.players[1].perm[1].ban_units=byte(g.turn)
+    g.players[1].perm[1].ban_leader=std.num.max(g.players[1].perm[1].ban_leader,byte(g.turn+1))
+    let rt=unit_keywords(g.players[1],1)
+    obs_check_bans(g,1,1,1,3)
+    let compact:[u8;1024]=[0;1024]
+    let full:[u8;1792]=[0;1792]
+    obs_check_prefix(g,0,mut compact)
+    observe(g,0,true,mut full)
+    assert (obs_read16(compact,181)&511)==rt.to_u64()
+    assert obs_read16(full,272+6*16+5)==rt.to_u64()
+    let next=attack_view(g,0,6)
+    assert next.step(0)
+    obs_check_bans(next,1,1,0,3)
+}

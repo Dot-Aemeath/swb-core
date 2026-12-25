@@ -1,0 +1,1219 @@
+namespace swb
+
+// Fast selective state copy for search. Skips dead recording buffers
+// (Tape, RuleTrace) and inactive tails of Resolution, Departures,
+// CopyPool, MaterialStore, GrantList, Listeners, and History.
+@overflow(wrap)
+priv fn copy_history_search(src: History, mut dst: History, activities: u64) {
+    dst.initial = src.initial
+    dst.prices = src.prices
+    dst.logs = src.logs
+    dst.gy = src.gy
+    dst.arrivals = src.arrivals
+    dst.dead = src.dead
+    dst.entered = src.entered
+    dst.auxiliary = src.auxiliary
+    dst.lost = src.lost
+    dst.banished = src.banished
+    dst.exile_count = src.exile_count
+    dst.tutor_count = src.tutor_count
+    dst.deck_step = src.deck_step
+    dst.nchanges = src.nchanges
+    dst.truncated = src.truncated
+    dst.reveals = src.reveals
+    dst.nreturns = src.nreturns
+    dst.fusion_links = src.fusion_links
+    dst.ndiscounts = src.ndiscounts
+    dst.draw_group = src.draw_group
+    dst.activation_count = src.activation_count
+    dst.last_price = src.last_price
+    dst.plays = src.plays
+    dst.costs = src.costs
+    dst.artifacts = src.artifacts
+    dst.subjects = src.subjects
+    dst.drache = src.drache
+    if src.logs != 0 {
+        let n = std.num.min(src.logs, 40)
+        for i in 0..n { dst.events[i] = src.events[i] }
+        let ns = std.num.min(src.logs, 128)
+        for i in 0..ns { dst.snapshots[i] = src.snapshots[i] }
+    }
+    if src.plays != 0 {
+        let np = std.num.min(src.plays, 256)
+        for i in 0..np { dst.played_costs[i] = src.played_costs[i] }
+    }
+    if src.gy != 0 {
+        let ng = std.num.min(src.gy, 32)
+        for i in 0..ng { dst.graves[i] = src.graves[i] }
+        let nc = std.num.min(src.gy, 256)
+        for i in 0..nc { dst.cemetery[i] = src.cemetery[i] }
+    }
+    if src.dead != 0 {
+        dst.deaths = src.deaths
+        let nd = std.num.min(src.dead, 256)
+        for i in 0..nd {
+            dst.casualties[i] = src.casualties[i]
+            dst.reanimated_deaths[i] = src.reanimated_deaths[i]
+        }
+    }
+    if src.entered != 0 {
+        dst.entries = src.entries
+        let ne = std.num.min(src.entered, 256)
+        for i in 0..ne {
+            dst.followers[i] = src.followers[i]
+            dst.arrival_details[i] = src.arrival_details[i]
+        }
+    }
+    if activities != 0 {
+        let na = std.num.min(activities, 128)
+        for i in 0..na {
+            dst.actions[i] = src.actions[i]
+            dst.action_tokens[i] = src.action_tokens[i]
+        }
+    }
+    if src.exile_count != 0 { dst.public_exile = src.public_exile }
+    if src.tutor_count != 0 {
+        for i in 0..src.tutor_count { dst.tutors[i] = src.tutors[i] }
+    }
+    if src.nchanges != 0 {
+        for i in 0..src.nchanges.to_u64() { dst.changes[i] = src.changes[i] }
+    }
+    if src.reveals != 0 {
+        for i in 0..src.reveals.to_u64() { dst.revealed[i] = src.revealed[i] }
+    }
+    if src.nreturns != 0 {
+        for i in 0..src.nreturns.to_u64() { dst.return_names[i] = src.return_names[i] }
+    }
+    if src.ndiscounts != 0 { dst.discounts = src.discounts }
+    if src.banished != 0 { dst.exile = src.exile }
+    if src.lost != 0 {
+        let nl = std.num.min(src.lost, 64)
+        for i in 0..nl {
+            dst.shrines[i] = src.shrines[i]
+            dst.prior_deaths[i] = src.prior_deaths[i]
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn copy_player_search(src: Player, mut dst: Player) {
+    dst.class_id = src.class_id
+    dst.has_copies = src.has_copies
+    dst.nleader = src.nleader
+    dst.emblems = src.emblems
+    dst.activities = src.activities
+    dst.barrier = src.barrier
+    dst.max_hp = src.max_hp
+    dst.damage_bonus = src.damage_bonus
+    dst.damage_reduction = src.damage_reduction
+    dst.hurt = src.hurt
+    dst.prevented = src.prevented
+    dst.protected_until = src.protected_until
+    dst.won_empty = src.won_empty
+    dst.rally = src.rally
+    dst.face_count = src.face_count
+    dst.previous_face = src.previous_face
+    dst.used_shadows = src.used_shadows
+    dst.hand_watch = src.hand_watch
+    dst.revision = src.revision
+    dst.auxiliary = src.auxiliary
+    dst.uncertain_lo = src.uncertain_lo
+    dst.uncertain_hi = src.uncertain_hi
+    dst.super_used = src.super_used
+    dst.paid = src.paid
+    dst.face = src.face
+    dst.last_face = src.last_face
+    dst.attacks = src.attacks
+    dst.destroyed = src.destroyed
+    dst.played = src.played
+    dst.bonus_shadows = src.bonus_shadows
+    dst.evolved_count = src.evolved_count
+    dst.hp = src.hp
+    dst.turns = src.turns
+    dst.mana = src.mana
+    dst.maximum = src.maximum
+    dst.ep = src.ep
+    dst.sep = src.sep
+    dst.evolved = src.evolved
+    dst.bonus = src.bonus
+    dst.pending = src.pending
+    dst.uses = src.uses
+    dst.count = src.count
+    dst.listeners = src.listeners
+    dst.cards = src.cards
+    dst.left = src.left
+    dst.temporary_deck = src.temporary_deck
+    dst.board = src.board
+    dst.perm = src.perm
+    if src.nleader != 0 { dst.leader = src.leader }
+    dst.hand = src.hand
+    dst.held = src.held
+    dst.boosts = src.boosts
+    dst.spells = src.spells
+    dst.shown = src.shown
+    dst.created = src.created
+    if src.left != 0 {
+        for i in 0..src.left {
+            dst.bag[i] = src.bag[i]
+            dst.boosts_deck[i] = src.boosts_deck[i]
+            dst.deck_prices[i] = src.deck_prices[i]
+        }
+        if src.left > 40 {
+            for i in 0..(src.left - 40) { dst.spill[i] = src.spill[i] }
+        }
+    }
+    if src.copy_pool.used == 0 && src.copy_pool.exits == 0 {
+        if dst.copy_pool.used != 0 || dst.copy_pool.exits != 0 {
+            dst.copy_pool.used = 0
+            dst.copy_pool.exits = 0
+            dst.copy_pool.incomplete = 0
+            dst.copy_pool.price_unknown = 0
+            dst.copy_pool.begin = [0; 10]
+            dst.copy_pool.count = [0; 10]
+        }
+    } else {
+        dst.copy_pool = src.copy_pool.clone()
+    }
+    copy_history_search(src.history, mut dst.history, src.activities)
+}
+
+@overflow(wrap)
+priv fn copy_resolution_search(src: Resolution, mut dst: Resolution, req_selected: u8) {
+    dst.top = src.top
+    dst.snapshots = src.snapshots
+    dst.bound = src.bound
+    dst.read = src.read
+    dst.written = src.written
+    dst.dispatch = src.dispatch
+    dst.defer_events = src.defer_events
+    dst.activating = src.activating
+    dst.suspended = src.suspended
+    dst.suspended_stack = src.suspended_stack
+    dst.accounting = src.accounting
+    dst.awaiting_dispatch = src.awaiting_dispatch
+    dst.stored = src.stored
+    dst.hold_entry = src.hold_entry
+    dst.turn_deferral = src.turn_deferral
+    dst.prior_departure = src.prior_departure
+    dst.holding = src.holding
+    dst.running = src.running
+    dst.steps = src.steps
+    dst.pending_death = src.pending_death
+    dst.last_count = src.last_count
+    dst.discard_count = src.discard_count
+    dst.mode = src.mode
+    dst.mode_op = src.mode_op
+    dst.selected = src.selected
+    if src.top != 0 {
+        for i in 0..src.top { dst.stack[i] = src.stack[i] }
+    }
+    if src.snapshots != 0 {
+        for i in 0..src.snapshots {
+            dst.removed[i] = src.removed[i]
+            dst.stripped[i] = src.stripped[i]
+        }
+    }
+    if src.bound != 0 {
+        for i in 0..src.bound { dst.bindings[i] = src.bindings[i] }
+    }
+    if src.read != src.written {
+        for i in src.read..src.written { dst.emitted[i & 63] = src.emitted[i & 63] }
+    }
+    if src.dispatch != 0 {
+        for i in 0..src.dispatch { dst.events[i] = src.events[i] }
+    }
+    if src.stored != 0 {
+        for i in 0..src.stored { dst.waiting[i] = src.waiting[i] }
+    }
+    if src.discard_count != 0 {
+        for i in 0..src.discard_count { dst.discarded[i] = src.discarded[i] }
+    }
+    if src.selected != 0 || req_selected != 0 {
+        dst.picks = src.picks
+    }
+}
+
+@overflow(wrap)
+priv fn copy_battle_search(src: Battle, mut dst: Battle, copy_rng: bool) {
+    copy_player_search(src.players[0], mut dst.players[0])
+    copy_player_search(src.players[1], mut dst.players[1])
+    copy_resolution_search(src.flow, mut dst.flow, src.request.selected)
+    dst.played = src.played
+    dst.materials.used = src.materials.used
+    for j in 0..src.materials.used { dst.materials.choices[j] = src.materials.choices[j] }
+    dst.materials.size = src.materials.size
+    dst.materials.seq = src.materials.seq
+    if src.materials.size != 0 {
+        for i in 0..src.materials.size { dst.materials.rows[i] = src.materials.rows[i] }
+    }
+    dst.deck = src.deck
+    dst.first = src.first
+    dst.turn = src.turn
+    dst.entities = src.entities
+    dst.winner = src.winner
+    dst.phase = src.phase
+    dst.alternate_start = src.alternate_start
+    dst.strike = src.strike
+    dst.tape.enabled = 0
+    dst.tape.ended = 0
+    dst.tape.size = 0
+    dst.trace.enabled = 0
+    dst.trace.size = 0
+    dst.deferred.size = src.deferred.size
+    if src.deferred.size != 0 {
+        for i in 0..src.deferred.size { dst.deferred.records[i] = src.deferred.records[i] }
+    }
+    dst.grants.size = src.grants.size
+    if src.grants.size != 0 {
+        for i in 0..src.grants.size { dst.grants.rows[i] = src.grants.rows[i] }
+    }
+    if src.request.count != 0 { dst.request = src.request }
+    else { dst.request.count = 0 }
+    dst.pick = src.pick
+    dst.incomplete = src.incomplete
+    dst.spell_power = src.spell_power
+    dst.chance = src.chance
+    if copy_rng && (src.seeded!=0) {
+        dst.random = src.random.clone()
+        dst.seeded = 1
+    } else {
+        dst.seeded = 0
+    }
+}
+
+// Zero-alloc open-addressed transposition table with O(1) generation clear.
+priv struct SeenSet {
+    keys: [u64; 8192] = [0; 8192]
+    stamps: [u16; 8192] = [0; 8192]
+    gen: u16 = 1
+}
+
+priv fn SeenSet.reset(mut s: SeenSet) {
+    if s.gen == 65535 {
+        for i in 0..8192 { s.stamps[i] = 0 }
+        s.gen = 1
+    } else {
+        s.gen += 1
+    }
+}
+
+priv fn SeenSet.insert(mut s: SeenSet, key: u64) -> bool {
+    let idx = (key ^ (key >> 32) ^ (key >> 13)) & 8191
+    for _ in 0..32 {
+        if s.stamps[idx] != s.gen {
+            s.stamps[idx] = s.gen
+            s.keys[idx] = key
+            return true
+        }
+        if s.keys[idx] == key { return false }
+        idx = (idx + 1) & 8191
+    }
+    true
+}
+
+// O(1) bitset for burst-card lethal pruning. Positive ids mark non-combat
+// damage cards; negative ids mark PP restoration / cost reduction cards.
+priv struct BurstSet {
+    enabled: bool = false
+    pos: [u64; 64] = [0; 64]
+    mana: [u64; 64] = [0; 64]
+}
+
+priv fn burst_from_bits(bits: [u64]) -> BurstSet {
+    let b = BurstSet {}
+    if bits.len() != 64 && bits.len() != 128 { return b }
+    let any = false
+    for i in 0..64 {
+        b.pos[i] = bits[i]
+        if bits[i] != 0 { any = true }
+    }
+    if bits.len() == 128 {
+        for i in 0..64 {
+            b.mana[i] = bits[64 + i]
+            if bits[64 + i] != 0 { any = true }
+        }
+    }
+    b.enabled = any
+    b
+}
+
+priv fn burst_has(bits: [u64], tok: u64) -> bool {
+    tok != 0 && tok < 4096 && (bits[tok >> 6] & (1 << (tok & 63))) != 0
+}
+
+priv fn search_done(g: Battle, me: u64) -> bool {
+    g.winner != 2 || decide(g) != me
+}
+
+// Inspect bytecode programs for lethal pruning & turn-end boundary analysis.
+priv fn op_risks_defender_loss(start: u64, depth: u64) -> bool {
+    if start == 0 || depth > 8 { return false }
+    let pc = start
+    while pc != 0 {
+        let op = PROGRAM[pc]
+        let k = op.kind
+        let t = op.target
+        if k == OP_DRAW || k == OP_REDRAW_HAND { return true }
+        if (k == OP_DAMAGE_LEADER || k == OP_DAMAGE_UNIT) &&
+            (t == T_OWN_LEADER || t == T_ALL_LEADERS || t == T_RANDOM_ANY_UNIT_OR_LEADER) { return true }
+        if op.body != 0 && op_risks_defender_loss(op.body.to_u64(), depth + 1) { return true }
+        if op.alt != 0 && op_risks_defender_loss(op.alt.to_u64(), depth + 1) { return true }
+        if op.size != 0 && (k == OP_CHOOSE_ONE || k == OP_RANDOM_CHOICE) {
+            for i in 0..op.size.to_u64() {
+                let br = BRANCHES[op.first.to_u64() + i]
+                if br.body != 0 && op_risks_defender_loss(br.body.to_u64(), depth + 1) { return true }
+            }
+        }
+        pc = if op.more != 0 { pc + 1 } else { 0 }
+    }
+    false
+}
+
+priv fn defender_can_lose_to_reactions(g: Battle, defender: u64) -> bool {
+    let p: view Player = g.players[defender]
+    for i in 0..p.count {
+        let u = p.board[i]
+        let a = p.perm[i]
+        if a.last != 0 && op_risks_defender_loss(a.last.to_u64(), 0) { return true }
+        let cur = a.extra_last.to_u64()
+        while cur != 0 {
+            let gr = g.grants.rows[cur - 1]
+            if op_risks_defender_loss(gr.pc.to_u64(), 0) { return true }
+            cur = gr.prev.to_u64()
+        }
+        if (a.silenced!=0) { continue }
+        let id = u.id
+        if op_risks_defender_loss(entrypoint(id, TR_LAST_WORDS), 0) ||
+            op_risks_defender_loss(entrypoint(id, TR_CLASH), 0) ||
+            op_risks_defender_loss(entrypoint(id, TR_BANISHED), 0) ||
+            op_risks_defender_loss(entrypoint(id, TR_COUNTDOWN_EXPIRED), 0) { return true }
+        let r = definition(id).reactions.to_u64()
+        while r != 0 {
+            let rx = REACTIONS[r]
+            if op_risks_defender_loss(rx.body.to_u64(), 0) { return true }
+            r = if rx.more != 0 { r + 1 } else { 0 }
+        }
+    }
+    false
+}
+
+priv fn reaction_listens_boundary(tok: u64, zone: u8, ending: bool, countdown: bool) -> bool {
+    let r = BOOK[tok].reactions.to_u64()
+    while r != 0 {
+        let rx = REACTIONS[r]
+        if rx.zone == zone {
+            let ev = rx.event
+            if ev == EV_AMULET_DESTROYED || ev == EV_ENTITY_LEFT_PLAY {
+                if countdown { return true }
+            } else if ev == EV_TURN_ENDED || ev == EV_TURN_STARTED || ev == EV_CARD_DRAWN {
+                let owner_event = if ev == EV_TURN_ENDED { ending } else { !ending }
+                let ev_ok = rx.owner == 3 || (rx.owner == 1) == owner_event
+                let turn_ok = rx.turn == 3 || (rx.turn == 1) == owner_event
+                if ev_ok && turn_ok { return true }
+            }
+        }
+        r = if rx.more != 0 { r + 1 } else { 0 }
+    }
+    false
+}
+
+priv fn op_boundary_non_trivial(start: u64) -> bool {
+    let pc = start
+    while pc != 0 {
+        let op = PROGRAM[pc]
+        if op.kind != OP_ADD_CARD && op.kind != OP_BUFF_HAND_CARD && op.kind != OP_CHANGE_COST {
+            return true
+        }
+        pc = if op.more != 0 { pc + 1 } else { 0 }
+    }
+    false
+}
+
+priv fn boundary_has_effects(g: Battle, me: u64) -> bool {
+    let opp = 1 - me
+    let op_p: view Player = g.players[opp]
+    let draws: u64 = 1
+    let countdown = false
+    for i in 0..op_p.count {
+        let a = op_p.perm[i]
+        if (a.amulet!=0) && a.countdown != 0 && a.countdown <= 1 {
+            countdown = true
+            let id = op_p.board[i].id
+            for tr in [TR_LAST_WORDS, TR_COUNTDOWN_EXPIRED] {
+                let pc = entrypoint(id, tr)
+                while pc != 0 {
+                    let ins = PROGRAM[pc]
+                    if ins.kind != OP_DRAW || ins.target != T_OWN_LEADER || ins.amount <= 0 { return true }
+                    draws += ins.amount.to_u64()
+                    pc = if ins.more != 0 { pc + 1 } else { 0 }
+                }
+            }
+        }
+    }
+    if draws > op_p.left { return true }
+    if countdown {
+        for i in 0..op_p.nleader {
+            let l = op_p.leader[i]
+            if l.faith != 0 && (l.grant != 0 || l.ability != 0) { return true }
+        }
+    }
+    for pi in 0..2 {
+        let p: view Player = g.players[pi]
+        let ending = pi == me
+        let timing = if ending { TR_TURN_END } else { TR_TURN_START }
+        for i in 0..p.count {
+            let u = p.board[i]
+            let a = p.perm[i]
+            let tok = book_index(u.id)
+            if (a.silenced==0) && (reaction_listens_boundary(tok, ZONE_BOARD, ending, countdown) ||
+                op_boundary_non_trivial(entrypoint(u.id, timing))) { return true }
+            if (a.amulet==0) && (a.destroy_timing != 0 || a.banish_timing != 0 ||
+                a.turn_end != 0 || a.extra_end != 0 || a.life_now > 0 || a.life_later > 0) { return true }
+        }
+        for i in 0..p.nleader {
+            let l = p.leader[i]
+            if l.definition == 0 { continue }
+            if !ending && l.countdown == 1 { return true }
+            let e = EMBLEMS[l.definition.to_u64()]
+            let r = e.reactions.to_u64()
+            while r != 0 {
+                let ev = REACTIONS[r].event
+                if ev == EV_TURN_ENDED || ev == EV_TURN_STARTED || ev == EV_CARD_DRAWN { return true }
+                r = if REACTIONS[r].more != 0 { r + 1 } else { 0 }
+            }
+        }
+        for i in 0..p.cards {
+            let tok = book_index(p.hand[i] >> 32)
+            if reaction_listens_boundary(tok, ZONE_HAND, ending, countdown) { return true }
+        }
+        if countdown || p.count < 5 {
+            for j in 0..p.left {
+                let inv = definition(deck_at(g, pi, j) >> 32).invocation.to_u64()
+                if inv != 0 && INVOCATIONS[inv].phase == timing { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn op_deals_leader_damage(start: u64, depth: u64) -> bool {
+    if start == 0 || depth > 8 { return false }
+    let pc = start
+    while pc != 0 {
+        let op = PROGRAM[pc]
+        let k = op.kind
+        let t = op.target
+        if k == OP_DAMAGE_LEADER { return true }
+        if k == OP_DAMAGE_UNIT && (t == T_ALL_ENEMY_UNITS_AND_LEADER || t == T_ENEMY_UNIT_OR_LEADER ||
+            t == T_RANDOM_ENEMY_UNIT_OR_LEADER || t == T_RANDOM_ANY_UNIT_OR_LEADER) {
+            return true
+        }
+        if k == OP_DISTRIBUTE_DAMAGE && (op.flags & F_INCLUDE_LEADER) != 0 { return true }
+        if k == OP_CONDITIONAL {
+            if op.body != 0 && op_deals_leader_damage(op.body.to_u64(), depth + 1) { return true }
+            if op.alt != 0 && op_deals_leader_damage(op.alt.to_u64(), depth + 1) { return true }
+        }
+        if k == OP_RANDOM_CHOICE && op.size != 0 {
+            for i in 0..op.size.to_u64() {
+                let br = BRANCHES[op.first.to_u64() + i]
+                if br.body != 0 && op_deals_leader_damage(br.body.to_u64(), depth + 1) { return true }
+            }
+        }
+        pc = if op.more != 0 { pc + 1 } else { 0 }
+    }
+    false
+}
+
+priv fn direct_handoff(g: Battle, me: u64) -> bool {
+    if g.players[1 - me].left == 0 { return true }
+    for pi in 0..2 {
+        let p: view Player = g.players[pi]
+        let timing = if pi == me { TR_TURN_END } else { TR_TURN_START }
+        for i in 0..p.count {
+            let u = p.board[i]
+            let a = p.perm[i]
+            if (a.amulet==0) && (a.turn_end != 0 || a.extra_end != 0) { return true }
+            if (a.silenced!=0) { continue }
+            if op_deals_leader_damage(entrypoint(u.id, timing), 0) { return true }
+            let r = definition(u.id).reactions.to_u64()
+            while r != 0 {
+                let rx = REACTIONS[r]
+                if (rx.event == EV_TURN_ENDED || rx.event == EV_TURN_STARTED || rx.event == EV_CARD_DRAWN) &&
+                    op_deals_leader_damage(rx.body.to_u64(), 0) { return true }
+                r = if rx.more != 0 { r + 1 } else { 0 }
+            }
+        }
+        for i in 0..p.nleader {
+            let l = p.leader[i]
+            if l.definition == 0 { continue }
+            let r = EMBLEMS[l.definition.to_u64()].reactions.to_u64()
+            while r != 0 {
+                let rx = REACTIONS[r]
+                if (rx.event == EV_TURN_ENDED || rx.event == EV_TURN_STARTED || rx.event == EV_CARD_DRAWN) &&
+                    op_deals_leader_damage(rx.body.to_u64(), 0) { return true }
+                r = if rx.more != 0 { r + 1 } else { 0 }
+            }
+        }
+    }
+    false
+}
+
+priv fn lethal_bound_battle(g: Battle, me: u64, burst: BurstSet) -> u64 {
+    if g.request.count != 0 { return 255 }
+    let opp = 1 - me
+    let p: view Player = g.players[me]
+    let q: view Player = g.players[opp]
+    if boundary_has_effects(g, me) || defender_can_lose_to_reactions(g, opp) ||
+        (p.won_empty!=0) || q.damage_bonus > 0 { return 255 }
+    for i in 0..p.nleader {
+        let l = p.leader[i]
+        let tok = book_index(l.cid.to_u64())
+        if burst_has(burst.pos, tok) { return 255 }
+        if l.faith != 0 && (l.grant != 0 || l.ability != 0) { return 255 }
+    }
+    for i in 0..q.nleader {
+        let tok = book_index(q.leader[i].cid.to_u64())
+        if burst_has(burst.pos, tok) { return 255 }
+    }
+    for i in 0..q.count {
+        if (q.perm[i].amulet==0) && (q.perm[i].turn_end != 0 || q.perm[i].extra_end != 0) { return 255 }
+    }
+    let mana_card = false
+    for i in 0..p.cards {
+        if burst_has(burst.mana, book_index(p.hand[i] >> 32)) { mana_card = true }
+    }
+    for i in 0..p.count {
+        if burst_has(burst.mana, book_index(p.board[i].id)) { mana_card = true }
+    }
+    for i in 0..p.nleader {
+        if burst_has(burst.mana, book_index(p.leader[i].cid.to_u64())) { mana_card = true }
+    }
+    let mana: u64 = if mana_card { 255 } else { p.mana + bit_if((p.bonus!=0), 1) }
+    let dmg: u64 = 0
+    let max_attacks: u64 = 1
+    for i in 0..p.count {
+        let u = p.board[i]
+        let a = p.perm[i]
+        let tok = book_index(u.id)
+        if burst_has(burst.pos, tok) { return 255 }
+        if (a.amulet==0) {
+            if a.last != 0 || a.extra_last != 0 { return 255 }
+            if (u.ready!=0) && u.remaining > 0 {
+                let face = if (u.rush!=0) { 0 } else { u.attack }
+                let per = std.num.max(face, bit_if((u.super!=0), 1))
+                dmg += per * u.remaining.to_u64()
+                max_attacks = std.num.max(max_attacks, u.remaining.to_u64())
+            }
+        }
+    }
+    for i in 0..p.cards {
+        let c = p.hand[i]
+        let id = c >> 32
+        let tok = book_index(id)
+        let info = BOOK[tok]
+        let cost = c & 127
+        if cost > mana && spellboost_rate(id) == 0 {
+            let playable_alt = info.fusion != 0 || entrypoint(id, TR_DISCARDED) != 0 || hand_listener(id)
+            if !playable_alt {
+                let m = info.modes.to_u64()
+                while m != 0 {
+                    if FORMS[m].cost.to_u64() <= mana {
+                        playable_alt = true
+                        break
+                    }
+                    m = if FORMS[m].more != 0 { m + 1 } else { 0 }
+                }
+            }
+            if !playable_alt { continue }
+        }
+        if info.category == CARD_FOLLOWER && (((c >> 21) | info.original.to_u64() | p.held[i].ability.to_u64()) & 1) != 0 {
+            let attacks = std.num.max(info.capacity.to_u64(), 1)
+            dmg += ((c >> 14) & 127) * attacks
+            max_attacks = std.num.max(max_attacks, attacks)
+        }
+        if burst_has(burst.pos, tok) || p.held[i].last != 0 || p.held[i].extra_last != 0 { return 255 }
+    }
+    let evo_unlock: u64 = if me == g.first { 5 } else { 4 }
+    let sevo_unlock: u64 = evo_unlock + 2
+    let evo = p.ep > 0 && p.turns >= evo_unlock
+    let sevo = p.sep > 0 && p.turns >= sevo_unlock
+    if (evo || sevo) && (p.evolved==0) && (p.super_used==0) {
+        dmg += max_attacks * (if sevo { 4 } else { 3 })
+    }
+    dmg
+}
+
+// A zero attack can hide a negative delta. Charge the evolution only if
+// its actual attack after repaying that deficit is enough to finish.
+priv fn finishing_action(p: Player, hp: u64, mask: Mask) -> u64 {
+    let total: u64 = 0
+    let evolve: u64 = 0
+    for i in 0..p.count {
+        let attack = 10 + 6 * i
+        if !mask.contains(attack) { continue }
+        let u = p.board[i]
+        if u.attack >= hp { return attack }
+        total += u.attack * u.remaining.to_u64()
+        if evolve != 0 { continue }
+        let required = hp + p.perm[i].minus.to_u64()
+        if u.attack + 2 >= required && mask.contains(40 + i) { evolve = 40 + i }
+        else if u.attack + 3 >= required && mask.contains(106 + i) { evolve = 106 + i }
+    }
+    if total < hp { evolve } else { 0 }
+}
+
+priv fn lethal_priority(g: Battle, me: u64, a: u64) -> u8 {
+    if a == 0 { return 255 }
+    if a >= 10 && a < 40 {
+        let rel = a - 10
+        let target = rel % 6
+        if target == 0 { return 0 }
+        let slot = rel / 6
+        let p: view Player = g.players[me]
+        let q: view Player = g.players[1 - me]
+        if slot < p.count && target - 1 < q.count && (p.perm[slot].amulet==0) && (q.perm[target - 1].amulet==0) {
+            let u = p.board[slot]
+            let can_face = (u.ready!=0) && (u.rush==0) && p.perm[slot].ban_leader == 0 && p.perm[slot].ban == 0
+            let d = q.board[target - 1]
+            if !can_face && (d.kw & 4) != 0 { return 3 }
+        }
+        return 4
+    }
+    if (a >= 106 && a < 111) || (a >= 40 && a < 45) { return 1 }
+    if (a >= 1 && a < 10) || (a >= 79 && a < 106) { return 2 }
+    5
+}
+
+priv fn paid_evolution_battle(g: Battle, me: u64, action: u64) -> bool {
+    if action >= 106 && action < 111 { return true }
+    if action >= 40 && action < 45 {
+        let slot = action - 40
+        return slot < g.players[me].count && (g.players[me].perm[slot].amulet==0)
+    }
+    false
+}
+
+priv struct LethalState {
+    left: u64 = 0
+    length: u64 = 0
+    order: u8 = 0
+    reject_chance: bool = false
+    copy_rng: bool = true
+    path: [u64; 32] = [0; 32]
+}
+
+priv fn collect_ordered_lethal(g: Battle, me: u64, mask: Mask, left: u64, depth: u64, order: u8, mut acts: [u64]) -> u64 {
+    let n: u64 = 0
+    let prio: [u8; 112] = [0; 112]
+    for a in 0..112 {
+        if !mask.contains(a) { continue }
+        let p = lethal_priority(g, me, a)
+        let k = n
+        while k > 0 && prio[k - 1] > p {
+            acts[k] = acts[k - 1]
+            prio[k] = prio[k - 1]
+            k -= 1
+        }
+        acts[k] = a
+        prio[k] = p
+        n += 1
+    }
+    if n <= 1 { return n }
+    let first = if g.request.count == 0 { finishing_action(g.players[me], g.players[1 - me].hp, mask) } else { 0 }
+    if first != 0 {
+        for i in 0..n {
+            if acts[i] == first {
+                let k = i
+                while k > 0 {
+                    acts[k] = acts[k - 1]
+                    k -= 1
+                }
+                acts[0] = first
+                break
+            }
+        }
+    } else if left > 1 && acts[n - 1] == 0 && (depth == 0 || order == 2) && boundary_has_effects(g, me) {
+        let k = n - 1
+        while k > 0 {
+            acts[k] = acts[k - 1]
+            k -= 1
+        }
+        acts[0] = 0
+    }
+    n
+}
+
+@inline(never)
+priv fn ensure_battle_slots(mut v: Vec<Battle>, need: u64) {
+    while v.len() <= need {
+        v.push(Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] })
+    }
+}
+
+priv fn dfs_battle(mut even: Vec<Battle>, mut odd: Vec<Battle>, me: u64, mut seen: SeenSet, mut s: LethalState) -> bool {
+    if s.left == 0 { return false }
+    let acts_pool: [u64; 3584] = [0; 3584]
+    let act_n: [u64; 32] = [0; 32]
+    let act_i: [u64; 32] = [0; 32]
+    let inited: [bool; 32] = [false; 32]
+    let depth: u64 = 0
+    while true {
+        if s.left == 0 { return false }
+        let slot = depth >> 1
+        let is_even = (depth & 1) == 0
+        if !inited[depth] {
+            inited[depth] = true
+            let base = depth * 112
+            let mask = if is_even { even[slot].mask() } else { odd[slot].mask() }
+            act_n[depth] = if is_even {
+                collect_ordered_lethal(even[slot], me, mask, s.left, depth, s.order, mut acts_pool[base..base + 112])
+            } else {
+                collect_ordered_lethal(odd[slot], me, mask, s.left, depth, s.order, mut acts_pool[base..base + 112])
+            }
+            act_i[depth] = 0
+            if act_n[depth] > 0 {
+                if is_even { ensure_battle_slots(mut odd, slot) }
+                else { ensure_battle_slots(mut even, slot + 1) }
+            }
+        }
+        if act_i[depth] >= act_n[depth] {
+            if depth == 0 { return false }
+            depth -= 1
+            continue
+        }
+        let a = acts_pool[depth * 112 + act_i[depth]]
+        act_i[depth] += 1
+        if a == 0 && depth > 0 {
+            let has_fx = if is_even { boundary_has_effects(even[slot], me) } else { boundary_has_effects(odd[slot], me) }
+            if !has_fx { continue }
+            let direct = if is_even { direct_handoff(even[slot], me) } else { direct_handoff(odd[slot], me) }
+            if s.order != 2 && !direct {
+                s.order = 1
+                continue
+            }
+        }
+        s.left -= 1
+        let child_won = false
+        let child_stop = false
+        let child_key: u64 = 0
+        if is_even {
+            copy_battle_search(even[slot], mut odd[slot], s.copy_rng)
+            apply_legal(mut odd[slot], a)
+            if s.reject_chance && (odd[slot].chance!=0) { continue }
+            if odd[slot].winner != 2 {
+                child_won = odd[slot].winner == me
+                child_stop = true
+            } else if search_done(odd[slot], me) {
+                child_stop = true
+            } else {
+                child_key = state_key(odd[slot])
+            }
+        } else {
+            let next_slot = slot + 1
+            copy_battle_search(odd[slot], mut even[next_slot], s.copy_rng)
+            apply_legal(mut even[next_slot], a)
+            if s.reject_chance && (even[next_slot].chance!=0) { continue }
+            if even[next_slot].winner != 2 {
+                child_won = even[next_slot].winner == me
+                child_stop = true
+            } else if search_done(even[next_slot], me) {
+                child_stop = true
+            } else {
+                child_key = state_key(even[next_slot])
+            }
+        }
+        if child_won {
+            s.path[depth] = a
+            s.length = depth + 1
+            return true
+        }
+        if child_stop { continue }
+        if !seen.insert(child_key) { continue }
+        s.path[depth] = a
+        if depth + 1 < 32 {
+            depth += 1
+            inited[depth] = false
+        }
+    }
+    false
+}
+
+priv fn find_lethal_battle(
+    root: Battle,
+    me: u64,
+    budget: u64,
+    burst: BurstSet,
+    reject_chance: bool,
+    mut even: Vec<Battle>,
+    mut odd: Vec<Battle>,
+    mut seen: SeenSet,
+    mut out_path: [u64],
+) -> (u64, u64) {
+    if search_done(root, me) || budget == 0 || out_path.len() < 32 { return (0, 0) }
+    if burst.enabled && lethal_bound_battle(root, me, burst) < root.players[1 - me].hp { return (0, 0) }
+    ensure_battle_slots(mut even, 0)
+    ensure_battle_slots(mut odd, 0)
+    copy_battle_search(root, mut even[0], !reject_chance && (root.seeded!=0))
+    seen.reset()
+    let st = LethalState { left: budget, reject_chance, copy_rng: !reject_chance && (root.seeded!=0) }
+    let found = dfs_battle(mut even, mut odd, me, mut seen, mut st)
+    if !found && st.left > 0 && st.order == 1 {
+        seen.reset()
+        st.order = 2
+        found = dfs_battle(mut even, mut odd, me, mut seen, mut st)
+    }
+    let nodes = budget - st.left
+    if found {
+        for i in 0..st.length { out_path[i] = st.path[i] }
+        return (st.length, nodes)
+    }
+    (0, nodes)
+}
+
+// Count wins by replaying each distinct witness across all sampled worlds.
+// If a witness opens with a paid evolution, also test its suffix without
+// spending the evolution point. Never transfer a win without replay.
+priv struct WitnessSupport {
+    seq: Vec<u64>
+    wins: u64
+}
+
+priv fn seq_eq(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn lethal_support_battle(worlds: [Battle], me: u64, lines: Vec<Vec<u64>>, mut scratch: Battle) -> Vec<WitnessSupport> {
+    let out: Vec<WitnessSupport> = []
+    if worlds.is_empty() { return out }
+    let checked: Vec<Vec<u64>> = []
+    for li in 0..lines.len() {
+        if lines[li].is_empty() { continue }
+        let proposals: Vec<Vec<u64>> = []
+        if lines[li].len() > 1 && paid_evolution_battle(worlds[0], me, lines[li][0]) {
+            let shorter: Vec<u64> = []
+            for j in 1..lines[li].len() { shorter.push(lines[li][j]) }
+            proposals.push(shorter)
+        }
+        proposals.push(lines[li].clone())
+        for pi in 0..proposals.len() {
+            let prop = proposals[pi].clone()
+            let dup = for ci in 0..checked.len() {
+                if seq_eq(checked[ci], prop) { break true }
+            } else { false }
+            if dup { continue }
+            checked.push(prop.clone())
+            let count: u64 = 0
+            for wi in 0..worlds.len() {
+                if wi < lines.len() && seq_eq(lines[wi], prop) {
+                    count += 1
+                    continue
+                }
+                copy_battle_search(worlds[wi], mut scratch, true)
+                for step in 0..prop.len() {
+                    if search_done(scratch, me) { break }
+                    let a = prop[step]
+                    if !scratch.mask().contains(a) { break }
+                    apply_legal(mut scratch, a)
+                }
+                if scratch.winner == me { count += 1 }
+            }
+            if count > 0 {
+                out.push(WitnessSupport { seq: prop, wins: count })
+            }
+        }
+        let all_won = for wi in 0..out.len() {
+            if out[wi].wins == worlds.len() { break true }
+        } else { false }
+        if all_won { break }
+    }
+    out
+}
+
+// Project winning lines onto decisions a player could actually make.
+// A different draw or visible random outcome can justify a new branch;
+// hidden deck order or RNG cannot. (Port of search/continuations.rs.)
+priv struct WinningRoute {
+    first: u64
+    paths: Vec<Vec<u64>>
+}
+
+priv fn choose_winning(
+    world_slots: [u64],
+    worlds: [Battle],
+    me: u64,
+    lines: Vec<Vec<u64>>,
+    mut result: Vec<Vec<u64>>,
+) -> u64 {
+    let actions: Vec<u64> = []
+    for li in 0..lines.len() {
+        if lines[li].is_empty() { continue }
+        let a = lines[li][0]
+        let seen = for ai in 0..actions.len() {
+            if actions[ai] == a { break true }
+        } else { false }
+        if !seen { actions.push(a) }
+    }
+    actions.sort()
+    let best: u64 = 0
+    for ai in 0..actions.len() {
+        let action = actions[ai]
+        let tails: Vec<Vec<u64>> = []
+        for li in 0..lines.len() {
+            if lines[li].len() > 1 && lines[li][0] == action {
+                let tail: Vec<u64> = []
+                for k in 1..lines[li].len() { tail.push(lines[li][k]) }
+                let dup = for ti in 0..tails.len() {
+                    if seq_eq(tails[ti], tail) { break true }
+                } else { false }
+                if !dup { tails.push(tail) }
+            }
+        }
+        let ok = true
+        let wins: u64 = 0
+        let branch_keys: Vec<u64> = []
+        let branch_slots: Vec<Vec<u64>> = []
+        let branch_worlds: Vec<Vec<Battle>> = []
+        for j in 0..world_slots.len() {
+            let next = Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] }
+            copy_battle_search(worlds[j], mut next, true)
+            if search_done(next, me) || !next.mask().contains(action) {
+                ok = false
+                break
+            }
+            apply_legal(mut next, action)
+            if next.winner == me {
+                wins += 1
+            } else if !tails.is_empty() && !search_done(next, me) {
+                let pk = public_key(next, me)
+                let bi = branch_keys.len()
+                for k in 0..branch_keys.len() {
+                    if branch_keys[k] == pk { bi = k
+                        break }
+                }
+                if bi == branch_keys.len() {
+                    branch_keys.push(pk)
+                    branch_slots.push([])
+                    branch_worlds.push([])
+                }
+                branch_slots[bi].push(j)
+                branch_worlds[bi].push(next)
+            }
+        }
+        if !ok { continue }
+        let sub: Vec<Vec<u64>> = []
+        for _ in 0..world_slots.len() { sub.push([]) }
+        for bi in 0..branch_keys.len() {
+            wins += choose_winning(branch_slots[bi], branch_worlds[bi], me, tails, mut sub)
+        }
+        if wins > best {
+            best = wins
+            for j in 0..world_slots.len() {
+                let slot = world_slots[j]
+                let seq = sub[j].clone()
+                seq.push(action)
+                result[slot] = seq
+            }
+            if wins == world_slots.len() { break }
+        }
+    }
+    best
+}
+
+priv fn winning_paths_battle(worlds: [Battle], me: u64, proposals: Vec<Vec<u64>>) -> Vec<WinningRoute> {
+    let firsts: Vec<u64> = []
+    for i in 0..proposals.len() {
+        if proposals[i].is_empty() { continue }
+        let a = proposals[i][0]
+        let seen = for j in 0..firsts.len() {
+            if firsts[j] == a { break true }
+        } else { false }
+        if !seen { firsts.push(a) }
+    }
+    firsts.sort()
+    let out: Vec<WinningRoute> = []
+    if firsts.is_empty() || worlds.is_empty() { return out }
+    let root_slots: Vec<u64> = []
+    for i in 0..worlds.len() { root_slots.push(i) }
+    for fi in 0..firsts.len() {
+        let first = firsts[fi]
+        let group: Vec<Vec<u64>> = []
+        for i in 0..proposals.len() {
+            if !proposals[i].is_empty() && proposals[i][0] == first {
+                let dup = for j in 0..group.len() {
+                    if seq_eq(group[j], proposals[i]) { break true }
+                } else { false }
+                if !dup { group.push(proposals[i].clone()) }
+            }
+        }
+        let res: Vec<Vec<u64>> = []
+        for _ in 0..worlds.len() { res.push([]) }
+        if choose_winning(root_slots, worlds, me, group, mut res) == worlds.len() {
+            for wi in 0..res.len() {
+                let n = res[wi].len()
+                let lo: u64 = 0
+                let hi = n
+                while lo + 1 < hi {
+                    hi -= 1
+                    let tmp = res[wi][lo]
+                    res[wi][lo] = res[wi][hi]
+                    res[wi][hi] = tmp
+                    lo += 1
+                }
+            }
+            out.push(WinningRoute { first, paths: res })
+        }
+    }
+    out
+}
+
+// Wire format: second, turns started, mana, ep, sep, evolved, bonus,
+// pending, uses, own hp, foe hp, foe deck count, hand count and 9 ids,
+// two board counts then 10 (id, attack, hp, runtime keywords, flags),
+// followed by own remaining deck size. Extended rows add current combo,
+// whether bonus mana was paid, and the nine private spellboost counts.
+priv fn public_root(row: [u64]) -> Option<Battle> {
+    if (row.len()!=75 && row.len()!=87) || row[74] > 36 || row[0] > 1 || row[1] == 0 || row[1] > 37 || row[2] > 11 ||
+        row[3] > 2 || row[4] > 2 || row[8] > 2 || row[9] == 0 || row[10] == 0 ||
+        row[9] > 20 || row[10] > 20 || row[11] > 36 || row[12] > 9 ||
+        row[22] > 5 || row[23] > 5 { return .None }
+    let p = Player { turns: row[1], mana: row[2], ep: row[3], sep: row[4],
+        evolved: bit8(row[5] != 0), bonus: bit8(row[6] != 0), pending: bit8(row[7] != 0),
+        uses: row[8], hp: row[9], cards: row[12], left: row[74] }
+    for i in 0..p.cards {
+        let c = card_data(row[13+i])
+        if c == 0 { return .None }
+        p.hand[i] = c
+        if row.len()==87 {
+            if row[77+i]>255 { return .None }
+            p.spells[i]=byte(row[77+i])
+            if spellboost_rate(c>>32)==2 { p.hand[i]-=std.num.min(c&127,row[77+i]) }
+        }
+    }
+    p.maximum=std.num.min(10,p.turns)
+    if row.len()==87 {
+        if row[86]>10 { return .None }
+        p.maximum=row[86]
+        if row[75]>255 || row[76]>3 { return .None }
+        p.played=row[75]
+        p.paid=bit8((row[76]&1)!=0)
+        p.last_face=bit8((row[76]&2)!=0)
+    }
+    let foe = Player { hp: row[10], left: row[11], cards: 0 }
+    let g = Battle { first: row[0], turn: row[0]+1, players: [p,foe], deck: [0; 80] }
+    for seat in 0..2 {
+        g.players[seat].count = row[22+seat]
+        for i in 0..row[22+seat] {
+            let k = 24 + seat*25 + 5*i
+            let card = card_data(row[k])
+            if card == 0 || (card & 0x40000000) != 0 || row[k+1] > 255 || row[k+2] == 0 || row[k+2] > 255 ||
+                row[k+3] > 511 || row[k+4] > 131071 { return .None }
+            let flags = row[k+4]
+            // Bits 5..12 store extra barriers. Bits 13..14 and 15..16
+            // encode extra remaining attacks and extra capacity independently.
+            let limit=std.num.max(attack_limit(row[k]).to_u64(),1+(flags>>15))
+            let left:u64=if (flags&4)!=0 { 0 } else { 1+((flags>>13)&3) }
+            if left>limit || (left==0 && (flags&1)!=0) { return .None }
+            let listener=definition(row[k]).reactions.to_u64()
+            g.players[seat].history.entered+=1
+            if listener!=0 { g.players[seat].listeners+=1 }
+            g.players[seat].board[i] = Unit { id: row[k], attack: row[k+1], hp: row[k+2],
+                capacity:byte(limit), remaining:byte(left),
+                kw: row[k+3], spare:byte((flags>>5)&255), serial:(i+1).to_u32(), listens:byte(listener), ready: bit8((flags & 1) != 0), rush: bit8((flags & 2) != 0),
+                spent: bit8((flags & 4) != 0), evolved: bit8((flags & 8) != 0), super: bit8((flags & 16) != 0) }
+        }
+    }
+    .Some(g)
+}
+
+// Backward-compatible wrapper used by existing native tests (e.g., obs_attack_tests.blood).
+priv struct Search {
+    left: u64
+    length: u64 = 0
+    path: [u64; 32] = [0; 32]
+}
+
+priv fn dfs(state: Battle, mut s: Search, depth: u64) -> bool {
+    if depth >= 32 { return false }
+    let even = make_search_stack(2)
+    let odd = make_search_stack(2)
+    let seen = SeenSet {}
+    let path: [u64; 32] = [0; 32]
+    let res = find_lethal_battle(state, state.active(), s.left, BurstSet {}, true, mut even, mut odd, mut seen, mut path)
+    s.left = if res.1 >= s.left { 0 } else { s.left - res.1 }
+    if res.0 > 0 {
+        s.length = depth + res.0
+        for i in 0..res.0 {
+            if depth + i < 32 { s.path[depth + i] = path[i] }
+        }
+        return true
+    }
+    false
+}
+
+priv fn make_search_stack(depth: u64) -> Vec<Battle> {
+    let stack: Vec<Battle> = Vec.with_capacity(depth)
+    for _ in 0..depth {
+        stack.push(Battle { players: [Player {}, Player {}], first: 0, deck: [0; 80] })
+    }
+    stack
+}
+
+@export("swb_lethal")
+pub fn lethal(row: [u64], budget: u64, mut result: [u64]) -> u32 {
+    if result.len() != 34 { return 0 }
+    let .Some(g) = public_root(row) else { return 0 }
+    let even = make_search_stack(2)
+    let odd = make_search_stack(2)
+    let seen = SeenSet {}
+    let path: [u64; 32] = [0; 32]
+    let res = find_lethal_battle(g, 0, budget, BurstSet {}, true, mut even, mut odd, mut seen, mut path)
+    result[0] = res.0
+    result[1] = res.1
+    for i in 0..res.0 { result[i + 2] = path[i] }
+    1
+}
+
+// Full live-Battle lethal solver matching swb_core Teacher.lethal_check.
+// burst_bits: 0 words (unpruned), 64 words (pos bitset), or 128 words (pos+mana).
+// result[36]: [len, nodes, path[32], bound (i64::MAX if unlimited), enemy_hp].
+@export("swb_lethal_lane")
+pub fn lethal_lane(ls: [Lane], budget: u64, burst_bits: [u64], mut result: [u64]) -> u32 {
+    if ls.len() != 1 || result.len() != 36 || ls[0].state.phase != 2 { return 0 }
+    if burst_bits.len() != 0 && burst_bits.len() != 64 && burst_bits.len() != 128 { return 0 }
+    let g: view Battle = ls[0].state
+    let me = decide(g)
+    let burst = burst_from_bits(burst_bits)
+    let even = make_search_stack(2)
+    let odd = make_search_stack(2)
+    let seen = SeenSet {}
+    let path: [u64; 32] = [0; 32]
+    let res = find_lethal_battle(g, me, budget, BurstSet {}, false, mut even, mut odd, mut seen, mut path)
+    result[0] = res.0
+    result[1] = res.1
+    for i in 0..res.0 { result[i + 2] = path[i] }
+    let bnd = if burst.enabled { lethal_bound_battle(g, me, burst) } else { 255 }
+    result[34] = if bnd >= 255 { 9223372036854775807 } else { bnd }
+    result[35] = g.players[1 - me].hp
+    1
+}
+
+test "lethal needs a paid evolution" {
+    let row: [u64; 75] = [0; 75]
+    row[1] = 6
+    row[3] = 1
+    row[9] = 9
+    row[10] = 3
+    row[11] = 20
+    row[22] = 1
+    row[24] = 10021110
+    row[25] = 1
+    row[26] = 1
+    row[27] = 1
+    row[28] = 1
+    let path: [u64; 34] = [0; 34]
+    assert lethal(row, 0, mut path) == 1 && path[0] == 0
+    assert lethal(row, 50, mut path) == 1
+    assert path[0] == 2 && path[2] == 40 && path[3] == 10
+}

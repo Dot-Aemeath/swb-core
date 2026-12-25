@@ -1,0 +1,88 @@
+namespace swb
+
+priv fn obs_tax_choice(first:u64,second:u64) ->Battle {
+    let g=attack_base(7)
+    g.turn=10
+    g.first=1
+    g.players[0].class_id=4
+    g.players[0].turns=5
+    g.players[0].hp=3
+    g.players[0].maximum=7
+    g.players[0].mana=5
+    g.players[0].ep=0
+    g.players[0].sep=0
+    g.players[0].left=2
+    g.players[1].class_id=5
+    g.players[1].turns=5
+    g.players[1].maximum=5
+    g.players[1].left=18
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    give(mut g,0,10244110)
+    give(mut g,1,first)
+    give(mut g,1,second)
+    assert g.step(1)
+    assert g.players[0].hand[0]>>32==90044310
+    assert g.step(1) && g.request.count==2
+    g
+}
+
+priv fn obs_check_tax(g:Battle,up:u8,down:u8) {
+    let v:[u8;1024]=[0;1024]
+    let x:[u8;1792]=[0;1792]
+    observe(g,0,false,mut v)
+    observe(g,0,true,mut x)
+    assert v[23]>>3==std.num.min(up,31) && v[24]>>3==std.num.min(down,31)
+    assert x[1675]==up && x[1676]==down
+}
+
+test "public_hand_costs::the_cost_mode_stops_a_storm_lethal_even_with_no_damaged_followers" {
+    let tax=obs_tax_choice(10051110,10001130)
+    let free=tax.clone()
+    assert free.step(45) && tax.step(46)
+    assert obs_same_legal(free,tax)
+    let win=free.clone()
+    let blocked=tax.clone()
+    assert win.step(0) && blocked.step(0)
+    assert win.mask().contains(1) && !blocked.mask().contains(1)
+    assert win.step(1) && win.step(10) && win.winner==1
+    obs_compare(free,tax,0,false)
+    obs_check_tax(tax,2,0)
+    obs_check_tax(free,0,0)
+    obs_check_tax(blocked,2,0)
+    assert blocked.step(0)
+    obs_check_tax(blocked,0,0)
+}
+
+test "public_hand_costs::the_public_surcharge_does_not_identify_private_cards_or_private_discounts" {
+    let one=obs_tax_choice(10051110,10001130)
+    let other=obs_tax_choice(10001110,10051130)
+    price_hand(mut other,1,0,Instruction {kind:OP_CHANGE_COST,mode:COST_SUBTRACT},6)
+    assert one.step(46) && other.step(46)
+    for k in 0..2 {
+        let g=if k==0 { one.clone() } else { other.clone() }
+        let view=projection_for(g,0)
+        assert view.players[1].cards==2
+        for j in 0..2 {
+            assert (view.players[1].shown[j]==0) && view.players[1].hand[j]==0
+            assert view.players[1].held[j].public_cost==1
+        }
+        obs_check_tax(g,2,0)
+        obs_check_tax(view,2,0)
+    }
+    obs_compare(one,other,0,true)
+}
+
+test "public_hand_costs::public_cost_changes_aggregate_without_exposing_hand_order_or_final_costs" {
+    let g=obs_tax_choice(10001110,10051130)
+    assert g.step(46)
+    let reduction=Instruction {kind:OP_CHANGE_COST,mode:COST_SUBTRACT}
+    let raise=Instruction {kind:OP_CHANGE_COST,mode:COST_ADD}
+    price_hand(mut g,1,0,reduction,8)
+    note_price(mut g.players[1].held[0],reduction,8)
+    obs_check_tax(g,2,8)
+    price_hand(mut g,1,1,raise,34)
+    note_price(mut g.players[1].held[1],raise,34)
+    obs_check_tax(g,36,8)
+    obs_check_tax(projection_for(g,0),36,8)
+}

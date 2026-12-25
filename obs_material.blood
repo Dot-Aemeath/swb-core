@@ -1,0 +1,108 @@
+namespace swb
+
+priv fn material_names(info:CardInfo) ->bool {
+    if info.fusion==0 { return false }
+    let text=TEXTS[info.effects.to_u64()]
+    let starts:[u16;4]=[text.p_play,text.p_fanfare,text.p_evolve,text.p_super_evolve]
+    for i in 0..4 {
+        let pc=starts[i].to_u64()
+        while pc!=0 {
+            let op=PROGRAM[pc]
+            if EXPRESSIONS[op.amount_expr.to_u64()].kind==X_SOURCE_FUSION_DISTINCT_NAME_COUNT { return true }
+            if op.more==0 { break }
+            pc+=1
+        }
+    }
+    false
+}
+
+@inline
+@overflow(wrap)
+priv fn material_count(g:Battle,head:u16) ->u8 {
+    if head==0 { return 0 }
+    let cursor=head.to_u64()
+    let amount:u8=0
+    while cursor!=0 && amount<15 {
+        cursor=g.materials.rows[cursor-1].prev.to_u64()
+        amount+=1
+    }
+    amount
+}
+
+// The holder of a copy does not necessarily know its materials.
+@overflow(wrap)
+priv fn material_mark(g:Battle,who:u64,tok:u64,head:u16) ->u8 {
+    if head==0 { return 0 }
+    let c=BOOK[tok]
+    if c.fusion==0 { return 0 }
+    let form=FUSIONS[c.fusion.to_u64()]
+    let alpha=false
+    for i in 0..form.size.to_u64() {
+        if TRANSFORMS[form.first.to_u64()+i].distinct!=0 { alpha=true }
+    }
+    if !alpha && !material_names(c) { return 0 }
+    let names:[u16;7]=[0;7]
+    let mask:u8=0
+    let size:u64=0
+    let cursor=head.to_u64()
+    while cursor!=0 {
+        let m=g.materials.rows[cursor-1]
+        cursor=m.prev.to_u64()
+        if m.seat.to_u64()!=who && (m.known==0) { continue }
+        let card=BOOK[m.token.to_u64()]
+        if alpha {
+            if m.parent!=0 && m.parent.to_u64()!=tok { continue }
+            if card.packed>>32==90073120 { mask=mask|1 }
+            if card.packed>>32==90073130 { mask=mask|2 }
+        } else {
+            let duplicate=for i in 0..size { if names[i]==card.name { break true } } else { false }
+            if !duplicate {
+                names[size]=card.name
+                size+=1
+                if size==7 { break }
+            }
+        }
+    }
+    if alpha { mask } else { byte(size) }
+}
+
+@inline
+@overflow(wrap)
+priv fn already_chosen(g:Battle,obj:u32) ->bool {
+    for i in 0..g.request.selected.to_u64() {
+        if g.flow.picks[i]==obj { return true }
+    }
+    false
+}
+
+priv fn fusion_hints(g:Battle,who:u64,modern:bool,mut out:[u8]) {
+    let r=g.request
+    if r.kind!=SELECT_FUSION || r.count==0 || r.seat.to_u64()!=who || !material_names(definition(r.id)) { return }
+    let p: view Player = g.players[who]
+    let head=p.held[r.source].fusion.to_u64()
+    let cursor=head
+    while cursor!=0 {
+        let m=g.materials.rows[cursor-1]
+        if m.seat.to_u64()!=who && (m.known==0) { return }
+        cursor=m.prev.to_u64()
+    }
+    for j in 0..r.count {
+        let k=r.options[j].to_u64()
+        if k>=9 { continue }
+        let name=definition(p.hand[k]>>32).name
+        let fresh=true
+        cursor=head
+        while cursor!=0 {
+            let m=g.materials.rows[cursor-1]
+            if BOOK[m.token.to_u64()].name==name { fresh=false
+                break }
+            cursor=m.prev.to_u64()
+        }
+        for i in 0..r.selected.to_u64() {
+            let x=hand_slot(g,g.flow.picks[i])
+            if x<9 && definition(p.hand[x]>>32).name==name { fresh=false }
+        }
+        if modern { out[1677+k]=byte(bit_if(fresh,1)) }
+        else { out[37+8*k]=(out[37+8*k]&31) | byte(bit_if(fresh,32)) }
+    }
+}

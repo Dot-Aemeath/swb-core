@@ -1,0 +1,189 @@
+namespace swb
+
+priv fn port_limited(g:Battle) ->Lane {
+    Lane {state:g.clone(),decks:g.deck,seed:29}
+}
+
+priv fn port_extra(pp:u64,card:u64,draw:bool) ->Battle {
+    let g=Battle {first:1,turn:12,deck:[definition(10002120).packed;80],seeded:1,
+        random:SeedTable.new().seed(29),
+        players:[Player {class_id:4,mana:pp,maximum:6,turns:6,bonus:1,ep:0,sep:0,cards:0,left:0},
+                 Player {class_id:7,turns:6,ep:0,sep:0,cards:0,left:5}]}
+    if card!=0 { give(mut g,0,card) }
+    if draw { place(mut g,0,10704120) }
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    g.tape.enabled=1
+    g
+}
+
+priv fn port_pp_cap(g:Battle) ->u64 {
+    let probe=g.clone()
+    resource(mut probe,0,2,12)
+    probe.players[0].mana
+}
+
+priv fn port_refunded(g:Battle,pp:u64) {
+    let p=g.players[0]
+    assert p.mana==pp && (p.bonus!=0) && (p.pending==0) && (p.paid==0)
+    assert p.uses==0 && port_pp_cap(g)==p.maximum
+}
+
+priv fn port_equal_mask(a:Mask,b:Mask) {
+    assert a.lo==b.lo && a.hi==b.hi
+}
+
+priv fn port_flags(g:Battle,viewer:u64,want:u8) {
+    let old:[u8;1024]=[0;1024]
+    observe(g,viewer,false,mut old)
+    let modern=port_observation(g,viewer)
+    assert (old[895]&7)==want && modern[1662]==want
+}
+
+test "extra_pp::refund_restores_the_cap_and_the_ability_to_reserve" {
+    let g=port_extra(3,10001110,false)
+    assert g.step(111) && port_pp_cap(g)==7
+    assert cancel_extra_pp(mut g)
+    port_refunded(g,3)
+    assert g.mask().contains(111)
+}
+
+test "extra_pp::automatic_cancellation_precedes_even_a_fatal_end_draw" {
+    let g=port_extra(0,0,true)
+    assert g.players[0].left==0
+    assert g.step(111) && g.step(0)
+    assert g.winner==1 && g.turn==12
+    port_refunded(g,0)
+}
+
+test "extra_pp::explicit_cancellation_restores_all_three_mode_boundaries" {
+    let cards:[u64;3]=[10001110,10663110,10672110]
+    let prices:[u64;3]=[3,5,4]
+    for j in 0..3 {
+        let pp=prices[j]
+        let normal:u64=if j==0 { 1 } else { 79 }
+        let bonus=80-normal
+        let root=port_extra(pp,cards[j],false)
+        let l=port_limited(root)
+        let before=root.mask()
+        assert before.contains(normal) && !before.contains(bonus) && before.contains(111)
+        assert advance(mut l,111)
+        let now=lane_mask(l)
+        assert !now.contains(normal) && now.contains(bonus) && !now.contains(111)
+        assert !advance(mut l,111) && can_cancel_extra_pp(l.state)
+        assert !checked_step(mut l,CheckedCommand {tag:CMD_CANCEL,seat:1})
+        assert state_key(l.state)!=state_key(root)
+        for s in 0..2 { assert public_key(l.state,s)!=public_key(root,s) }
+        let paid=l.clone()
+        assert advance(mut paid,bonus)
+        assert !can_cancel_extra_pp(paid.state) && paid.state.players[0].uses==1
+        assert port_pp_cap(paid.state)==7 && !cancel_lane_pp(mut paid) && paid.steps==2
+        let restored=projection_for(l.state,0)
+        assert cancel_extra_pp(mut restored)
+        port_refunded(restored,pp)
+        port_equal_mask(restored.mask(),before)
+        assert !can_cancel_extra_pp(restored)
+        assert cancel_lane_pp(mut l) && !can_cancel_extra_pp(l.state)
+        port_refunded(l.state,pp)
+        port_equal_mask(lane_mask(l),before)
+        assert state_key(l.state)==state_key(root)
+        for s in 0..2 { assert public_key(l.state,s)==public_key(root,s) }
+        assert l.steps==2 && l.state.tape.size==4
+        assert (l.state.tape.words[0]&255)==11 && (l.state.tape.words[2]&255)==13
+        assert advance(mut l,111) && cancel_lane_pp(mut l) && advance(mut l,normal)
+        let p=l.state.players[0]
+        if j==0 {
+            let boosted=paid.state.players[0]
+            assert p.board[0].attack==2 && p.board[0].hp==2 && p.mana==1
+            assert boosted.board[0].attack==5 && boosted.board[0].hp==5 && boosted.mana==0
+        } else if j==1 { assert (p.perm[0].amulet!=0) && p.mana==4 }
+        else { assert p.count==2 && (p.board[0].evolved==0) && p.mana==1 }
+    }
+}
+
+test "extra_pp::partial_payment_can_be_followed_by_cancellation_without_undoing_the_play" {
+    for pp in 2..7 {
+        let g=port_extra(pp,10001120,false)
+        assert g.step(111) && g.step(1) && g.players[0].mana==pp-1
+        assert cancel_extra_pp(mut g)
+        port_refunded(g,pp-2)
+        assert g.players[0].count==1 && g.players[0].cards==0
+    }
+}
+
+test "extra_pp::cancellation_cannot_interrupt_a_choice_or_bypass_truncation" {
+    let l=port_limited(port_extra(6,10804110,false))
+    l.state.players[0].mana=9
+    l.state.players[0].maximum=10
+    assert !cancel_lane_pp(mut l) && advance(mut l,111) && advance(mut l,1)
+    assert l.state.request.count!=0 && (l.state.players[0].pending!=0) && !cancel_lane_pp(mut l)
+    assert advance(mut l,fixture_first_choice(l.state)) && can_cancel_extra_pp(l.state)
+    let stopped=l.clone()
+    stopped.truncated=1
+    assert !cancel_lane_pp(mut stopped)
+    l.max_agent_steps=l.steps+1
+    assert cancel_lane_pp(mut l) && (l.truncated!=0)
+    port_equal_mask(lane_mask(l),Mask {})
+}
+
+priv fn port_dimension(active:bool) ->Battle {
+    let g=port_extra(if active { 1 } else { 2 },10001120,false)
+    g.turn=14
+    g.players[0].class_id=3
+    g.players[1].class_id=4
+    g.players[0].turns=7
+    g.players[1].turns=7
+    g.players[0].maximum=7
+    g.players[0].uses=if active { 1 } else { 2 }
+    g.players[0].bonus=bit8(active)
+    g.players[0].left=5
+    g.players[1].left=7
+    for i in 0..5 { g.deck[i]=definition(if i<3 { 10734120 } else { 11034120 }).packed }
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    give(mut g,0,10134310)
+    g.players[0].spells[1]=18
+    refresh_price(mut g.players[0],1)
+    if active { assert g.step(111) }
+    assert g.step(1)
+    assert g.players[0].mana==0 && g.players[0].uses==2 && (g.players[0].hand[0]&127)==0
+    g
+}
+
+test "extra_pp::payment_turn_is_public_and_changes_the_next_refill" {
+    let earlier=port_dimension(false)
+    let now=port_dimension(true)
+    port_equal_mask(earlier.mask(),now.mask())
+    for s in 0..2 {
+        port_flags(earlier,s,0)
+        port_flags(now,s,if s==0 { 1 } else { 4 })
+    }
+    assert earlier.step(1) && now.step(1)
+    assert earlier.players[0].mana==7 && now.players[0].mana==8
+    for i in 1..6 { assert !earlier.mask().contains(i) && now.mask().contains(i) }
+    assert now.step(0)
+    for s in 0..2 { port_flags(now,s,0) }
+    assert now.players[0].mana==7
+}
+
+test "extra_pp::pending_is_public_but_does_not_imply_payment" {
+    let g=port_extra(0,0,false)
+    assert g.step(111)
+    port_flags(g,0,0)
+    port_flags(g,1,2)
+    assert cancel_extra_pp(mut g)
+    port_flags(g,1,0)
+}
+
+test "extra_pp::direct_extra_pp_rejections_preserve_the_position" {
+    let l=port_limited(port_extra(3,10001110,false))
+    let before=state_key(l.state)
+    assert !checked_step(mut l,CheckedCommand {tag:CMD_CANCEL,seat:0})
+    assert !checked_step(mut l,CheckedCommand {tag:CMD_CANCEL,seat:-1})
+    assert state_key(l.state)==before && l.steps==0
+    assert advance(mut l,111)
+    l.state.players[0].mana=0
+    let pending=state_key(l.state)
+    assert !checked_step(mut l,CheckedCommand {tag:CMD_CANCEL,seat:0})
+    assert state_key(l.state)==pending && (l.state.players[0].pending!=0) && l.steps==1
+}

@@ -1,0 +1,133 @@
+namespace swb
+
+test "winterfest::11111110_evolution_counts_other_board_cards_including_amulets" {
+    let g=winter_fixture(11111110,2)
+    place(mut g,0,90021120)
+    place(mut g,0,90064220)
+    place(mut g,1,90021110)
+    assert g.step(1) && g.players[0].cards==2
+    for i in 0..2 { check_slot(g.players[0],i,90011110,1) }
+    assert g.step(42)
+    winter_body(g.players[0],2,11111110,5,5)
+}
+
+test "winterfest::11111120_rush_and_six_lethal_last_words" {
+    let g=winter_fixture(11111120,9)
+    g.players[1].hp=6
+    place(mut g,1,90004120)
+    assert g.step(1) && !g.mask().contains(10) && g.step(11)
+    assert g.players[0].count==0 && g.players[1].hp==0 && g.winner==0
+    assert g.players[1].board[0].hp==4
+}
+
+test "winterfest::11111310_two_owner_turns_reduce_enemy_health_without_damage" {
+    let g=winter_fixture(11111310,7)
+    place(mut g,0,90021120)
+    place(mut g,1,10002120)
+    place(mut g,1,10001130)
+    place(mut g,1,90064220)
+    assert g.step(1) && winter_crest(g.players[0],11111310).countdown==3
+    winter_return(mut g)
+    winter_body(g.players[1],0,10002120,10,5)
+    assert g.players[1].board[0].max_hp==5 && g.players[1].count==2
+    assert (g.players[1].perm[1].amulet!=0) && tape_count(g,18)==0
+    assert winter_crest(g.players[0],11111310).countdown==2
+    winter_return(mut g)
+    assert g.players[1].count==1 && (g.players[1].perm[0].amulet!=0)
+    assert g.players[0].emblems==0 && g.players[0].hp==20
+    winter_body(g.players[0],0,90021120,2,2)
+}
+
+test "winterfest::11112110_a_barrier_can_only_go_to_another_allied_follower" {
+    let g=winter_fixture(11112110,3)
+    let alone=g.clone()
+    assert alone.step(1) && alone.request.count==0 && (alone.players[0].board[0].kw&64)==0
+    let obj=place(mut g,0,90021110)
+    place(mut g,0,90064220)
+    place(mut g,1,90021110)
+    assert g.step(1) && g.request.count==1
+    winter_pick(mut g,obj)
+    assert (g.players[0].board[0].kw&64)!=0 && (g.players[0].board[2].kw&64)==0
+}
+
+test "winterfest::11112120_reindeer_needs_two_points_to_summon" {
+    for n in 1..3 {
+        let g=winter_fixture(11112120,n)
+        use_card(mut g,11112120,n==2)
+        assert g.players[0].count==n && g.players[0].mana==0
+        if n==2 { winter_body(g.players[0],1,90001120,1,1) }
+    }
+}
+
+test "winterfest::11112310_deals_four_and_draws_the_only_spell" {
+    let g=winter_fixture(11112310,3)
+    g.deck[0]=definition(11101310).packed
+    assert !g.mask().contains(1)
+    place(mut g,1,10002120)
+    assert g.step(1) && g.players[0].cards==0 && g.step(45)
+    assert g.players[1].board[0].hp==6 && g.players[0].cards==1
+    check_slot(g.players[0],0,11101310,1)
+    assert tape_index(g,18,false)<tape_index(g,3,false)
+}
+
+test "winterfest::11113110_lily_buffs_her_own_summon_and_both_evolution_gifts" {
+    let g=winter_fixture(11113110,6)
+    place(mut g,1,10002120)
+    assert g.step(1) && g.players[0].count==2
+    winter_body(g.players[0],1,90001120,2,1)
+    assert g.mask().contains(17) && !g.mask().contains(16)
+    assert g.step(40) && g.players[0].cards==2
+    check_slot(g.players[0],0,90001140,2)
+    check_slot(g.players[0],1,90001130,1)
+    assert g.step(1) && g.step(1)
+    winter_body(g.players[0],2,90001140,3,1)
+    winter_body(g.players[0],3,90001130,2,3)
+    assert g.mask().contains(22) && !g.mask().contains(28)
+    assert g.mask().contains(29) && (g.players[0].board[3].kw&4)!=0
+}
+
+test "winterfest::11113310_combo_three_includes_the_spell_and_can_return_an_amulet" {
+    for prior in 1..3 {
+        let g=winter_fixture(11113310,1)
+        let obj=place(mut g,0,90064220)
+        for _ in 0..prior {
+            give(mut g,0,90021110)
+            assert g.step(2)
+        }
+        assert g.step(1)
+        winter_pick(mut g,obj)
+        assert g.players[0].count==prior && g.players[0].cards==prior
+        check_slot(g.players[0],0,90064220,5)
+        assert g.players[0].left==if prior==2 { 34 } else { 35 }
+    }
+}
+
+test "winterfest::11114110_crest_last_words_fire_at_natural_or_accelerated_expiry" {
+    let g=winter_fixture(11114110,4)
+    assert g.step(1)
+    winter_body(g.players[0],1,90001120,3,3)
+    assert (g.players[0].board[1].evolved!=0) && !g.mask().contains(16)
+    let fast=g.clone()
+    assert g.step(40) && winter_crest(g.players[0],11114110).countdown==3
+    assert fast.step(106) && fast.players[0].emblems==0 && fast.players[0].count==3
+    winter_body(fast.players[0],2,90001120,3,3)
+    assert (fast.players[0].board[2].evolved!=0) && fast.mask().contains(22)
+    winter_return(mut g)
+    assert g.players[0].count==2 && winter_crest(g.players[0],11114110).countdown==2
+    winter_return(mut g)
+    assert g.players[0].emblems==0 && g.players[0].count==3
+    winter_body(g.players[0],2,90001120,3,3)
+    assert (g.players[0].board[2].evolved!=0) && g.mask().contains(22)
+}
+
+test "winterfest::11114120_recovery_and_other_play_trigger_do_not_count_her_own_play" {
+    let g=winter_fixture(11114120,5)
+    place(mut g,1,10002120)
+    give(mut g,0,11102310)
+    assert g.step(1) && g.players[0].cards==3 && g.players[0].mana==2
+    assert g.players[1].board[0].hp==10
+    assert g.step(1)
+    winter_pick(mut g,object(REF_LEADER,1,0))
+    assert g.players[1].hp==19 && g.players[1].board[0].hp==8
+    assert g.step(1) && g.players[1].board[0].hp==6 && g.players[0].mana==0
+}

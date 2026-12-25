@@ -1,0 +1,22 @@
+namespace swb
+
+// Capture eligible listeners in board order, then resolve them once the
+// current effect finishes. Serial numbers survive compaction of the board.
+@repr(C)
+priv struct Listeners {
+    read: u64 = 0
+    written: u64 = 0
+    entries: [u64;64] = [0;64]
+}
+
+priv fn register_unit(mut g: Battle,s: u64,i: u64) {
+    g.entities+=1
+    g.players[s].perm[i]=Permanent {}
+    g.players[s].rally+=1
+    g.players[s].board[i].entity=g.entities.to_u32()
+    let kind=definition(g.players[s].board[i].id).reactions
+    g.players[s].board[i].serial=(g.players[s].history.entered+g.players[s].history.auxiliary).to_u32()
+    g.players[s].board[i].listens=if kind!=0 { 1 } else { 0 }
+    if kind!=0 { g.players[s].listeners+=1 }
+}
+

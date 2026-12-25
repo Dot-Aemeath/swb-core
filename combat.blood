@@ -1,0 +1,170 @@
+namespace swb
+
+// The attack belongs to the command, not the two board indices. In particular,
+// declaration effects can destroy or move a unit before either combat hit.
+@repr(C) @derive(Copy)
+priv struct AttackFrame {
+    seat: u64 = 0
+    attacker: u32 = 0
+    defender: u32 = 0
+    promoted:u8=0
+    paid:u8=0
+}
+
+@inline
+@overflow(wrap)
+priv fn find_unit(p: Player, serial: u32) -> u64 {
+    if serial!=0 {
+        for i in 0..p.count {
+            if p.board[i].serial==serial { return i }
+        }
+    }
+    5
+}
+
+// Exactly one matching destruction pays the bonus. A missing slot, a banish,
+// a replacement unit or the death of another copy is insufficient.
+priv fn destroyed_target(mut g: Battle, owner: u64, serial: u32) {
+    let frame=g.strike
+    if (frame.promoted==0) || (frame.paid!=0) || g.winner!=2 || owner==frame.seat ||
+        serial==0 || serial!=frame.defender { return }
+    g.strike.paid=1
+    if (g.trace.enabled!=0) {
+        let i=find_unit(g.players[frame.seat],frame.attacker)
+        if i<5 {
+            g.trace.owner=g.players[frame.seat].board[i].entity
+            g.trace.card=g.players[frame.seat].board[i].id.to_u32()
+        }
+        trace_hit(mut g,EV_SUPER_EVOLUTION_ATTACK_BONUS,frame.seat,g.trace.owner,g.trace.card.to_u64(),0,0,1,1,0)
+    }
+    burn(mut g,frame.seat,owner,1)
+}
+
+priv fn attack_effect(mut g: Battle, s: u64, amount: u64, destroy: bool) {
+    let other=1-s
+    let serial=if s==g.strike.seat { g.strike.defender } else { g.strike.attacker }
+    let j=find_unit(g.players[other],serial)
+    if j==5 { return }
+    if destroy {
+        if protected_from_destroy(g,other,g.players[other].board[j]) { return }
+        g.players[other].board[j].hp=0
+    } else {
+        effect_hit(mut g,s,other,j,amount)
+    }
+    clear_dead(mut g,other,destroy)
+}
+
+@inline
+priv fn protected_from_destroy(g: Battle, owner: u64, u: Unit) -> bool {
+    ((u.super!=0) && owner==g.active()) || immune_to_destroy(u.id)
+}
+
+// Apply combat prevention before calculating drain. A shield can prevent
+// damage without preventing Bane. Destruction immunity does not prevent a
+// lethal loss of health. Return the unclamped hit for drain.
+@inline(never)
+@overflow(wrap)
+priv fn combat_hit(mut g: Battle, owner: u64, j: u64, source: Unit) -> u64 {
+    let u=g.players[owner].board[j]
+    let hit=if (u.super!=0) && owner==g.active() { 0 } else { source.attack }
+    if hit>=4 && (g.players[owner].perm[j].silenced==0) && (definition(u.id).traits&PASS_INCOMING_DAMAGE_REPLACEMENT)!=0 { hit=3 }
+    if (u.kw&64)!=0 {
+        absorb(mut g.players[owner].board[j])
+        note(mut g,19,1-owner,0,u.id,0,0)
+        hit=0
+    }
+    if hit!=0 {
+        let actual=std.num.min(hit,u.hp)
+        g.players[owner].board[j].hp-=actual
+        note(mut g,18,1-owner,0,u.id,actual,0)
+    }
+    if (source.kw&8)!=0 && (g.players[owner].perm[j].immune==0) && !protected_from_destroy(g,owner,u) {
+        g.players[owner].board[j].hp=0
+    }
+    if (g.trace.enabled!=0) {
+        g.trace.owner=source.entity
+        g.trace.card=source.id.to_u32()
+        trace_follower(mut g,1-owner,u,source.attack,std.num.min(hit,u.hp),0,(u.kw&64)!=0,g.players[owner].board[j].hp>0)
+        if (source.kw&8)!=0 {
+            trace_hit(mut g,EV_BANE_TRIGGERED,1-owner,source.entity,source.id,u.entity,u.id,0,0,0)
+        }
+    }
+    if hit!=0 && g.players[owner].board[j].hp>0 {
+        announce(mut g,EV_FOLLOWER_DAMAGED_SURVIVED,owner,at_board(g,owner,j),u.id)
+    }
+    hit
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn exchange_hits(mut g: Battle, seat: u64, i: u64, j: u64) {
+    let other=1-seat
+    let a=g.players[seat].board[i]
+    let d=g.players[other].board[j]
+    let earlier=g.deferred.size
+    let back=combat_hit(mut g,seat,i,d)
+    let hit=combat_hit(mut g,other,j,a)
+    let dying=g.players[seat].board[i].hp==0 || g.players[other].board[j].hp==0
+    if (g.trace.enabled!=0) {
+        trace_hit(mut g,EV_DAMAGE_DEALT,seat,a.entity,a.id,d.entity,d.id,a.attack,std.num.min(hit,d.hp),0)
+        trace_hit(mut g,EV_DAMAGE_DEALT,other,d.entity,d.id,a.entity,a.id,d.attack,std.num.min(back,a.hp),0)
+        if dying { begin_batch(mut g) }
+    }
+    if g.players[seat].board[i].hp==0 {
+        remove_fallen(mut g,seat,if (d.kw&8)!=0 && (g.players[seat].perm[i].immune==0) && !protected_from_destroy(g,seat,a) { 4 } else { 2 })
+    }
+    if g.players[other].board[j].hp==0 {
+        remove_fallen(mut g,other,if (a.kw&8)!=0 && (g.players[other].perm[j].immune==0) && !protected_from_destroy(g,other,d) { 4 } else { 2 })
+    }
+    if earlier!=0 && g.deferred.size>earlier {
+        // Combat's own stabilization opens its window before the deferred
+        // batches produced inside attack and clash programs. Each batch
+        // retains board order, including attached departure notifications.
+        let added=g.deferred.size-earlier
+        for k in 0..added {
+            let f=g.deferred.records[earlier+k]
+            for m in 0..earlier { g.deferred.records[earlier+k-m]=g.deferred.records[earlier+k-m-1] }
+            g.deferred.records[k]=f
+        }
+    }
+    if dying && (g.trace.enabled!=0) { end_batch(mut g) }
+    if g.winner==2 && (a.kw&32)!=0 && hit!=0 { heal(mut g,seat,hit,a.id) }
+}
+
+priv fn grant_attacks(mut u: Unit, n: u8,temporary:bool=false) {
+    if temporary {
+        if (u.temporary_attacks==0) { u.prior_capacity=u.capacity }
+        u.temp_capacity=std.num.max(u.temp_capacity,n)
+        u.temporary_attacks=1
+    } else if (u.temporary_attacks!=0) { u.prior_capacity=std.num.max(u.prior_capacity,n) }
+    if n>u.capacity {
+        u.remaining+=n-u.capacity
+        u.capacity=n
+        if (u.spent!=0) && (u.entered==0 || (u.evolved!=0) || (u.kw&3)!=0) {
+            u.ready=1
+            if u.entered!=0 { u.rush=bit8((u.kw&1)==0) }
+        }
+        u.spent=0
+    }
+}
+
+@overflow(wrap)
+priv fn expire_combat_grants(mut p: Player) {
+    for i in 0..p.count {
+        let u=p.board[i]
+        u.raw_attack-=u.temporary_power.to_i32()
+        u.attack-=u.temporary_power.to_u64()
+        u.temporary_power=0
+        if (u.temporary_attacks!=0) {
+            let spent=u.capacity-u.remaining
+            u.temporary_attacks=0
+            u.capacity=std.num.max(u.prior_capacity,1)
+            u.prior_capacity=0
+            u.temp_capacity=0
+            u.remaining=if u.capacity>spent { u.capacity-spent } else { 0 }
+            u.spent=bit8(u.remaining==0)
+            if (u.spent!=0) { u.ready=0 }
+        }
+        p.board[i]=u
+    }
+}

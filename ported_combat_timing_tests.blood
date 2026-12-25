@@ -1,0 +1,1005 @@
+namespace swb
+
+priv const PCT_GILNELISE:u64=10304120
+priv const PCT_OFFICER:u64=10963110
+priv const PCT_MAJESTY:u64=10563110
+priv const PCT_FOX:u64=10061120
+priv const PCT_FILLER:u64=10001110
+priv const PCT_GOLIATH:u64=10001130
+priv const PCT_NINJA:u64=10221120
+priv const PCT_BETA:u64=90073120
+priv const PCT_APOLLO:u64=10102110
+priv const PCT_WALTZ:u64=10123120
+priv const PCT_MAMMOTH:u64=10002120
+priv const PCT_ILANTHRAE:u64=10544110
+priv const PCT_CENTAUR:u64=10021130
+priv const PCT_BAT:u64=90051120
+priv const PCT_KNIGHT:u64=90021110
+priv const PCT_GOBLIN:u64=90001110
+priv const PCT_FIZE:u64=10422120
+priv const PCT_GUILD:u64=10002210
+priv const PCT_LOOTER:u64=10553110
+priv const PCT_SKELETON:u64=90051110
+priv const PCT_ARO:u64=10534120
+priv const PCT_FALCON:u64=90061130
+priv const PCT_FLOWER:u64=10573310
+priv const PCT_IMP:u64=90074140
+
+priv fn pct_combat_game(pi:u64,seed:u64) ->Battle {
+    let cards:[u64;80]=[definition(PCT_FILLER).packed;80]
+    let g=port_opened(cards,seed,pi,if pi==0 { 6 } else { 2 },if pi==1 { 6 } else { 2 })
+    g.players[pi].hp=10
+    g.tape.enabled=1
+    g
+}
+
+priv fn pct_put_veteran(mut g:Battle,s:u64,id:u64) ->u32 {
+    let obj=place(mut g,s,id)
+    let i=g.players[s].count-1
+    g.players[s].board[i].remaining=g.players[s].board[i].capacity
+    obj
+}
+
+priv fn pct_put_fresh(mut g:Battle,s:u64,id:u64) ->u32 {
+    enter_card(mut g,s,definition(id).packed,0,false,false,0)
+}
+
+priv fn pct_attacker(mut g:Battle,pi:u64,sup:bool) ->u32 {
+    let obj=pct_put_veteran(mut g,pi,PCT_GILNELISE)
+    let i=locate(g,obj)
+    let delta:u64=if sup { 3 } else { 2 }
+    g.players[pi].board[i].attack+=delta
+    g.players[pi].board[i].raw_attack+=delta.to_i32()
+    g.players[pi].board[i].hp+=delta
+    g.players[pi].board[i].max_hp+=delta
+    g.players[pi].board[i].raw_max+=delta.to_i32()
+    g.players[pi].board[i].evolved=1
+    g.players[pi].board[i].super=bit8(sup)
+    obj
+}
+
+priv fn pct_attack_action(g:Battle,a:u32,b:u32) ->u64 {
+    let ai=locate(g,a)
+    assert ai<5
+    if b==0 { 10+6*ai } else {
+        let bi=locate(g,b)
+        assert bi<5
+        10+6*ai+1+bi
+    }
+}
+
+priv fn pct_attack(mut g:Battle,a:u32,b:u32) {
+    let act=pct_attack_action(g,a,b)
+    assert g.mask().contains(act)
+    assert g.step(act)
+    assert g.request.count==0
+    assert g.flow.top==0 && g.flow.read==g.flow.written && g.deferred.size==0
+}
+
+priv fn pct_settle_prefer(mut g:Battle,prefer:u32) {
+    for _ in 0..8 {
+        if g.request.count==0 { return }
+        let pick:u64=0
+        if prefer!=0 {
+            for i in 0..g.request.count {
+                if g.request.objects[i]==prefer {
+                    pick=i
+                    break
+                }
+            }
+        }
+        assert g.step(45+pick)
+    }
+    assert g.request.count==0
+}
+
+priv fn pct_play_card(mut g:Battle,id:u64,special:bool) {
+    let s=g.active()
+    let i=hand_card(g.players[s],id)
+    assert i<9
+    let act=if special { 79+3*i } else { 1+i }
+    assert g.step(act)
+}
+
+priv fn pct_evolve_action(g:Battle,obj:u32,sup:bool) ->u64 {
+    let i=locate(g,obj)
+    assert i<5
+    if sup { 106+i } else { 40+i }
+}
+
+priv fn pct_has_card(p:Player,id:u64) ->bool {
+    for i in 0..p.count {
+        if p.board[i].id==id { return true }
+    }
+    false
+}
+
+priv fn pct_has_obj(g:Battle,s:u64,obj:u32) ->bool {
+    locate(g,obj)<5 && owner_of(obj)==s
+}
+
+priv fn pct_unit_at(g:Battle,obj:u32) ->Unit {
+    let s=owner_of(obj)
+    let i=locate(g,obj)
+    assert i<5
+    g.players[s].board[i]
+}
+
+// =========================================================================
+// 1. combat_timing (8 tests)
+// =========================================================================
+
+test "combat_timing::two_bellringers_leave_and_draw_from_legal_haven_openings" {
+    let base_no_hit:[u64;13]=[PCT_GILNELISE,PCT_OFFICER,10001120,10502110,10503310,10504110,
+        10562110,10562120,10563110,10564120,10601120,10603110,10604110]
+    let base_hit:[u64;13]=[PCT_GILNELISE,PCT_OFFICER,10001120,PCT_FILLER,10503310,10504110,
+        10562110,10562120,10563110,10564120,10601120,10603110,10604110]
+    let seeds_no:[(u64,u64,u64);4]=[(20,6,1),(23,6,0),(25,5,1),(274,5,0)]
+    let seeds_yes:[(u64,u64,u64);4]=[(61,6,0),(376,5,1),(417,5,0),(889,6,1)]
+    for hit in 0..2 {
+        let ids:[u64;80]=[0;80]
+        let list=if hit==1 { base_hit } else { base_no_hit }
+        for side in 0..2 {
+            let k:u64=side*40
+            for j in 0..13 {
+                for _ in 0..3 {
+                    ids[k]=list[j]
+                    k+=1
+                }
+            }
+            ids[k]=10663110
+        }
+        let table=SeedTable.new()
+        let cases=if hit==1 { seeds_yes } else { seeds_no }
+        for c in cases {
+            let seed=c.0
+            let target_turn=c.1
+            let pi=c.2
+            let .Some(g)=Battle.new(table,ids,seed,0,0) else {
+                assert false
+                return
+            }
+            g.players[0].class_id=6
+            g.players[1].class_id=6
+            build_bag(mut g,0)
+            build_bag(mut g,1)
+            while g.turn<target_turn { assert g.step(0) }
+            assert decide(g)==pi
+            pct_play_card(mut g,PCT_GILNELISE,false)
+            for _ in 0..4 { assert g.step(0) }
+            assert g.step(40)
+            assert g.step(45)
+            assert g.step(0)
+            if hit==1 { pct_play_card(mut g,PCT_FILLER,true) }
+            assert g.step(0)
+            assert g.step(0)
+            if hit==1 { assert g.step(10) }
+            assert g.step(0)
+            pct_play_card(mut g,PCT_OFFICER,false)
+            assert g.step(0)
+            assert g.players[1-pi].count==0
+            pct_play_card(mut g,10001120,false)
+            pct_play_card(mut g,10001120,false)
+            assert g.step(0)
+            assert g.players[pi].hp==if hit==1 { 17 } else { 20 }
+            assert g.players[1-pi].count==2
+            let before=g.players[1-pi].left
+            assert g.step(11)
+            assert g.players[pi].hp==20
+            assert g.players[1-pi].count==0
+            assert g.players[1-pi].left==before-2
+        }
+    }
+}
+
+test "combat_timing::victorias_attack_is_spent_and_super_blow_paid_even_if_combat_is_cancelled" {
+    for pi in 0..2 {
+        for promoted in 0..2 {
+            let g=pct_combat_game(pi,44)
+            let obj=summon_via(mut g,pi,definition(90074130).packed,0,false,0)
+            assert obj!=0
+            drive(mut g)
+            let target=pct_put_veteran(mut g,1-pi,if promoted==1 { 10874110 } else { 10973110 })
+            let ai=locate(g,obj)
+            if promoted==1 {
+                g.players[pi].board[ai].evolved=1
+                g.players[pi].board[ai].super=1
+                g.players[pi].board[ai].attack=9
+                g.players[pi].board[ai].raw_attack=9
+                g.players[pi].board[ai].hp=4
+                g.players[pi].board[ai].max_hp=4
+                g.players[pi].board[ai].raw_max=4
+            }
+            let ti=locate(g,target)
+            let thp:u64=if promoted==1 { 7 } else { 6 }
+            g.players[1-pi].board[ti].evolved=1
+            g.players[1-pi].board[ti].super=bit8(promoted==0)
+            g.players[1-pi].board[ti].hp=thp
+            g.players[1-pi].board[ti].max_hp=thp
+            g.players[1-pi].board[ti].raw_max=thp.to_i32()
+            let life=g.players[pi].board[ai].hp
+            let hp=g.players[1-pi].hp
+            pct_attack(mut g,obj,target)
+            assert g.players[1-pi].count==0
+            assert g.players[1-pi].hp==hp-promoted
+            assert shadows(g.players[1-pi])==1
+            assert pct_unit_at(g,obj).hp==life
+            assert pct_unit_at(g,obj).remaining==0
+            assert g.players[pi].attacks==1
+            assert g.players[pi].face_count==0
+            let mask=g.mask()
+            for slot in 0..6 { assert !mask.contains(10+6*ai+slot) }
+        }
+    }
+}
+
+test "combat_timing::the_officer_cannot_waste_its_random_destroy_on_the_combat_casualty" {
+    for pi in 0..2 {
+        for sup in 0..2 {
+            for seed in 0..50 {
+                let g=pct_combat_game(pi,seed)
+                let a=pct_attacker(mut g,pi,sup==1)
+                pct_put_veteran(mut g,pi,PCT_OFFICER)
+                let b=pct_put_veteran(mut g,1-pi,PCT_FILLER)
+                pct_put_veteran(mut g,1-pi,PCT_FILLER)
+                pct_attack(mut g,a,b)
+                assert g.players[1-pi].count==0
+                assert g.players[1-pi].destroyed==2
+                assert g.players[pi].hp==12+sup
+                assert g.players[1-pi].hp==20-sup
+            }
+        }
+    }
+}
+
+test "combat_timing::a_fallen_attacker_still_drains_and_frees_a_slot_for_the_fox" {
+    for pi in 0..2 {
+        for sup in 0..2 {
+            let g=pct_combat_game(pi,7)
+            let a=pct_attacker(mut g,pi,sup==1)
+            pct_put_veteran(mut g,pi,PCT_MAJESTY)
+            for _ in 0..3 { pct_put_veteran(mut g,pi,PCT_FILLER) }
+            let b=pct_put_veteran(mut g,1-pi,10422120)
+            pct_attack(mut g,a,b)
+            assert g.players[pi].hp==12+sup
+            assert g.players[pi].count==5
+            assert pct_has_card(g.players[pi],PCT_FOX)==(sup==0)
+            assert pct_has_obj(g,pi,a)==(sup==1)
+        }
+    }
+}
+
+test "combat_timing::prevented_leader_damage_cannot_report_a_drain" {
+    for pi in 0..2 {
+        for full in 0..2 {
+            for prot in 0..4 {
+                let g=pct_combat_game(pi,173)
+                let id=pct_attacker(mut g,pi,false)
+                if full==1 { g.players[pi].hp=20 }
+                let before=g.players[pi].hp
+                pct_put_veteran(mut g,pi,PCT_OFFICER)
+                pct_put_veteran(mut g,1-pi,PCT_FILLER)
+                if prot==0 { g.players[1-pi].barrier=1 }
+                else if prot==1 { g.players[1-pi].prevented=1 }
+                else if prot==2 { g.players[1-pi].damage_reduction=1 }
+                g.tape.size=0
+                pct_attack(mut g,id,0)
+                let damage:u64=if prot==3 { 2 } else if prot==2 { 1 } else { 0 }
+                assert g.players[1-pi].hp==20-damage
+                assert g.players[pi].hp==std.num.min(before+damage,20)
+                assert g.players[1-pi].count==bit_if(damage==0,1)
+                let kinds:[u64;2]=[17,16]
+                for kind in kinds {
+                    assert tape_count(g,kind)==bit_if(damage>0,1)
+                    if damage>0 {
+                        let ix=tape_index(g,kind,false)
+                        let w=g.tape.words[ix]
+                        let healed=(w>>17)&65535
+                        let req=w>>33
+                        assert req==damage
+                        assert healed==std.num.min(20-before,damage)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "combat_timing::super_blow_follows_the_removal_and_precedes_drain" {
+    for pi in 0..2 {
+        let g=pct_combat_game(pi,7)
+        let a=pct_attacker(mut g,pi,true)
+        let b=pct_put_veteran(mut g,1-pi,PCT_FILLER)
+        g.tape.size=0
+        pct_attack(mut g,a,b)
+        let removed=tape_index(g,20,false)
+        let blow=tape_index(g,18,true)
+        let drained=tape_index(g,17,false)
+        assert removed<blow && blow<drained && drained<g.tape.size
+        assert g.players[1-pi].hp==19
+        assert g.players[pi].hp==13
+    }
+}
+
+test "combat_timing::lethal_super_blow_cannot_leave_time_for_a_healing_trigger" {
+    for pi in 0..2 {
+        let g=pct_combat_game(pi,3)
+        g.players[1-pi].hp=1
+        let a=pct_attacker(mut g,pi,true)
+        pct_put_veteran(mut g,pi,PCT_OFFICER)
+        let b=pct_put_veteran(mut g,1-pi,PCT_FILLER)
+        let other=pct_put_veteran(mut g,1-pi,PCT_FILLER)
+        g.tape.size=0
+        pct_attack(mut g,a,b)
+        assert g.winner==pi
+        assert g.players[1-pi].count==1 && at_board(g,1-pi,0)==other
+        assert tape_count(g,16)==0
+    }
+}
+
+test "combat_timing::drain_before_last_words_saves_a_leader_at_one" {
+    for pi in 0..2 {
+        let g=pct_combat_game(pi,3)
+        g.players[pi].hp=1
+        let a=pct_attacker(mut g,pi,false)
+        let b=pct_put_veteran(mut g,1-pi,10601110)
+        g.tape.size=0
+        pct_attack(mut g,a,b)
+        assert g.winner==2
+        assert g.players[pi].hp==2
+        let removed=tape_index(g,20,false)
+        let drained=tape_index(g,17,false)
+        let last=tape_index(g,18,true)
+        assert removed<drained && drained<last && last<g.tape.size
+    }
+}
+
+// =========================================================================
+// 2. ambush_ability_damage (4 tests)
+// =========================================================================
+
+priv fn pct_ambush_game(seed:u64) ->Battle {
+    let cards:[u64;80]=[definition(PCT_GOLIATH).packed;80]
+    let g=port_opened(cards,seed,0,0,0)
+    g
+}
+
+priv fn pct_ambush_put(mut g:Battle,s:u64,id:u64,grant_ambush:bool) ->u32 {
+    let obj=pct_put_fresh(mut g,s,id)
+    let i=locate(g,obj)
+    if grant_ambush { keyword(mut g.players[s].board[i],16) }
+    obj
+}
+
+test "ambush_ability_damage::turn_end_ability_damage_removes_ambush_of_its_source_only" {
+    let g=pct_ambush_game(31)
+    let beta=pct_ambush_put(mut g,0,PCT_BETA,true)
+    let ninja=pct_ambush_put(mut g,0,PCT_NINJA,false)
+    drive(mut g)
+    assert (pct_unit_at(g,beta).kw&16)!=0
+    assert (pct_unit_at(g,ninja).kw&16)!=0
+    let before=g.players[1].hp
+    assert g.step(0)
+    pct_settle_prefer(mut g,0)
+    assert g.players[1].hp==before-3
+    assert (pct_unit_at(g,beta).kw&16)==0
+    assert (pct_unit_at(g,ninja).kw&16)!=0
+}
+
+test "ambush_ability_damage::evolve_ability_damage_removes_ambush_but_taking_damage_does_not" {
+    let g=pct_ambush_game(37)
+    let apollo=pct_ambush_put(mut g,0,PCT_APOLLO,true)
+    let own_ninja=pct_ambush_put(mut g,0,PCT_NINJA,false)
+    let enemy_ninja=pct_ambush_put(mut g,1,PCT_NINJA,false)
+    g.players[0].turns=10
+    g.players[0].ep=2
+    drive(mut g)
+    assert (pct_unit_at(g,apollo).kw&16)!=0
+    assert g.step(pct_evolve_action(g,apollo,false))
+    pct_settle_prefer(mut g,0)
+    assert (pct_unit_at(g,apollo).evolved!=0)
+    assert pct_unit_at(g,enemy_ninja).hp==4
+    assert (pct_unit_at(g,apollo).kw&16)==0
+    assert (pct_unit_at(g,enemy_ninja).kw&16)!=0
+    assert (pct_unit_at(g,own_ninja).kw&16)!=0
+}
+
+test "ambush_ability_damage::enhanced_waltz_keeps_ambush_gained_after_its_fanfare_damage" {
+    let g=pct_ambush_game(41)
+    let enemy=pct_ambush_put(mut g,1,PCT_GOLIATH,false)
+    let hi=give(mut g,0,PCT_WALTZ)
+    g.players[0].maximum=6
+    g.players[0].mana=6
+    drive(mut g)
+    assert g.step(79+3*hi)
+    pct_settle_prefer(mut g,enemy)
+    assert !pct_has_obj(g,1,enemy)
+    let wi=unit_slot(g.players[0],PCT_WALTZ)
+    assert wi<5
+    assert g.players[0].board[wi].attack==4
+    assert (g.players[0].board[wi].kw&16)!=0
+}
+
+test "ambush_ability_damage::emblem_damage_triggered_by_summoning_an_ambush_follower_keeps_ambush" {
+    let g=pct_ambush_game(43)
+    port_crest(mut g,0,10724110)
+    drive(mut g)
+    let hi=give(mut g,0,PCT_NINJA)
+    g.players[0].maximum=5
+    g.players[0].mana=5
+    drive(mut g)
+    let before=g.players[1].hp
+    assert g.step(1+hi)
+    pct_settle_prefer(mut g,0)
+    assert g.players[1].hp==before-1
+    let ni=unit_slot(g.players[0],PCT_NINJA)
+    assert ni<5 && (g.players[0].board[ni].kw&16)!=0
+}
+
+// =========================================================================
+// 3. attack_continuations (3 tests)
+// =========================================================================
+
+test "attack_continuations::sisters_grant_a_second_attack_when_rose_destroys_a_wounded_defender_on_declaration" {
+    for hp in 1..3 {
+        let g=scenario(71,5)
+        g.turn=17
+        g.players[0].class_id=6
+        g.players[0].turns=9
+        g.players[0].maximum=9
+        g.players[0].mana=5
+        g.players[0].sep=1
+        g.players[1].class_id=2
+        g.players[1].hp=15
+        give(mut g,0,10802310)
+        give(mut g,1,10223110)
+        port_crest(mut g,0,10864110)
+        drive(mut g)
+        place(mut g,1,PCT_FILLER)
+        place(mut g,1,PCT_FILLER)
+        g.players[1].board[0].hp=hp
+        g.players[1].board[0].max_hp=2
+        g.players[1].board[0].raw_max=2
+        assert g.step(1)
+        assert g.players[0].hand[0]>>32==10223110
+        assert g.step(1)
+        assert g.step(106)
+        assert g.step(11)
+        assert g.players[1].count==1
+        assert g.players[0].board[0].remaining==1
+        assert g.mask().contains(11) && !g.mask().contains(10)
+        assert g.step(11)
+        assert g.players[0].board[0].remaining==0
+    }
+}
+
+test "attack_continuations::lu_woh_only_reduces_storm_attack_when_medusa_really_attacks_a_leader" {
+    let g=scenario(73,10)
+    g.turn=19
+    g.players[0].class_id=5
+    g.players[0].turns=10
+    g.players[0].maximum=10
+    g.players[0].mana=10
+    g.players[0].sep=1
+    g.players[1].class_id=7
+    g.players[1].hp=20
+    give(mut g,0,10154120)
+    give(mut g,0,10253110)
+    port_crest(mut g,1,10474110)
+    drive(mut g)
+    place(mut g,1,PCT_FILLER)
+    assert g.step(1)
+    assert g.step(1)
+    pct_settle_prefer(mut g,0)
+    assert g.step(107)
+    pct_settle_prefer(mut g,0)
+    assert g.mask().contains(10)
+    let before=g.players[0].board[0].attack
+    assert g.step(11)
+    assert g.players[1].count==0
+    assert g.players[0].board[0].attack==before
+    assert g.players[1].hp==20
+    assert g.step(10)
+    let reduced=if before>3 { before-3 } else { 0 }
+    assert g.players[0].board[0].attack==reduced
+    assert g.players[1].hp==20-reduced
+}
+
+test "attack_continuations::ambush_is_lost_even_when_medusa_destroys_the_target_before_combat" {
+    let g=scenario(75,9)
+    g.turn=17
+    g.players[0].class_id=7
+    g.players[0].turns=9
+    g.players[0].maximum=9
+    g.players[0].mana=9
+    g.players[0].sep=1
+    g.players[1].class_id=5
+    give(mut g,0,10802310)
+    give(mut g,1,10154120)
+    place(mut g,0,10871120)
+    place(mut g,1,PCT_FILLER)
+    assert g.step(1)
+    assert g.players[0].hand[0]>>32==10154120
+    assert g.step(1)
+    assert g.step(106)
+    pct_settle_prefer(mut g,0)
+    assert (g.players[0].board[1].kw&16)!=0
+    assert g.step(17)
+    assert g.players[1].count==0
+    assert g.players[0].board[1].remaining==2
+    assert (g.players[0].board[1].kw&16)==0
+}
+
+// =========================================================================
+// 4. drain_rules (4 missing tests)
+// =========================================================================
+
+priv fn pct_drain_game() ->Battle {
+    let cards:[u64;80]=[definition(PCT_GOBLIN).packed;80]
+    let g=port_opened(cards,11,0,0,0)
+    g.players[0].hp=10
+    g.players[1].hp=10
+    g
+}
+
+priv fn pct_drain_put(mut g:Battle,s:u64,id:u64,atk:u64,hp:u64) ->u32 {
+    let obj=pct_put_veteran(mut g,s,id)
+    let i=locate(g,obj)
+    if atk!=0 || hp!=0 {
+        g.players[s].board[i].attack=atk
+        g.players[s].board[i].raw_attack=atk.to_i32()
+        g.players[s].board[i].hp=hp
+        g.players[s].board[i].max_hp=hp
+        g.players[s].board[i].raw_max=hp.to_i32()
+    }
+    obj
+}
+
+test "drain_rules::drain_overkill_heals_full_combat_damage" {
+    let g=pct_drain_game()
+    let bat=pct_drain_put(mut g,0,PCT_BAT,5,6)
+    let knight=pct_drain_put(mut g,1,PCT_KNIGHT,0,0)
+    pct_attack(mut g,bat,knight)
+    assert !pct_has_obj(g,1,knight)
+    assert g.players[0].hp==15
+}
+
+test "drain_rules::drain_into_barrier_heals_nothing" {
+    let g=pct_drain_game()
+    let bat=pct_drain_put(mut g,0,PCT_BAT,5,6)
+    let goblin=pct_drain_put(mut g,1,PCT_GOBLIN,0,0)
+    let gi=locate(g,goblin)
+    keyword(mut g.players[1].board[gi],64)
+    pct_attack(mut g,bat,goblin)
+    assert g.players[0].hp==10
+}
+
+test "drain_rules::defender_counter_damage_does_not_drain" {
+    let g=pct_drain_game()
+    let fize=pct_drain_put(mut g,0,PCT_FIZE,0,0)
+    let bat=pct_drain_put(mut g,1,PCT_BAT,1,6)
+    pct_attack(mut g,fize,bat)
+    assert pct_unit_at(g,fize).hp==3
+    assert g.players[1].hp==10
+}
+
+test "drain_rules::drain_leader_attack_heals_damage_dealt" {
+    let g=pct_drain_game()
+    let bat=pct_drain_put(mut g,0,PCT_BAT,3,1)
+    pct_attack(mut g,bat,0)
+    assert g.players[1].hp==7
+    assert g.players[0].hp==13
+}
+
+// =========================================================================
+// 5. evolve_keyword_loss (5 tests)
+// =========================================================================
+
+priv fn pct_evo_setup() ->(Battle,u32) {
+    let cards:[u64;80]=[definition(PCT_MAMMOTH).packed;80]
+    let g=port_opened(cards,9,0,0,0)
+    g.players[0].turns=10
+    g.players[0].ep=2
+    g.players[0].sep=2
+    let enemy=pct_put_fresh(mut g,1,PCT_MAMMOTH)
+    let ei=locate(g,enemy)
+    g.players[1].board[ei].attack=0
+    g.players[1].board[ei].raw_attack=0
+    g.players[1].board[ei].hp=1
+    g.players[1].board[ei].max_hp=1
+    g.players[1].board[ei].raw_max=1
+    (g,enemy)
+}
+
+priv fn pct_evo_attacks(g:Battle,uid:u32,enemy:u32) ->(bool,bool) {
+    let mask=g.mask()
+    (mask.contains(pct_attack_action(g,uid,enemy)),mask.contains(pct_attack_action(g,uid,0)))
+}
+
+priv fn pct_rm_kw(mut g:Battle,obj:u32,kw:u16,duration:u8) {
+    let f=Frame {seat:0,source:obj}
+    execute_effect(mut g,f,Instruction {kind:OP_REMOVE_KEYWORD,target:T_SELF,keyword:kw,duration},obj)
+}
+
+test "evolve_keyword_loss::ilanthrae_evolved_on_entry_turn_keeps_follower_attack_after_losing_ward" {
+    let pair=pct_evo_setup()
+    let g=pair.0
+    let enemy=pair.1
+    let uid=pct_put_fresh(mut g,0,PCT_ILANTHRAE)
+    assert pct_evo_attacks(g,uid,enemy)==(false,false)
+    assert g.step(pct_evolve_action(g,uid,false))
+    assert g.request.count==0
+    let u=pct_unit_at(g,uid)
+    assert (u.evolved!=0) && (u.kw&4)==0
+    assert pct_evo_attacks(g,uid,enemy)==(true,false)
+    pct_attack(mut g,uid,enemy)
+    assert pct_unit_at(g,uid).remaining==0
+}
+
+test "evolve_keyword_loss::ilanthrae_super_evolved_on_entry_turn_keeps_follower_attack_after_losing_ward" {
+    let pair=pct_evo_setup()
+    let g=pair.0
+    let enemy=pair.1
+    let uid=pct_put_fresh(mut g,0,PCT_ILANTHRAE)
+    assert g.step(pct_evolve_action(g,uid,true))
+    assert g.request.count==0
+    let u=pct_unit_at(g,uid)
+    assert (u.super!=0) && (u.kw&4)==0
+    assert pct_evo_attacks(g,uid,enemy)==(true,false)
+}
+
+test "evolve_keyword_loss::evolved_entry_turn_follower_survives_removal_expiry_and_ability_loss" {
+    let pair=pct_evo_setup()
+    let g=pair.0
+    let enemy=pair.1
+    let uid=pct_put_fresh(mut g,0,PCT_GOLIATH)
+    assert g.step(pct_evolve_action(g,uid,false))
+    assert pct_evo_attacks(g,uid,enemy)==(true,false)
+    pct_rm_kw(mut g,uid,4,DUR_UNTIL_END_OF_TURN)
+    assert pct_evo_attacks(g,uid,enemy)==(true,false)
+    expire_turn(mut g,0)
+    assert pct_evo_attacks(g,uid,enemy)==(true,false)
+    execute_effect(mut g,Frame {seat:0,source:uid},Instruction {kind:OP_ADD_KEYWORD,target:T_SELF,keyword:64,duration:DUR_UNTIL_END_OF_TURN},uid)
+    expire_turn(mut g,0)
+    assert pct_evo_attacks(g,uid,enemy)==(true,false)
+    silence(mut g,0,locate(g,uid))
+    assert pct_evo_attacks(g,uid,enemy)==(true,false)
+}
+
+test "evolve_keyword_loss::evolved_storm_follower_losing_storm_falls_back_to_follower_attack" {
+    let pair=pct_evo_setup()
+    let g=pair.0
+    let enemy=pair.1
+    let uid=pct_put_fresh(mut g,0,PCT_CENTAUR)
+    assert g.step(pct_evolve_action(g,uid,false))
+    assert pct_evo_attacks(g,uid,enemy)==(true,true)
+    pct_rm_kw(mut g,uid,1,0)
+    assert pct_evo_attacks(g,uid,enemy)==(true,false)
+}
+
+test "evolve_keyword_loss::no_over_grant_for_older_unevolved_exhausted_or_restricted_followers" {
+    let p1=pct_evo_setup()
+    let g1=p1.0
+    let e1=p1.1
+    let old=pct_put_veteran(mut g1,0,PCT_GOLIATH)
+    assert g1.step(pct_evolve_action(g1,old,false))
+    pct_rm_kw(mut g1,old,4,0)
+    assert pct_evo_attacks(g1,old,e1)==(true,true)
+
+    let p2=pct_evo_setup()
+    let g2=p2.0
+    let e2=p2.1
+    let fresh=pct_put_fresh(mut g2,0,PCT_GOLIATH)
+    pct_rm_kw(mut g2,fresh,4,0)
+    assert pct_evo_attacks(g2,fresh,e2)==(false,false)
+
+    let p3=pct_evo_setup()
+    let g3=p3.0
+    let e3=p3.1
+    let spent=pct_put_fresh(mut g3,0,PCT_GOLIATH)
+    assert g3.step(pct_evolve_action(g3,spent,false))
+    pct_attack(mut g3,spent,e3)
+    pct_rm_kw(mut g3,spent,4,0)
+    assert (pct_unit_at(g3,spent).ready==0) && pct_unit_at(g3,spent).remaining==0
+
+    let p4=pct_evo_setup()
+    let g4=p4.0
+    let e4=p4.1
+    let banned=pct_put_fresh(mut g4,0,PCT_GOLIATH)
+    assert g4.step(pct_evolve_action(g4,banned,false))
+    execute_effect(mut g4,Frame {seat:0,source:banned},Instruction {kind:OP_ADD_ATTACK_RESTRICTION,target:T_SELF,duration:0},banned)
+    pct_rm_kw(mut g4,banned,4,0)
+    assert pct_evo_attacks(g4,banned,e4)==(false,false)
+}
+
+// =========================================================================
+// 6. rush_grant_keeps_leader_attack (2 missing tests)
+// =========================================================================
+
+priv fn pct_activate_guild_on(mut g:Battle,target:u32) {
+    let aid=place(mut g,0,PCT_GUILD)
+    let ai=locate(g,aid)
+    assert ai<5
+    assert g.step(40+ai)
+    pct_settle_prefer(mut g,target)
+    assert (pct_unit_at(g,target).kw&2)!=0
+}
+
+test "rush_grant_keeps_leader_attack::granting_rush_to_old_follower_keeps_leader_attack" {
+    let cards:[u64;80]=[definition(PCT_MAMMOTH).packed;80]
+    let g=port_opened(cards,11,0,0,0)
+    let uid=pct_put_veteran(mut g,0,PCT_MAMMOTH)
+    assert g.mask().contains(pct_attack_action(g,uid,0))
+    pct_activate_guild_on(mut g,uid)
+    let u=pct_unit_at(g,uid)
+    assert (u.rush==0) && (u.ready!=0)
+    assert g.mask().contains(pct_attack_action(g,uid,0))
+}
+
+test "rush_grant_keeps_leader_attack::granting_rush_to_follower_that_entered_this_turn_is_followers_only" {
+    let cards:[u64;80]=[definition(PCT_MAMMOTH).packed;80]
+    let g=port_opened(cards,11,0,0,0)
+    let uid=pct_put_fresh(mut g,0,PCT_MAMMOTH)
+    assert (pct_unit_at(g,uid).ready==0)
+    pct_activate_guild_on(mut g,uid)
+    let u=pct_unit_at(g,uid)
+    assert (u.ready!=0) && (u.rush!=0)
+    assert !g.mask().contains(pct_attack_action(g,uid,0))
+}
+
+// =========================================================================
+// 7. transform_attack_state (6 tests)
+// =========================================================================
+
+priv fn pct_transform_game(cls:u64) ->Battle {
+    let cards:[u64;80]=[definition(PCT_MAMMOTH).packed;80]
+    let g=port_opened(cards,31,0,cls,0)
+    g.players[0].maximum=10
+    g.players[0].mana=10
+    g
+}
+
+priv fn pct_transform_from_deck(mut g:Battle,replacement:u64) {
+    let word=definition(replacement).packed
+    g.players[0].left=5
+    for i in 0..5 { deck_set(mut g,0,i,word) }
+    build_bag(mut g,0)
+    let hi=give(mut g,0,10533310)
+    assert g.step(1+hi)
+}
+
+priv fn pct_find_entity(g:Battle,s:u64,entity:u32) ->u64 {
+    for i in 0..g.players[s].count {
+        if g.players[s].board[i].entity==entity { return i }
+    }
+    5
+}
+
+test "transform_attack_state::transformed_veteran_into_vanilla_has_summoning_sickness" {
+    let g=pct_transform_game(5)
+    let vet=pct_put_veteran(mut g,0,PCT_MAMMOTH)
+    let eid=pct_unit_at(g,vet).entity
+    assert g.mask().contains(pct_attack_action(g,vet,0))
+    let hi=give(mut g,0,PCT_LOOTER)
+    assert g.step(1+hi)
+    pct_settle_prefer(mut g,vet)
+    let vi=pct_find_entity(g,0,eid)
+    assert vi<5
+    let u=g.players[0].board[vi]
+    assert u.id==PCT_SKELETON && u.entered!=0 && (u.ready==0)
+    let mask=g.mask()
+    for s in 0..6 { assert !mask.contains(10+6*vi+s) }
+}
+
+test "transform_attack_state::transformed_veteran_into_rush_cannot_attack_leader" {
+    let g=pct_transform_game(7)
+    let vet=pct_put_veteran(mut g,0,PCT_MAMMOTH)
+    let eid=pct_unit_at(g,vet).entity
+    let enemy=pct_put_veteran(mut g,1,PCT_MAMMOTH)
+    let hi=give(mut g,0,PCT_FLOWER)
+    assert g.step(1+hi)
+    pct_settle_prefer(mut g,vet)
+    let vi=pct_find_entity(g,0,eid)
+    assert vi<5
+    let new_vet=at_board(g,0,vi)
+    let u=g.players[0].board[vi]
+    assert u.id==PCT_IMP && (u.ready!=0) && (u.rush!=0)
+    let mask=g.mask()
+    assert !mask.contains(pct_attack_action(g,new_vet,0))
+    assert mask.contains(pct_attack_action(g,new_vet,enemy))
+}
+
+test "transform_attack_state::follower_that_attacked_can_attack_again_after_transform_into_storm" {
+    let g=pct_transform_game(3)
+    let vet=pct_put_veteran(mut g,0,PCT_MAMMOTH)
+    let eid=pct_unit_at(g,vet).entity
+    let hp=g.players[1].hp
+    pct_attack(mut g,vet,0)
+    assert g.players[1].hp==hp-10
+    assert pct_unit_at(g,vet).remaining==0
+    let aro=pct_put_fresh(mut g,0,PCT_ARO)
+    g.players[0].turns=10
+    g.players[0].ep=2
+    g.players[0].evolved=0
+    let evo=pct_evolve_action(g,aro,false)
+    assert g.mask().contains(evo)
+    assert g.step(evo)
+    pct_settle_prefer(mut g,vet)
+    let vi=pct_find_entity(g,0,eid)
+    assert vi<5
+    let new_vet=at_board(g,0,vi)
+    let u=g.players[0].board[vi]
+    assert u.id==PCT_FALCON && u.remaining==1 && (u.ready!=0) && (u.rush==0)
+    assert g.mask().contains(pct_attack_action(g,new_vet,0))
+    pct_attack(mut g,new_vet,0)
+    assert g.players[1].hp==hp-14
+}
+
+test "transform_attack_state::transformed_followers_cannot_bypass_printed_attack_prohibitions" {
+    let ids:[u64;3]=[10464110,10523110,11064120]
+    for id in ids {
+        let g=pct_transform_game(3)
+        let vet=pct_put_veteran(mut g,0,PCT_MAMMOTH)
+        let eid=pct_unit_at(g,vet).entity
+        pct_put_veteran(mut g,1,PCT_MAMMOTH)
+        pct_transform_from_deck(mut g,id)
+        let vi=pct_find_entity(g,0,eid)
+        assert vi<5 && g.players[0].board[vi].id==id
+        assert g.step(0) && g.step(0)
+        let vi2=pct_find_entity(g,0,eid)
+        assert vi2<5
+        let mask=g.mask()
+        for s in 0..6 { assert !mask.contains(10+6*vi2+s) }
+        silence(mut g,0,vi2)
+        assert g.mask().contains(10+6*vi2)
+    }
+}
+
+test "transform_attack_state::transformed_units_leave_lymagas_turn_end_ability_behind" {
+    let g=pct_transform_game(1)
+    let lymaga=pct_put_veteran(mut g,0,10214120)
+    let a=pct_put_veteran(mut g,1,PCT_MAMMOTH)
+    let b=pct_put_veteran(mut g,1,PCT_MAMMOTH)
+    let aid=pct_unit_at(g,a).entity
+    let bid=pct_unit_at(g,b).entity
+    g.players[0].turns=8
+    g.players[0].sep=1
+    let evo=pct_evolve_action(g,lymaga,true)
+    assert g.mask().contains(evo) && g.step(evo)
+    pct_settle_prefer(mut g,a)
+    pct_settle_prefer(mut g,b)
+    assert g.request.count==0
+    assert g.players[1].perm[locate(g,a)].turn_end!=0
+    assert g.players[1].perm[locate(g,b)].turn_end!=0
+    let hi=give(mut g,0,PCT_FLOWER)
+    assert g.step(1+hi)
+    pct_settle_prefer(mut g,a)
+    let ai=pct_find_entity(g,1,aid)
+    let bi=pct_find_entity(g,1,bid)
+    assert ai<5 && bi<5 && g.players[1].board[ai].id==PCT_IMP
+    assert g.step(0)
+    assert g.players[1].hp==19
+    assert g.players[1].board[pct_find_entity(g,1,aid)].hp==3 && g.players[1].board[pct_find_entity(g,1,bid)].hp==8
+    assert g.step(0)
+    assert g.players[1].hp==18
+    assert g.players[1].board[pct_find_entity(g,1,aid)].hp==3 && g.players[1].board[pct_find_entity(g,1,bid)].hp==6
+}
+
+test "transform_attack_state::same_name_transform_enters_with_an_unused_spell_listener" {
+    for used in 0..2 {
+        let g=pct_transform_game(2)
+        let id=pct_put_veteran(mut g,0,11021120)
+        let eid=pct_unit_at(g,id).entity
+        if used==1 {
+            let hi=give(mut g,0,10031310)
+            assert g.step(1+hi)
+        }
+        let hp:u64=if used==1 { 18 } else { 20 }
+        assert g.players[1].hp==hp
+        pct_transform_from_deck(mut g,11021120)
+        assert g.players[1].hp==hp
+        let vi=pct_find_entity(g,0,eid)
+        assert vi<5 && (g.players[0].perm[vi].transformed!=0)
+        let hi=give(mut g,0,10031310)
+        assert g.step(1+hi)
+        assert g.players[1].hp==hp-2
+    }
+}
+
+// =========================================================================
+// 8. prior_attack (1 test)
+// =========================================================================
+
+priv fn pct_past_turn(base:Battle,pi:u64,hit:bool) ->Battle {
+    let g=base.clone()
+    if hit { assert g.step(10) }
+    assert g.step(0)
+    let hi=hand_card(g.players[g.active()],10002110)
+    assert hi<9 && g.step(1+hi)
+    assert g.step(40)
+    assert g.players[1-pi].hp==20
+    assert g.step(0)
+    assert decide(g)==pi
+    assert g.players[pi].previous_face==bit_if(hit,1)
+    g
+}
+
+priv fn pct_demo_bandit(mut g:Battle,pi:u64,id:u64,hit:bool) {
+    let hi=hand_card(g.players[g.active()],id)
+    assert hi<9 && g.step(1+hi)
+    let second:u64=16
+    if id==10941110 || id==10944110 {
+        assert g.mask().contains(second)==hit
+    } else if id==10942110 {
+        assert g.step(second)
+        assert g.players[1-pi].hp==if hit { 18 } else { 19 }
+    } else if id==10943110 {
+        assert (g.players[1-pi].count==0)==hit
+    } else if id==10943310 {
+        if hit { assert g.players[1-pi].count==0 }
+        else { assert g.players[1-pi].board[0].hp==2 }
+    } else { assert false }
+}
+
+test "prior_attack::healed_attack_from_a_legal_opening_matters_for_all_five_dragon_cards" {
+    let bandits:[u64;5]=[10941110,10942110,10943110,10943310,10944110]
+    let list:[u64;13]=[10941110,10942110,10943110,10943310,10944110,10001110,10002110,
+        10001120,10001130,10001210,10002120,10002210,10502110]
+    let ids:[u64;80]=[0;80]
+    for side in 0..2 {
+        let k:u64=side*40
+        for j in 0..13 {
+            for _ in 0..3 {
+                ids[k]=list[j]
+                k+=1
+            }
+        }
+        ids[k]=10504110
+    }
+    let table=SeedTable.new()
+    let found:[bool;2]=[false,false]
+    let seeds:[u64;2]=[50,951]
+    for seed in seeds {
+        let .Some(g)=Battle.new(table,ids,seed,0,0) else {
+            assert false
+            return
+        }
+        g.players[0].class_id=4
+        g.players[1].class_id=4
+        build_bag(mut g,0)
+        build_bag(mut g,1)
+        while g.turn<3 { assert g.step(0) }
+        let pi=decide(g)
+        let fi=hand_card(g.players[pi],10001110)
+        assert fi<9 && g.step(1+fi)
+        while g.turn<11 { assert g.step(0) }
+        let a=pct_past_turn(g,pi,false)
+        let b=pct_past_turn(g,pi,true)
+        found[pi]=true
+        assert a.mask().lo==b.mask().lo && a.mask().hi==b.mask().hi
+        assert public_key(a,pi)!=public_key(b,pi)
+        for id in bandits {
+            let ac=a.clone()
+            let bc=b.clone()
+            pct_demo_bandit(mut ac,pi,id,false)
+            pct_demo_bandit(mut bc,pi,id,true)
+        }
+        let x=port_legacy(a,pi)
+        let y=port_observation(a,pi)
+        let u=port_legacy(b,pi)
+        let v=port_observation(b,pi)
+        assert (x[1023]^u[1023])==0x80
+        assert (y[31]^v[31])==0x80
+        x[1023]=x[1023]|0x80
+        y[31]=y[31]|0x80
+        for i in 0..1024 { assert x[i]==u[i] }
+        for i in 0..1792 { assert y[i]==v[i] }
+        let no3=port_legacy(a,1-pi)
+        let no4=port_observation(a,1-pi)
+        let yes3=port_legacy(b,1-pi)
+        let yes4=port_observation(b,1-pi)
+        assert (no3[1023]^yes3[1023])==0x40
+        assert (no4[31]^yes4[31])==0x40
+    }
+    assert found[0] && found[1]
+}

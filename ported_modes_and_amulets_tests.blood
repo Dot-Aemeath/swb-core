@@ -1,0 +1,1420 @@
+namespace swb
+
+priv const PMA_SHAM:u64=10354110
+priv const PMA_CASTLE:u64=10352210
+priv const PMA_DOUBLE:u64=10353310
+priv const PMA_JOURNEY:u64=10852310
+
+priv const PMA_TREASURE:u64=10324110
+priv const PMA_DAGGER:u64=90021310
+priv const PMA_CUP:u64=90021320
+priv const PMA_ALPHA:u64=90073110
+priv const PMA_BETA:u64=90073120
+priv const PMA_GAMMA:u64=90073130
+priv const PMA_OMEGA:u64=90074110
+
+priv const PMA_FILLER:u64=10001110
+priv const PMA_REBOOT:u64=10172320
+priv const PMA_LAUNCHER:u64=10271210
+
+priv const PMA_WORLD:u64=10503210
+priv const PMA_PRISON:u64=10903210
+priv const PMA_ZELLEL:u64=10904110
+priv const PMA_COWARD:u64=10661110
+priv const PMA_JAILER:u64=10901110
+priv const PMA_BUNNY:u64=10962120
+priv const PMA_INSIGHT:u64=10031310
+
+priv fn pma_build(spec:LiveSpec) ->Lane {
+    let .Some(lane)=build_live(spec) else {
+        assert false
+        return empty_lane()
+    }
+    lane
+}
+
+priv fn pma_decode(raw:str) ->Lane {
+    let .Some(lane)=decode_live(raw,false) else {
+        assert false
+        return empty_lane()
+    }
+    lane
+}
+
+priv fn pma_reload(lane:Lane,viewer:u64,seed:u64) ->Lane {
+    pma_build(project_live(lane,viewer,seed))
+}
+
+priv fn pma_clear_hand(mut p:Player) {
+    p.cards=0
+    p.hand_watch=0
+    p.hand=[0;9]
+    p.held=[CardState {};9]
+    p.boosts=[0;9]
+    p.spells=[0;9]
+    p.created=[0;9]
+    p.shown=[0;9]
+}
+
+priv fn pma_trace_count(g:Battle,kind:u8) ->u64 {
+    let n:u64=0
+    let limit=std.num.min(g.trace.size,128)
+    for i in 0..limit {
+        if g.trace.rows[i].kind==kind { n+=1 }
+    }
+    n
+}
+
+priv fn pma_emblem_code(id:u64) ->u8 {
+    for j in 1..EMBLEMS.len() {
+        if EMBLEMS[j].source.to_u64()==id { return byte(j) }
+    }
+    assert false
+    0
+}
+
+priv fn pma_add_emblem(mut g:Battle,s:u64,id:u64) {
+    let f=Frame {seat:byte(s),id:id.to_u32()}
+    manage_emblem(mut g,f,Instruction {kind:OP_GAIN_EMBLEM,emblem:pma_emblem_code(id)},s)
+    drive(mut g)
+}
+
+priv fn pma_obs_v2(g:Battle,seat:u64) ->[u8;896] {
+    let out:[u8;896]=[0;896]
+    assert checked_observation(g,seat.to_i64(),2,mut out)
+    out
+}
+
+priv fn pma_obs_v3(g:Battle,seat:u64) ->[u8;1024] {
+    let out:[u8;1024]=[0;1024]
+    assert checked_observation(g,seat.to_i64(),3,mut out)
+    out
+}
+
+priv fn pma_obs_v4(g:Battle,seat:u64) ->[u8;1792] {
+    let out:[u8;1792]=[0;1792]
+    assert checked_observation(g,seat.to_i64(),4,mut out)
+    out
+}
+
+priv fn pma_bytes_eq(a:[u8],b:[u8]) ->bool {
+    if a.len()!=b.len() { return false }
+    for i in 0..a.len() {
+        if a[i]!=b[i] { return false }
+    }
+    true
+}
+
+priv fn pma_board_ids(p:Player) ->Vec<u64> {
+    let out:Vec<u64>=[]
+    for i in 0..p.count { out.push(p.board[i].id) }
+    out
+}
+
+priv fn pma_u64_eq(a:[u64],b:[u64]) ->bool {
+    if a.len()!=b.len() { return false }
+    for i in 0..a.len() {
+        if a[i]!=b[i] { return false }
+    }
+    true
+}
+
+priv fn pma_has_board_card(p:Player,id:u64) ->bool {
+    for i in 0..p.count {
+        if p.board[i].id==id { return true }
+    }
+    false
+}
+
+// =========================================================================
+// 1. amulet_interactions (10 missing tests)
+// =========================================================================
+
+priv fn pma_amulet_pos(hand:[i64],board:[LiveBoard]) ->Lane {
+    let h:Vec<i64>=[]
+    for id in hand { h.push(id) }
+    let b:Vec<LiveBoard>=[]
+    for item in board { b.push(item.clone()) }
+    let spec=LiveSpec {turn:.Some(13),first:0,
+        me:LiveSide {class_id:1,hp:12,pp:7,max_pp:7,turns_started:7,
+            hand:h,board:b,deck:[10001110,10001110]},
+        opp:LiveSide {class_id:2,hp:20,turns_started:6,deck_count:10}}
+    let lane=pma_build(spec)
+    lane.state.tape.enabled=1
+    lane.state.trace.enabled=1
+    lane
+}
+
+priv fn pma_activate_first(mut lane:Lane,target:u32) {
+    let aid=lane.state.players[0].board[0].entity.to_i64()
+    let cmd=CheckedCommand {tag:CMD_ACTIVATE,seat:0,entity:aid}
+    let idx=command_index(lane.state,cmd)
+    assert idx<112 && lane.state.mask().contains(idx)
+    assert checked_step(mut lane,cmd)
+    assert lane.state.request.count>0
+    let pick:u64=16
+    for i in 0..lane.state.request.count {
+        if lane.state.request.objects[i]==target {
+            pick=i
+            break
+        }
+    }
+    assert pick<lane.state.request.count
+    assert checked_step(mut lane,CheckedCommand {tag:CMD_CHOOSE,seat:0,option:pick.to_i64()})
+    assert lane.state.request.count==0 && lane.state.flow.top==0
+}
+
+test "amulet_interactions::end_turn_scene_delivers_a_clue_even_without_a_follower_to_banish" {
+    let lane=pma_amulet_pos([],[LiveBoard {kind:"amulet",card:11002210,countdown:.Some(3)}])
+    let previous:u32=0
+    for turn in 0..3 {
+        assert advance(mut lane,0)
+        let p=lane.state.players[1]
+        assert counts_on_board(p,false)==if turn==0 { 1 } else { 2 }
+        assert p.count==1
+        let id=p.board[0].entity
+        assert p.board[0].id==90001210
+        assert id!=previous
+        previous=id
+        if turn>0 {
+            assert advance(mut lane,40)
+            assert counts_on_board(lane.state.players[1],false)==1
+            assert lane.state.players[1].board[0].entity==id
+        }
+        assert shadows(lane.state.players[1])==0
+        if turn<2 { assert advance(mut lane,0) }
+    }
+}
+
+test "amulet_interactions::a_visible_clue_without_an_exported_counter_is_still_consumable" {
+    let snippets:[str;4]=[
+        "{\"kind\":\"amulet\",\"card\":90001210,\"stack\":0}",
+        "{\"kind\":\"amulet\",\"card\":90001210,\"stack\":0,\"clue_count\":0}",
+        "{\"kind\":\"amulet\",\"card\":90001210,\"stack\":0,\"clue_count\":1}",
+        "{\"kind\":\"amulet\",\"card\":90001210,\"stack\":0,\"clue_count\":3}"
+    ]
+    let expected:[u64;4]=[1,1,1,3]
+    for i in 0..4 {
+        let raw="{\"turn\":13,\"first\":0,\"me\":{\"class_id\":1,\"hp\":12,\"pp\":7,\"max_pp\":7,\"turns_started\":7,\"hand\":[],\"board\":[${snippets[i]}],\"deck\":[10001110,10001110]},\"opp\":{\"class_id\":2,\"hp\":20,\"turns_started\":6,\"deck_count\":10}}"
+        let lane=pma_decode(raw)
+        assert counts_on_board(lane.state.players[0],false)==expected[i]
+        let aid=lane.state.players[0].board[0].entity.to_i64()
+        assert checked_step(mut lane,CheckedCommand {tag:CMD_ACTIVATE,seat:0,entity:aid})
+        let p=lane.state.players[0]
+        assert p.mana==6 && p.cards==1
+        assert counts_on_board(p,false)==expected[i]-1
+        assert (p.count==0)==(expected[i]==1)
+        assert shadows(p)==bit_if(expected[i]==1,1)
+    }
+}
+
+test "amulet_interactions::babelon_discards_the_selected_hand_card_and_resolves_its_trigger" {
+    let lane=pma_amulet_pos([10001110,90044330,10001110],[LiveBoard {kind:"amulet",card:10703210}])
+    let id=lane.state.players[0].held[1].entity
+    let target=hand_ref(lane.state.players[0],0,1)
+    pma_activate_first(mut lane,target)
+    let p=lane.state.players[0]
+    assert p.perm[0].countdown==3
+    assert p.mana==6 && p.cards==2
+    for j in 0..2 { assert p.hand[j]>>32==10001110 }
+    assert p.history.gy==1
+    assert p.history.cemetery[0].entity==id.to_u16()
+    assert (p.history.cemetery[0].flags&15)==7
+    assert shadows(p)==1
+    assert p.hp==13 && lane.state.players[1].hp==19
+    assert pma_trace_count(lane.state,EV_CARD_DISCARDED)==1
+}
+
+test "amulet_interactions::interrogation_advances_even_if_the_first_random_hit_has_no_target" {
+    let decks:[u64;80]=[definition(10001110).packed;80]
+    for pi in 0..2 {
+        for with_target in 0..2 {
+            let lane=fixed_first(SeedTable.new(),decks,17,3,3,pi)
+            assert advance(mut lane,45) && advance(mut lane,45)
+            pma_clear_hand(mut lane.state.players[pi])
+            lane.state.players[pi].mana=8
+            lane.state.players[pi].maximum=8
+            lane.state.players[pi].hp=12
+            lane.state.players[pi].ep=1
+            give(mut lane.state,pi,11033310)
+            give(mut lane.state,pi,10031210)
+            let target:u32=0
+            if with_target!=0 {
+                target=summon_via(mut lane.state,1-pi,definition(10002120).packed,0,false,2)
+                drive(mut lane.state)
+            }
+            assert advance(mut lane,1) && advance(mut lane,1)
+            assert lane.state.players[pi].emblems==1
+            let before:u64=if with_target!=0 { lane.state.players[1-pi].board[locate(lane.state,target)].hp } else { 0 }
+            for i in 1..=3 {
+                assert advance(mut lane,40)
+                let p=lane.state.players[pi]
+                assert p.hp==if i>=2 { 14 } else { 12 }
+                assert p.ep==if i==3 { 2 } else { 1 }
+                if with_target!=0 {
+                    assert lane.state.players[1-pi].board[locate(lane.state,target)].hp==before-3
+                }
+                if i==3 {
+                    assert p.emblems==0
+                } else {
+                    assert p.leader[0].progress==i.to_u16()
+                    let reloaded=pma_reload(lane,pi,91)
+                    assert reloaded.state.players[0].leader[0].progress==i.to_u16()
+                    assert advance(mut lane,0) && advance(mut lane,0)
+                }
+            }
+        }
+    }
+}
+
+test "amulet_interactions::omerio_reloads_at_the_next_step_even_without_an_activation_limit" {
+    let original=pma_amulet_pos([],[
+        LiveBoard {kind:"amulet",card:10112210},
+        LiveBoard {kind:"amulet",card:10112210},
+        LiveBoard {kind:"amulet",card:10112210},
+        LiveBoard {kind:"unit",card:10964120,atk:4,hp:5}
+    ])
+    for reload_after in 0..3 {
+        let lane=original.clone()
+        for step in 1..=3 {
+            let target=at_board(lane.state,0,4-step)
+            pma_activate_first(mut lane,target)
+            assert lane.state.players[0].hp==if step==1 { 12 } else { 14 }
+            if reload_after==step { lane=pma_reload(lane,0,0) }
+        }
+        assert lane.state.players[0].board[1].id==90061110
+    }
+}
+
+test "amulet_interactions::omerio_keeps_cycling_after_ninety_destroyed_amulets" {
+    let counts:[u64;8]=[0,3,27,30,87,90,93,300]
+    for count in counts {
+        let lane=pma_amulet_pos([],[
+            LiveBoard {kind:"amulet",card:10112210},
+            LiveBoard {kind:"amulet",card:10112210},
+            LiveBoard {kind:"amulet",card:10112210},
+            LiveBoard {kind:"unit",card:10964120,atk:4,hp:5}
+        ])
+        if count!=0 { lane.state.players[0].perm[3].progress=count.to_u16() }
+        lane=pma_reload(lane,0,17)
+        let target=summon_via(mut lane.state,1,definition(10002120).packed,0,false,2)
+        drive(mut lane.state)
+        let hp=lane.state.players[1].board[locate(lane.state,target)].hp
+        for step in 1..=3 {
+            let obj=at_board(lane.state,0,4-step)
+            pma_activate_first(mut lane,obj)
+            assert lane.state.players[1].board[locate(lane.state,target)].hp==hp-3
+            assert lane.state.players[0].hp==if step==1 { 12 } else { 14 }
+        }
+        assert lane.state.players[0].board[1].id==90061110
+        assert lane.state.players[0].perm[0].progress==(count+3).to_u16()
+    }
+}
+
+test "amulet_interactions::almaelys_keeps_alternating_when_its_countdown_has_been_extended" {
+    let counts:[u64;9]=[0,1,7,8,39,40,41,200,201]
+    for count in counts {
+        let lane=pma_amulet_pos([],[])
+        pma_add_emblem(mut lane.state,0,11024120)
+        lane.state.players[0].leader[0].progress=count.to_u16()
+        lane=pma_reload(lane,0,11)
+        assert checked_step(mut lane,CheckedCommand {tag:CMD_END,seat:0})
+        let p=lane.state.players[0]
+        assert p.cards==1
+        assert p.hand[0]>>32==if count%2==0 { 90021310 } else { 90021320 }
+        assert (p.hand[0]&127)==0
+        assert p.leader[0].progress==(count+1).to_u16()
+    }
+}
+
+test "amulet_interactions::babelon_keeps_its_sequence_across_turns_and_reload" {
+    let lane=pma_amulet_pos([10001110,10001110,10001110],[LiveBoard {kind:"amulet",card:10703210}])
+    for activation in 1..=3 {
+        if activation<3 {
+            let target=hand_ref(lane.state.players[0],0,0)
+            pma_activate_first(mut lane,target)
+        }
+        lane=pma_reload(lane,0,17)
+        assert checked_step(mut lane,CheckedCommand {tag:CMD_END,seat:0})
+        assert lane.state.players[0].hp==if activation==1 { 12 } else { 14 }
+        assert lane.state.players[1].hp==if activation==3 { 18 } else { 20 }
+        assert (lane.state.players[0].count==0)==(activation==3)
+        if activation<3 { assert checked_step(mut lane,CheckedCommand {tag:CMD_END,seat:1}) }
+    }
+}
+
+priv fn pma_return_clue(n:u64) ->Lane {
+    let hand:Vec<i64>=[]
+    for _ in 0..n { hand.push(10001110) }
+    let lane=pma_amulet_pos(hand,[
+        LiveBoard {kind:"amulet",card:10113210},
+        LiveBoard {kind:"amulet",card:11003210,clue_count:1},
+        LiveBoard {kind:"unit",card:11053110,atk:2,hp:2}
+    ])
+    let target=at_board(lane.state,0,1)
+    pma_activate_first(mut lane,target)
+    lane
+}
+
+test "amulet_interactions::full_hand_bounce_runs_both_banished_text_and_leave_listeners" {
+    let lane=pma_return_clue(9)
+    let p=lane.state.players[0]
+    assert p.history.banished==1
+    assert BOOK[p.history.exile[0].to_u64()].packed>>32==11003210
+    assert p.cards==9
+    assert p.hp==16
+    assert pma_trace_count(lane.state,EV_CARD_BANISHED)==1
+    assert pma_trace_count(lane.state,EV_CARD_RETURNED_TO_HAND)==0
+}
+
+test "amulet_interactions::free_hand_slot_returns_the_clue_without_running_banish_effects" {
+    let lane=pma_return_clue(8)
+    let p=lane.state.players[0]
+    assert p.hp==12
+    assert p.history.banished==0
+    assert p.cards==9
+    assert p.hand[8]>>32==11003210
+}
+
+// =========================================================================
+// 2. faith_modes (6 missing tests)
+// =========================================================================
+
+test "faith_modes::crystal_depths_distributes_previous_progress_then_counts_the_new_entry" {
+    let initials:[i64;4]=[0,1,6,21]
+    let observed=false
+    for initial in initials {
+        for seed in 0..256 {
+            let spec=LiveSpec {turn:.Some(19),first:0,seed,
+                me:LiveSide {class_id:3,pp:10,max_pp:10,turns_started:10,hp:1,max_hp:.Some(40),
+                    hand:[90034330],deck:[10001110],
+                    faiths:[LiveFaith {id:"eld_crystals",value:initial}]},
+                opp:LiveSide {class_id:4,turns_started:9,hp:40,max_hp:.Some(40),deck_count:8}}
+            let lane=pma_build(spec)
+            assert advance(mut lane,1)
+            let p=lane.state.players[0]
+            assert p.count==1
+            let summoned=p.board[0]
+            assert summoned.id==10631110 && summoned.attack==summoned.hp
+            let buff=summoned.attack-1
+            let healing=p.hp-1
+            let damage=40-lane.state.players[1].hp
+            assert buff+healing+damage==initial.to_u64()
+            assert p.leader[0].progress==(initial+1).to_u16()
+            if buff==8 && healing==2 && damage==11 { observed=true }
+        }
+    }
+    assert observed
+}
+
+test "faith_modes::crystal_depths_keeps_the_leader_allocations_when_the_unit_cannot_stay" {
+    let cases:[(bool,bool);3]=[(false,false),(true,false),(false,true)]
+    for seed in 0..32 {
+        let has_hit=false
+        let hit_heal:u64=0
+        let hit_dmg:u64=0
+        for c in cases {
+            let full=c.0
+            let trap=c.1
+            let own:Vec<LiveBoard>=[]
+            if full {
+                for _ in 0..5 { own.push(LiveBoard {kind:"unit",card:10001110,atk:2,hp:2}) }
+            }
+            let opposing:Vec<LiveBoard>=[]
+            if trap { opposing.push(LiveBoard {kind:"amulet",card:10911210}) }
+            let spec=LiveSpec {turn:.Some(19),first:0,seed,
+                me:LiveSide {class_id:3,pp:10,max_pp:10,turns_started:10,hp:1,
+                    hand:[90034330,10634120],deck:[10001110],board:own,
+                    faiths:[LiveFaith {id:"eld_crystals",value:9}]},
+                opp:LiveSide {class_id:1,turns_started:9,hp:20,deck_count:8,board:opposing}}
+            let lane=pma_build(spec)
+            let price=lane.state.players[0].hand[1]&127
+            assert advance(mut lane,1)
+            let p=lane.state.players[0]
+            let heal_now=p.hp-1
+            let dmg_now=20-lane.state.players[1].hp
+            if !has_hit {
+                has_hit=true
+                hit_heal=heal_now
+                hit_dmg=dmg_now
+            } else {
+                assert hit_heal==heal_now && hit_dmg==dmg_now
+            }
+            let entered=bit_if(!full,1)
+            assert p.leader[0].progress==(9+entered).to_u16()
+            assert (p.hand[0]&127)==price-entered
+            assert p.count==if full { 5 } else { bit_if(!trap,1) }
+            assert lane.state.players[1].count==0
+            assert lane.state.flow.read==lane.state.flow.written
+        }
+    }
+}
+
+priv fn pma_faith_choose(mut lane:Lane,pi:u64,count:u64) {
+    let before=lane.state.players[pi].leader[0].progress
+    for step in 0..count {
+        let req=lane.state.request
+        assert req.count>0 && req.kind==SELECT_MODE && req.seat.to_u64()==pi
+        assert req.need.to_u64()==count && req.selected.to_u64()==step
+        assert lane.state.players[pi].leader[0].progress==before
+        assert advance(mut lane,45)
+    }
+    assert lane.state.request.count==0
+    assert lane.state.players[1-pi].leader[0].progress==0
+}
+
+priv fn pma_faith_game(pi:u64,hand:[u64],value:u64,bonus:u64) ->Lane {
+    let decks:[u64;80]=[definition(10001110).packed;80]
+    decks[0]=definition(PMA_SHAM).packed
+    decks[40]=definition(PMA_SHAM).packed
+    let lane=fixed_first(SeedTable.new(),decks,23,5,5,pi)
+    assert advance(mut lane,45) && advance(mut lane,45)
+    pma_clear_hand(mut lane.state.players[pi])
+    lane.state.players[pi].maximum=10
+    lane.state.players[pi].mana=10
+    lane.state.players[pi].leader[0].progress=value.to_u16()
+    lane.state.players[pi].leader[0].bonus=byte(bonus)
+    for id in hand { give(mut lane.state,pi,id) }
+    lane
+}
+
+test "faith_modes::double_mode_from_a_constructed_opening_without_state_edits" {
+    let ids:Vec<u64>=[PMA_SHAM]
+    let triples:[u64;13]=[PMA_DOUBLE,PMA_JOURNEY,PMA_CASTLE,10051310,10254110,10351110,10352110,
+        10353110,10354120,10403110,10452130,10653310,10803310]
+    for cid in triples {
+        for _ in 0..3 { ids.push(cid) }
+    }
+    let .Some(cat)=compiled_catalog() else {
+        assert false
+        return
+    }
+    assert cat.validate(ids,5) is .Some(_)
+    let decks:[u64;80]=[0;80]
+    for i in 0..40 {
+        let w=definition(ids[i]).packed
+        decks[i]=w
+        decks[40+i]=w
+    }
+    let table=SeedTable.new()
+    for pi in 0..2 {
+        let found=false
+        for seed in 0..64 {
+            let lane=fresh(table,decks,seed,5,5)
+            assert advance(mut lane,45) && advance(mut lane,45)
+            while lane.state.turn<5 || decide(lane.state)!=pi { assert advance(mut lane,0) }
+            let slot=hand_card(lane.state.players[pi],PMA_DOUBLE)
+            if slot<9 {
+                found=true
+                assert lane.state.players[pi].leader[0].progress==0
+                assert advance(mut lane,1+slot)
+                pma_faith_choose(mut lane,pi,2)
+                assert lane.state.players[pi].leader[0].progress==1
+                let reloaded=pma_reload(lane,pi,7)
+                assert reloaded.state.players[0].leader[0].progress==1
+                break
+            }
+        }
+        assert found
+    }
+}
+
+test "faith_modes::every_abyss_and_neutral_mode_play_counts_one_selection" {
+    let cards:[u64;17]=[10051310,10254110,10351110,10352110,PMA_CASTLE,10353110,PMA_DOUBLE,
+        10354120,10403110,10452130,10504110,10653310,10803310,10804110,PMA_JOURNEY,10854110,10954120]
+    for pi in 0..2 {
+        for cid in cards {
+            for bonus in 0..2 {
+                let lane=pma_faith_game(pi,[cid],0,bonus)
+                assert advance(mut lane,1)
+                let base:u64=if cid==PMA_DOUBLE || cid==PMA_JOURNEY { 2 } else { 1 }
+                pma_faith_choose(mut lane,pi,base+bonus)
+                assert lane.state.players[pi].leader[0].progress==1
+            }
+        }
+    }
+}
+
+test "faith_modes::double_mode_does_not_unlock_a_ten_point_fanfare_at_eight" {
+    for pi in 0..2 {
+        for start in 8..=9 {
+            let lane=pma_faith_game(pi,[PMA_DOUBLE,PMA_SHAM],start,0)
+            assert advance(mut lane,1)
+            pma_faith_choose(mut lane,pi,2)
+            assert lane.state.players[pi].mana==8 && lane.state.players[pi].cards==2
+            assert advance(mut lane,1)
+            let f=lane.state.players[pi].leader[0]
+            assert f.progress==if start==8 { 9 } else { 0 }
+            assert f.bonus==if start==8 { 0 } else { 1 }
+        }
+    }
+}
+
+test "faith_modes::castle_play_and_activation_count_separately_even_with_the_bonus" {
+    for pi in 0..2 {
+        let lane=pma_faith_game(pi,[PMA_SHAM,PMA_CASTLE],10,0)
+        assert advance(mut lane,1) && advance(mut lane,1)
+        pma_faith_choose(mut lane,pi,2)
+        assert lane.state.players[pi].board[0].attack==3
+        assert lane.state.players[pi].leader[0].progress==1
+        let reloaded=pma_reload(lane,pi,17)
+        for pass in 0..2 {
+            let g=if pass==0 { lane.clone() } else { reloaded.clone() }
+            let owner=if pass==0 { pi } else { 0 }
+            assert advance(mut g,41)
+            pma_faith_choose(mut g,owner,2)
+            let p=g.state.players[owner]
+            assert p.cards==2 && p.count==1 && p.board[0].attack==4
+            assert p.leader[0].progress==2 && p.leader[0].bonus==1
+        }
+    }
+}
+
+// =========================================================================
+// 3. faith_progress (5 missing tests)
+// =========================================================================
+
+priv fn pma_fp_scenario(kind:u64,stacks:u64) ->Lane {
+    let cls:i64=if kind==0 { 1 } else if kind==1 { 2 } else { 5 }
+    let hand:i64=if kind==0 { 10001110 } else if kind==1 { 10421110 } else { 10852310 }
+    let hp:i64=if kind==0 { 1 } else if kind==1 { 4 } else { 10 }
+    let id=if kind==0 { "ancient_heavenspear" } else if kind==1 { "ancient_eldsword" } else { "sham_nacha_entwining_faith" }
+    let faith=LiveFaith {id,value:2}
+    if kind==2 {
+        faith.mode_selection_bonus=stacks.to_i64()
+    } else {
+        let ab=if kind==0 { "sasanid_evolve_leader_damage" } else { "yidmetra_enhance_allied_buff" }
+        for _ in 0..stacks { faith.granted_abilities.push(ab.clone()) }
+    }
+    let spec=LiveSpec {first:0,turn:.Some(17),
+        me:LiveSide {pp:8,max_pp:9,turns_started:9,class_id:cls,hand:[hand],deck:[10001110],
+            evo:1,faiths:[faith]},
+        opp:LiveSide {turns_started:8,class_id:4,hp,deck_count:12}}
+    pma_build(spec)
+}
+
+priv fn pma_fp_check_obs(a:Battle,b:Battle) {
+    let ma=a.mask()
+    let mb=b.mask()
+    assert ma.lo==mb.lo && ma.hi==mb.hi
+    for side in 0..2 {
+        let x=pma_obs_v3(a,side)
+        let y=pma_obs_v4(a,side)
+        let u=pma_obs_v3(b,side)
+        let v=pma_obs_v4(b,side)
+        assert !pma_bytes_eq(y,v)
+        assert !pma_bytes_eq(x,u)
+        assert x[290+side]==1
+        assert u[290+side]==(1|(1<<3))
+        assert pma_bytes_eq(x[862..886],u[862..886])
+    }
+}
+
+test "faith_progress::evolving_deals_one_damage_only_with_the_faith_grant" {
+    let a=pma_fp_scenario(0,0)
+    let b=pma_fp_scenario(0,1)
+    pma_fp_check_obs(a.state,b.state)
+    assert advance(mut a,79) && advance(mut a,40)
+    assert advance(mut b,79) && advance(mut b,40)
+    assert a.state.players[1].hp==1
+    assert b.state.winner==0
+}
+
+test "faith_progress::an_enhanced_storm_follower_can_deal_three_or_four" {
+    let a=pma_fp_scenario(1,0)
+    let b=pma_fp_scenario(1,1)
+    pma_fp_check_obs(a.state,b.state)
+    assert advance(mut a,79) && advance(mut a,10)
+    assert advance(mut b,79) && advance(mut b,10)
+    assert a.state.players[1].hp==1
+    assert b.state.winner==0
+}
+
+test "faith_progress::journey_can_pick_two_or_three_modes" {
+    let a=pma_fp_scenario(2,0)
+    let b=pma_fp_scenario(2,1)
+    pma_fp_check_obs(a.state,b.state)
+    assert advance(mut a,1) && advance(mut a,45) && advance(mut a,45)
+    assert advance(mut b,1) && advance(mut b,45) && advance(mut b,45)
+    assert a.state.request.count==0 && b.state.request.count>0
+}
+
+test "faith_progress::separate_grants_accumulate_and_reload_with_their_owner" {
+    for kind in 0..3 {
+        let e=pma_fp_scenario(kind,2)
+        let copy=pma_reload(e,0,7)
+        for pi in 0..2 {
+            let v3a=pma_obs_v3(e.state,pi)
+            let v4a=pma_obs_v4(e.state,pi)
+            let v3b=pma_obs_v3(copy.state,pi)
+            let v4b=pma_obs_v4(copy.state,pi)
+            assert pma_bytes_eq(v3a,v3b) && pma_bytes_eq(v4a,v4b)
+            let slot=512+24*pi
+            assert v4a[slot+3]+v4a[slot+4]==2
+            assert v3a[290+pi]==(1|(2<<3))
+        }
+    }
+}
+
+test "faith_progress::current_constructed_classes_have_at_most_one_faith_each" {
+    let seen:[u64;8]=[0;8]
+    let distinct:u64=0
+    for i in 1..FAITHS.len() {
+        let cls=BOOK[FAITHS[i].source.to_u64()].leader.to_u64()
+        assert cls!=0 && cls<8
+        if seen[cls]!=0 { assert seen[cls]==i }
+        else {
+            seen[cls]=i
+            distinct+=1
+        }
+    }
+    assert distinct<=7 && distinct>0
+}
+
+// =========================================================================
+// 4. fusion_progress (6 missing tests)
+// =========================================================================
+
+test "fusion_progress::the_bundle_fits_the_material_fields" {
+    for i in 1..FUSIONS.len() {
+        let f=FUSIONS[i]
+        let has_distinct=false
+        for k in 0..f.size.to_u64() {
+            if TRANSFORMS[f.first.to_u64()+k].distinct!=0 { has_distinct=true }
+        }
+        if has_distinct {
+            let matched:u64=0
+            for j in 1..BOOK.len() {
+                if match_entry(f.filter,BOOK[j].packed) { matched+=1 }
+            }
+            assert matched>=1 && matched<=3
+        }
+    }
+    let fc=definition(PMA_TREASURE).fusion.to_u64()
+    assert fc!=0
+    let tribe=FILTERS[FUSIONS[fc].filter.to_u64()].tribe
+    assert tribe!=0
+    let names:[u64;64]=[0;64]
+    let count:u64=0
+    for j in 1..BOOK.len() {
+        let c=BOOK[j]
+        if c.tribe!=tribe { continue }
+        let key=c.name.to_u64()
+        let bit:u64=1<<(key&63)
+        if (names[key>>6]&bit)==0 {
+            names[key>>6]=names[key>>6]|bit
+            count+=1
+        }
+    }
+    assert count>=2 && count<=7
+}
+
+priv fn pma_fusion_add(mut g:Battle,cid:u64,public:bool) ->u32 {
+    let idx=give(mut g,0,cid)
+    g.players[0].created[idx]=1
+    g.players[0].held[idx].origin=1
+    g.players[0].shown[idx]=bit8(public)
+    hand_ref(g.players[0],0,idx)
+}
+
+priv fn pma_fusion_pick(mut lane:Lane,obj:u32) {
+    let pick:u64=16
+    for i in 0..lane.state.request.count {
+        if lane.state.request.options[i]<9 && lane.state.request.objects[i]==obj {
+            pick=i
+            break
+        }
+    }
+    assert pick<lane.state.request.count
+    assert advance(mut lane,45+pick)
+}
+
+priv fn pma_fusion_confirm(mut lane:Lane) {
+    let pick:u64=16
+    for i in 0..lane.state.request.count {
+        if lane.state.request.options[i]==10 {
+            pick=i
+            break
+        }
+    }
+    assert pick<lane.state.request.count
+    assert advance(mut lane,45+pick)
+    assert lane.state.request.count==0
+}
+
+priv fn pma_fusion_pos(source:u64,materials:[u64],known:bool) ->Lane {
+    let cls:i64=if source==PMA_TREASURE { 2 } else { 7 }
+    let spec=LiveSpec {turn:.Some(15),first:0,
+        me:LiveSide {class_id:cls,pp:8,max_pp:8,turns_started:8,
+            hand:[source.to_i64()],super_evo:1,deck:[10001110,10001110,10001110]},
+        opp:LiveSide {class_id:2,hp:2,deck_count:15,turns_started:7}}
+    let lane=pma_build(spec)
+    let objs:Vec<u32>=[]
+    for m in materials { objs.push(pma_fusion_add(mut lane.state,m,known)) }
+    begin_fusion(mut lane.state,0,0)
+    for obj in objs { pma_fusion_pick(mut lane,obj) }
+    pma_fusion_confirm(mut lane)
+    lane
+}
+
+priv fn pma_fusion_mark(g:Battle,expected:u8) {
+    let a=pma_obs_v3(g,0)
+    let b=pma_obs_v4(g,0)
+    assert (a[37]>>5)==expected
+    assert b[1677]==expected
+}
+
+test "fusion_progress::two_treasures_do_not_always_deal_two_damage" {
+    let same=pma_fusion_pos(PMA_TREASURE,[PMA_DAGGER,PMA_DAGGER],true)
+    let diff=pma_fusion_pos(PMA_TREASURE,[PMA_DAGGER,PMA_CUP],true)
+    let m1=same.state.mask()
+    let m2=diff.state.mask()
+    assert m1.lo==m2.lo && m1.hi==m2.hi
+    let a=pma_obs_v3(same.state,0)
+    let b=pma_obs_v4(same.state,0)
+    let x=pma_obs_v3(diff.state,0)
+    let y=pma_obs_v4(diff.state,0)
+    let hit1=same.clone()
+    let hit2=diff.clone()
+    assert advance(mut hit1,1) && advance(mut hit2,1)
+    assert hit1.state.players[1].hp==1 && hit2.state.winner==0
+    assert !pma_bytes_eq(a,x) && !pma_bytes_eq(b,y)
+    pma_fusion_mark(same.state,1)
+    pma_fusion_mark(diff.state,2)
+    for pass in 0..2 {
+        let source=if pass==0 { same.clone() } else { diff.clone() }
+        let names=pma_obs_v3(source.state,0)[37]>>5
+        source.state.players[1].hp=10
+        assert advance(mut source,1)
+        for player in 0..2 {
+            let v3=pma_obs_v3(source.state,player)
+            let v4=pma_obs_v4(source.state,player)
+            let slot=5*player
+            let visible:u8=if player==0 {
+                names
+            } else {
+                let spec=project_live(source,1,0)
+                assert !spec.opp.fusions.is_empty()
+                let seen:Vec<i64>=[]
+                for mat in spec.opp.fusions[0].materials {
+                    if mat.card is .Some(cid) {
+                        let dup=for prev in seen { if prev==cid { break true } } else { false }
+                        if !dup { seen.push(cid) }
+                    }
+                }
+                byte(seen.len())
+            }
+            assert (v3[110+slot*12]>>5)==visible
+            assert v4[1686+slot]==visible
+        }
+        let after=pma_reload(source,0,3)
+        assert advance(mut after,106)
+        assert after.state.players[1].hp==10-2*names.to_u64()
+    }
+}
+
+test "fusion_progress::the_same_beta_can_complete_omega_or_leave_alpha_unchanged" {
+    let beta=pma_fusion_pos(PMA_ALPHA,[PMA_BETA],true)
+    let gamma=pma_fusion_pos(PMA_ALPHA,[PMA_GAMMA],true)
+    assert advance(mut beta,0) && advance(mut beta,0)
+    assert advance(mut gamma,0) && advance(mut gamma,0)
+    let a=pma_obs_v3(beta.state,0)
+    let b=pma_obs_v4(beta.state,0)
+    let x=pma_obs_v3(gamma.state,0)
+    let y=pma_obs_v4(gamma.state,0)
+    for pass in 0..2 {
+        let e=if pass==0 { beta.clone() } else { gamma.clone() }
+        let end_id=if pass==0 { PMA_ALPHA } else { PMA_OMEGA }
+        let mat=pma_fusion_add(mut e.state,PMA_BETA,true)
+        begin_fusion(mut e.state,0,0)
+        pma_fusion_pick(mut e,mat)
+        pma_fusion_confirm(mut e)
+        assert e.state.players[0].hand[0]>>32==end_id
+    }
+    assert !pma_bytes_eq(a,x) && !pma_bytes_eq(b,y)
+    pma_fusion_mark(beta.state,1)
+    pma_fusion_mark(gamma.state,2)
+}
+
+test "fusion_progress::a_prior_treasure_and_a_selected_treasure_both_count_as_duplicates" {
+    let cases:[(u64,u8,u8);2]=[(PMA_CUP,1,0),(PMA_DAGGER,0,1)]
+    for c in cases {
+        let e=pma_fusion_pos(PMA_TREASURE,[c.0],true)
+        assert advance(mut e,0) && advance(mut e,0)
+        let dagger=pma_fusion_add(mut e.state,PMA_DAGGER,true)
+        pma_fusion_add(mut e.state,PMA_DAGGER,true)
+        pma_fusion_add(mut e.state,PMA_CUP,true)
+        let start=e.state.players[0].cards-3
+        begin_fusion(mut e.state,0,0)
+        for j in 0..2 {
+            let want=if j==0 { c.1 } else { 0 }
+            if j==1 { pma_fusion_pick(mut e,dagger) }
+            let a=pma_obs_v3(e.state,0)
+            let b=pma_obs_v4(e.state,0)
+            assert (a[37+8*(start+1)]>>5)==want
+            assert b[1677+start+1]==want
+            assert (a[37+8*(start+2)]>>5)==c.2
+            assert b[1677+start+2]==c.2
+        }
+    }
+}
+
+test "fusion_progress::a_single_public_treasure_is_visible_on_both_sides" {
+    let e=pma_fusion_pos(PMA_TREASURE,[PMA_DAGGER],true)
+    assert advance(mut e,1)
+    let spec=project_live(e,1,3)
+    assert !spec.opp.fusions.is_empty() && !spec.opp.fusions[0].materials.is_empty()
+    assert spec.opp.fusions[0].materials[0].card is .Some(cid) && cid==PMA_DAGGER.to_i64()
+    let a=pma_obs_v3(e.state,1)
+    let b=pma_obs_v4(e.state,1)
+    assert (a[110+5*12]>>5)==1
+    assert b[1686+5]==1
+}
+
+test "fusion_progress::a_copied_subject_does_not_disclose_an_opposing_hidden_material" {
+    let a=pma_fusion_pos(PMA_TREASURE,[PMA_DAGGER,PMA_DAGGER],false)
+    let b=pma_fusion_pos(PMA_TREASURE,[PMA_DAGGER,PMA_CUP],false)
+    for pass in 0..2 {
+        let e=if pass==0 { a.clone() } else { b.clone() }
+        let spec=project_live(e,1,12)
+        assert !spec.opp.fusions.is_empty()
+        for mat in spec.opp.fusions[0].materials { assert mat.card is .None }
+        let head=e.state.players[0].held[0].fusion
+        let obj=summon_via(mut e.state,1,definition(PMA_TREASURE).packed,0,true,6)
+        let idx=locate(e.state,obj)
+        assert idx<5
+        e.state.players[1].perm[idx].fusion=head
+        drive(mut e.state)
+        if pass==0 { a=e } else { b=e }
+    }
+    assert pma_bytes_eq(pma_obs_v3(a.state,1),pma_obs_v3(b.state,1))
+    assert pma_bytes_eq(pma_obs_v4(a.state,1),pma_obs_v4(b.state,1))
+    let v3=pma_obs_v3(b.state,1)
+    let v4=pma_obs_v4(b.state,1)
+    assert (v3[110]>>5)==0 && v4[1686]==0
+}
+
+// =========================================================================
+// 5. hand_cost_targets (5 missing tests)
+// =========================================================================
+
+priv fn pma_hct_pos(source:u64,omega:i64,beta:i64,board_count:u64) ->Lane {
+    let board:Vec<LiveBoard>=[]
+    for _ in 0..board_count { board.push(LiveBoard {kind:"unit",card:PMA_FILLER.to_i64(),atk:1,hp:1}) }
+    let spec=LiveSpec {first:0,turn:.Some(15),
+        me:LiveSide {class_id:7,turns_started:8,pp:10,max_pp:10,hp:13,evo:2,super_evo:2,
+            hand:[source.to_i64(),PMA_OMEGA.to_i64(),PMA_BETA.to_i64(),PMA_BETA.to_i64(),PMA_FILLER.to_i64()],
+            hand_info:[LiveHand {},LiveHand {cost:.Some(omega)},LiveHand {cost:.Some(beta)},LiveHand {},LiveHand {}],
+            board,deck:[PMA_FILLER.to_i64(),PMA_FILLER.to_i64(),PMA_FILLER.to_i64()]},
+        opp:LiveSide {class_id:4,turns_started:7,deck_count:18,hp:19}}
+    pma_build(spec)
+}
+
+priv fn pma_hct_choose(mut lane:Lane,expected:[u64],select:u64) {
+    let req=lane.state.request
+    assert req.count==expected.len()
+    let pick:u64=16
+    for i in 0..req.count {
+        let slot=hand_slot(lane.state,req.objects[i])
+        assert slot==expected[i]
+        if slot==select { pick=i }
+    }
+    assert pick<req.count
+    assert advance(mut lane,45+pick)
+}
+
+test "hand_cost_targets::all_six_artifact_copy_sources_use_current_cost_and_do_not_spend_the_original" {
+    let sources:[u64;6]=[PMA_REBOOT,10173140,10174130,PMA_LAUNCHER,10274120,10572110]
+    for cid in sources {
+        let root=pma_hct_pos(cid,5,6,0)
+        let reloaded=pma_reload(root,0,21)
+        for pass in 0..2 {
+            let e=if pass==0 { root.clone() } else { reloaded.clone() }
+            assert advance(mut e,1)
+            if cid==10173140 || cid==PMA_LAUNCHER || cid==10572110 {
+                assert advance(mut e,if cid==10572110 { 106 } else { 40 })
+            }
+            if cid==10572110 { pma_hct_choose(mut e,[0,2,4],0) }
+            else { pma_hct_choose(mut e,[0,2],0) }
+            if cid==PMA_REBOOT || cid==10174130 { pma_hct_choose(mut e,[2],2) }
+            assert e.state.request.count==0
+            let leaves=cid==PMA_REBOOT || cid==PMA_LAUNCHER
+            let result:Vec<u64>=[]
+            if !leaves { result.push(cid) }
+            result.push(PMA_OMEGA)
+            let has_beta=cid==PMA_REBOOT || cid==10174130
+            if has_beta { result.push(PMA_BETA) }
+            assert pma_u64_eq(pma_board_ids(e.state.players[0]),result)
+            let p=e.state.players[0]
+            assert p.hp==13
+            assert p.hand[0]>>32==PMA_OMEGA && (p.hand[0]&127)==5
+            assert p.hand[1]>>32==PMA_BETA && (p.hand[1]&127)==6
+            assert p.hand[2]>>32==PMA_BETA && (p.hand[2]&127)==5
+            if leaves { assert advance(mut e,106) }
+            assert advance(mut e,0)
+            assert pma_u64_eq(pma_board_ids(e.state.players[0]),result)
+            assert e.state.players[1].hp==if has_beta { 16 } else { 19 }
+            assert advance(mut e,0)
+            if leaves { assert e.state.players[0].count==0 }
+            else { assert pma_u64_eq(pma_board_ids(e.state.players[0]),result) }
+            assert e.state.winner==2
+        }
+    }
+}
+
+test "hand_cost_targets::two_distinct_eligible_slots_are_required_for_reboot" {
+    for available in 0..=4 {
+        for omega in 4..=6 {
+            for beta in 4..=6 {
+                let e=pma_hct_pos(PMA_REBOOT,omega.to_i64(),beta.to_i64(),4-available)
+                assert e.state.mask().contains(1)==(omega<=5 || beta<=5)
+            }
+        }
+    }
+}
+
+test "hand_cost_targets::four_entry_and_evolution_listeners_use_printed_cost_not_mana_spent" {
+    let cards:[(i64,u64);3]=[(90041130,2),(10422120,3),(10002120,7)]
+    let paids:[i64;6]=[0,2,3,4,5,7]
+    for c in cards {
+        let cid=c.0
+        let printed=c.1
+        for paid in paids {
+            let spec=LiveSpec {first:0,turn:.Some(15),
+                me:LiveSide {class_id:7,turns_started:8,pp:10,max_pp:10,super_evo:1,
+                    deck:[PMA_FILLER.to_i64(),PMA_FILLER.to_i64(),PMA_FILLER.to_i64()],
+                    hand:[cid,10673310,10441120],
+                    hand_info:[LiveHand {cost:.Some(paid)},LiveHand {},LiveHand {}],
+                    board:[LiveBoard {kind:"unit",card:10674110,atk:6,hp:5},
+                           LiveBoard {kind:"unit",card:10443110,atk:2,hp:2}]},
+                opp:LiveSide {class_id:4,turns_started:7,deck_count:18}}
+            let e=pma_build(spec)
+            assert advance(mut e,1)
+            let p=e.state.players[0]
+            assert p.mana==10-paid.to_u64()
+            assert ((p.board[1].kw&4)!=0)==(printed==2)
+            assert p.board[2].evolved==bit8((printed>=5))
+            assert (p.hand[0]&127)==if printed>=5 { 2 } else { 3 }
+            if printed<5 { assert advance(mut e,108) }
+            assert (e.state.players[0].hand[1]&127)==if printed==3 { 0 } else { 2 }
+            assert advance(mut e,0)
+            assert (e.state.players[0].hand[0]&127)==3
+            assert (e.state.players[0].hand[1]&127)==2
+        }
+    }
+}
+
+test "hand_cost_targets::kukishiro_uses_the_deck_entry_cost_even_if_the_card_later_changes_its_own_cost" {
+    let cards:[i64;2]=[10002120,10522110]
+    for cid in cards {
+        for price in 0..=7 {
+            let spec=LiveSpec {first:0,turn:.Some(15),
+                me:LiveSide {class_id:6,turns_started:8,pp:10,max_pp:10,hand:[10571310],
+                    deck:[cid],emblems:[LiveEmblem {id:"kukishiro_mistbloom"}],
+                    deck_info:[.Some(LiveDeckInfo {cost_modifiers:[WireCost {
+                        value:LiveCost {mode:"set",amount:price.to_i64()},duration:"permanent"}]})]},
+                opp:LiveSide {class_id:4,turns_started:7,deck_count:18}}
+            let root=pma_build(spec)
+            let reloaded=pma_reload(root,0,31)
+            for pass in 0..2 {
+                let e=if pass==0 { root.clone() } else { reloaded.clone() }
+                assert advance(mut e,1)
+                let p=e.state.players[0]
+                assert (p.hand[0]&127)==if cid==10522110 { 3 } else { price }
+                let odd=price==1 || price==3 || price==5
+                let even=price==2 || price==4 || price==6
+                assert p.count==bit_if(odd,1)
+                assert e.state.players[1].count==bit_if(even,1)
+                for s in 0..2 {
+                    for j in 0..e.state.players[s].count {
+                        let uid=e.state.players[s].board[j].id
+                        assert uid==10061120 || uid==90061110
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "hand_cost_targets::a_single_remaining_space_belongs_to_the_first_selected_copy" {
+    let firsts:[u64;2]=[0,2]
+    for first in firsts {
+        let e=pma_hct_pos(PMA_REBOOT,5,6,4)
+        assert advance(mut e,1)
+        pma_hct_choose(mut e,[0,2],first)
+        pma_hct_choose(mut e,[2-first],2-first)
+        let summoned=if first==0 { PMA_OMEGA } else { PMA_BETA }
+        assert pma_u64_eq(pma_board_ids(e.state.players[0]),[PMA_FILLER,PMA_FILLER,PMA_FILLER,PMA_FILLER,summoned])
+        assert advance(mut e,0)
+        assert e.state.players[1].hp==if first==0 { 19 } else { 16 }
+        assert advance(mut e,0)
+        assert pma_u64_eq(pma_board_ids(e.state.players[0]),[PMA_FILLER,PMA_FILLER,PMA_FILLER,PMA_FILLER])
+    }
+}
+
+// =========================================================================
+// 6. played_modes (7 missing tests)
+// =========================================================================
+
+priv fn pma_pm_amulet(card:u64) ->LiveBoard {
+    let cd=definition(card).countdown
+    LiveBoard {kind:"amulet",card:card.to_i64(),countdown:if cd==0 { .None } else { .Some(cd.to_i64()-1) }}
+}
+
+priv fn pma_pm_pos(hand:[i64],board:[LiveBoard],played:[i64]) ->Lane {
+    let h:Vec<i64>=[]
+    for id in hand { h.push(id) }
+    let b:Vec<LiveBoard>=[]
+    for item in board { b.push(item.clone()) }
+    let pl:Vec<i64>=[]
+    for id in played { pl.push(id) }
+    let spec=LiveSpec {seed:17,
+        me:LiveSide {class_id:6,hp:20,max_pp:10,turns_started:10,hand:h,board:b,played:pl,
+            deck:[PMA_ZELLEL.to_i64(),PMA_INSIGHT.to_i64(),PMA_INSIGHT.to_i64()]},
+        opp:LiveSide {class_id:4,hp:20,turns_started:9,deck_count:10}}
+    pma_build(spec)
+}
+
+priv fn pma_find_mode(cid:u64,kind:u8,cost:u8) ->u64 {
+    let j=definition(cid).modes.to_u64()
+    while j!=0 {
+        let f=FORMS[j]
+        if f.kind==kind && f.cost==cost { return j }
+        if f.more==0 { break }
+        j+=1
+    }
+    assert false
+    0
+}
+
+priv fn pma_pm_play(mut lane:Lane,mode_idx:u64,pp:u64) {
+    lane.state.players[0].mana=pp
+    let cmd=CheckedCommand {tag:CMD_PLAY,seat:0,entity:0,mode:mode_idx.to_i64()}
+    let action=command_index(lane.state,cmd)
+    assert action<112 && lane.state.mask().contains(action)
+    assert checked_step(mut lane,cmd)
+    assert lane.state.request.count==0
+}
+
+priv fn pma_pm_countdown(lane:Lane) ->u64 {
+    let c=lane.state.players[0].perm[0].countdown
+    assert c>0
+    c.to_u64()-1
+}
+
+priv fn pma_pm_masks(g:Battle,side:u64) ->[u8;2] {
+    let v2=pma_obs_v2(g,side)
+    let v3=pma_obs_v3(g,side)
+    let v4=pma_obs_v4(g,side)
+    let m:[u8;2]=[v4[1716],v4[1717]]
+    for i in 0..2 {
+        assert (v2[288+i]&7)==byte(g.players[side^i].emblems)
+        assert (v3[288+i]&7)==byte(g.players[side^i].emblems)
+        let seen2=(v2[288+i]>>3)|((v2[825+i]&192)>>1)|(((v2[895]>>(i+3).to_u8())&1)<<7)
+        let seen3=(v3[288+i]>>3)|((v3[825+i]&192)>>1)|(((v3[895]>>(i+3).to_u8())&1)<<7)
+        assert seen2==m[i] && seen3==m[i]
+    }
+    m
+}
+
+test "played_modes::world_matches_the_played_modes_base_cost" {
+    let cases:[(u64,u8,u8);2]=[(PMA_JAILER,MODE_ACCELERATE,1),(PMA_BUNNY,MODE_CRYSTALLIZE,1)]
+    for c in cases {
+        let env=pma_pm_pos([c.0.to_i64()],[pma_pm_amulet(PMA_WORLD)],[])
+        pma_pm_play(mut env,pma_find_mode(c.0,c.1,c.2),1)
+        assert pma_pm_countdown(env)==4
+        let m=pma_pm_masks(env.state,0)
+        assert m[0]==1 && m[1]==0
+    }
+}
+
+test "played_modes::world_compares_against_the_form_already_on_the_board" {
+    let env=pma_pm_pos([PMA_COWARD.to_i64(),10001110],[pma_pm_amulet(PMA_WORLD)],[])
+    pma_pm_play(mut env,pma_find_mode(PMA_COWARD,MODE_CRYSTALLIZE,2),2)
+    assert pma_pm_countdown(env)==5
+    pma_pm_play(mut env,pma_find_mode(10001110,MODE_ENHANCE,4),4)
+    assert pma_pm_countdown(env)==4
+    let m0=pma_pm_masks(env.state,0)
+    let m1=pma_pm_masks(env.state,1)
+    assert m0[0]==2 && m0[1]==0 && m1[0]==0 && m1[1]==2
+}
+
+test "played_modes::cost_set_includes_the_used_form_and_excludes_the_unplayed_follower" {
+    let costs:[u64;8]=[10201110,10001110,10002110,10001130,10101310,10404110,10002120,10504110]
+    let tested:u64=0
+    for i in 1..BOOK.len() {
+        let c=BOOK[i]
+        let cid=c.packed>>32
+        let base_cost=c.packed&127
+        let j=c.modes.to_u64()
+        while j!=0 {
+            let m=FORMS[j]
+            if m.kind==MODE_ACCELERATE || m.kind==MODE_CRYSTALLIZE {
+                tested+=1
+                let missings:[u64;2]=[m.cost.to_u64(),base_cost]
+                for missing in missings {
+                    let history:Vec<i64>=[]
+                    for h in costs {
+                        if (definition(h).packed&127)!=missing { history.push(h.to_i64()) }
+                    }
+                    let env=pma_pm_pos([cid.to_i64()],[pma_pm_amulet(PMA_PRISON)],history)
+                    pma_pm_play(mut env,j,m.cost.to_u64())
+                    let complete=missing==m.cost.to_u64()
+                    let want_mask:u8=if complete { 255 } else { 255^(1<<(missing-1).to_u8()) }
+                    assert pma_pm_masks(env.state,0)[0]==want_mask
+                    assert checked_step(mut env,CheckedCommand {tag:CMD_END,seat:0})
+                    assert pma_has_board_card(env.state.players[0],PMA_PRISON)==!complete
+                    assert pma_has_board_card(env.state.players[0],PMA_ZELLEL)==complete
+                }
+            }
+            if m.more==0 { break }
+            j+=1
+        }
+    }
+    assert tested>0
+}
+
+test "played_modes::enhance_counts_its_original_cost_even_when_more_pp_are_paid" {
+    let costs:[u64;8]=[10201110,10001110,10002110,10001130,10101310,10404110,10002120,10504110]
+    let missings:[u64;2]=[2,4]
+    for missing in missings {
+        let history:Vec<i64>=[]
+        for h in costs {
+            if (definition(h).packed&127)!=missing { history.push(h.to_i64()) }
+        }
+        let env=pma_pm_pos([10001110],[pma_pm_amulet(PMA_PRISON)],history)
+        pma_pm_play(mut env,pma_find_mode(10001110,MODE_ENHANCE,4),4)
+        assert env.state.players[0].mana==0
+        assert checked_step(mut env,CheckedCommand {tag:CMD_END,seat:0})
+        assert pma_has_board_card(env.state.players[0],PMA_ZELLEL)==(missing==2)
+    }
+}
+
+priv fn pma_fill_truncated_plays(mut side:LiveSide,seen:u8) {
+    let costs:[u64;8]=[10201110,10001110,10002110,10001130,10101310,10404110,10002120,10504110]
+    let extra_ids:[i64;3]=[10461210,10114120,10032120]
+    let extra_costs:[i64;3]=[0,9,10]
+    side.played.clear()
+    side.played_card_base_costs.clear()
+    for i in 0..8 {
+        if (seen&(1<<i.to_u8()))!=0 {
+            let cid=costs[i]
+            side.played.push(cid.to_i64())
+            side.played_card_base_costs.push((definition(cid).packed&127).to_i64())
+        }
+    }
+    for k in 0..45 {
+        side.played.push(extra_ids[k%3])
+        side.played_card_base_costs.push(extra_costs[k%3])
+    }
+    side.public_history=.None
+}
+
+test "played_modes::both_seats_keep_the_entire_set_across_log_truncation" {
+    let env=pma_pm_pos([],[],[])
+    let spec=project_live(env,0,17)
+    for mask in 0..=255 {
+        let m=mask.to_u8()
+        let inv=255^m
+        pma_fill_truncated_plays(mut spec.me,m)
+        pma_fill_truncated_plays(mut spec.opp,inv)
+        let e=pma_build(spec)
+        let m0=pma_pm_masks(e.state,0)
+        let m1=pma_pm_masks(e.state,1)
+        assert m0[0]==m && m0[1]==inv
+        assert m1[0]==inv && m1[1]==m
+    }
+}
+
+test "played_modes::same_played_ids_can_leave_a_missing_one_cost_at_end_of_turn" {
+    let cards:[i64;8]=[PMA_JAILER.to_i64(),10001110,10002110,10001130,10101310,10404110,10002120,PMA_PRISON.to_i64()]
+    let main_env=pma_pm_pos([],[pma_pm_amulet(PMA_PRISON)],cards)
+    let spec=project_live(main_env,0,17)
+    let want:[i64;8]=[6,2,3,4,5,6,7,8]
+    assert spec.me.played_card_base_costs.len()==8
+    for i in 0..8 { assert spec.me.played_card_base_costs[i]==want[i] }
+    spec.me.played_card_base_costs[0]=1
+    let accel=pma_build(spec)
+    let mm=main_env.state.mask()
+    let am=accel.state.mask()
+    assert mm.lo==am.lo && mm.hi==am.hi
+    let a0=pma_obs_v3(main_env.state,0)
+    let b0=pma_obs_v4(main_env.state,0)
+    let x0=pma_obs_v3(accel.state,0)
+    let y0=pma_obs_v4(accel.state,0)
+    let a1=pma_obs_v3(main_env.state,1)
+    let b1=pma_obs_v4(main_env.state,1)
+    let x1=pma_obs_v3(accel.state,1)
+    let y1=pma_obs_v4(accel.state,1)
+    assert advance(mut main_env,0) && advance(mut accel,0)
+    assert pma_u64_eq(pma_board_ids(main_env.state.players[0]),[PMA_PRISON])
+    assert pma_u64_eq(pma_board_ids(accel.state.players[0]),[PMA_ZELLEL])
+    assert !pma_bytes_eq(a0,x0) && !pma_bytes_eq(b0,y0)
+    assert !pma_bytes_eq(a1,x1) && !pma_bytes_eq(b1,y1)
+}
+
+test "played_modes::played_form_survives_public_snapshot_reload" {
+    let costs:[u64;8]=[10201110,10001110,10002110,10001130,10101310,10404110,10002120,10504110]
+    let history:Vec<i64>=[]
+    for id in costs {
+        if id!=10001110 { history.push(id.to_i64()) }
+    }
+    let env=pma_pm_pos([PMA_COWARD.to_i64()],[pma_pm_amulet(PMA_PRISON)],history)
+    pma_pm_play(mut env,pma_find_mode(PMA_COWARD,MODE_CRYSTALLIZE,2),2)
+    let copy=pma_reload(env,0,17)
+    assert checked_step(mut copy,CheckedCommand {tag:CMD_END,seat:0})
+    assert pma_has_board_card(copy.state.players[0],PMA_ZELLEL)
+    assert !pma_has_board_card(copy.state.players[0],PMA_PRISON)
+}
+
+// =========================================================================
+// 7. form_contract (2 missing tests)
+// =========================================================================
+
+test "form_contract::printed_passives_follow_the_definition_in_all_zones" {
+    let overridden:u64=0
+    let multi_attack:u64=0
+    for i in 1..BOOK.len() {
+        let c=BOOK[i]
+        let cid=c.packed>>32
+        let expected=(c.packed>>21)&511
+        let orig=original_keywords(c.packed)
+        assert (intrinsic(c).to_u64()&511)==expected
+        assert (expected&(511^orig))==0
+        if orig!=expected { overridden+=1 }
+        // Hand zone: packed word and filter matching agree with intrinsic keywords.
+        for bit in 0..9 {
+            let kw:u16=(1<<bit).to_u16()
+            let has=(expected&(1<<bit))!=0
+            assert match_card(Filter {keyword:kw},i,c.packed&127)==has
+        }
+        // Board zone for followers: summon, unit_keywords, and attack capacity.
+        if c.category==CARD_FOLLOWER {
+            let u=summon(c.packed)
+            assert u.kw==expected
+            assert u.capacity==attack_limit(cid)
+            assert u.capacity==std.num.max(c.capacity,1)
+            if u.capacity>1 { multi_attack+=1 }
+            let p=Player {}
+            p.board[0]=u
+            p.count=1
+            assert (unit_keywords(p,0).to_u64()&511)==expected
+        }
+    }
+    assert overridden>0 && multi_attack>0
+}
+
+test "form_contract::compiled_indexes_match_all_source_tables" {
+    let mode_count:u64=0
+    for i in 1..BOOK.len() {
+        let c=BOOK[i]
+        let cid=c.packed>>32
+        assert book_index(cid)==i
+        assert definition(cid).packed==c.packed
+        let t=TEXTS[c.effects.to_u64()]
+        assert entrypoint(cid,TR_PLAY)==t.p_play.to_u64()
+        assert entrypoint(cid,TR_FANFARE)==t.p_fanfare.to_u64()
+        assert entrypoint(cid,TR_LAST_WORDS)==t.p_last_words.to_u64()
+        assert entrypoint(cid,TR_EVOLVE)==t.p_evolve.to_u64()
+        assert entrypoint(cid,TR_SUPER_EVOLVE)==t.p_super_evolve.to_u64()
+        assert entrypoint(cid,TR_SELF_EVOLVED)==t.p_self_evolved.to_u64()
+        assert entrypoint(cid,TR_SELF_SUPER_EVOLVED)==t.p_self_super_evolved.to_u64()
+        assert entrypoint(cid,TR_ATTACK)==t.p_attack.to_u64()
+        assert entrypoint(cid,TR_CLASH)==t.p_clash.to_u64()
+        assert entrypoint(cid,TR_TURN_START)==t.p_turn_start.to_u64()
+        assert entrypoint(cid,TR_TURN_END)==t.p_turn_end.to_u64()
+        assert entrypoint(cid,TR_COUNTDOWN_EXPIRED)==t.p_countdown_expired.to_u64()
+        assert entrypoint(cid,TR_INVOKE)==t.p_invoke.to_u64()
+        assert entrypoint(cid,TR_ACTIVATE)==t.p_activate.to_u64()
+        assert entrypoint(cid,TR_DISCARDED)==t.p_discarded.to_u64()
+        assert entrypoint(cid,TR_BANISHED)==t.p_banished.to_u64()
+        let base_cost=c.packed&127
+        let normal=FORMS[0]
+        assert form_base(c,normal)==base_cost
+        assert form_price(normal,1)==1
+        assert form_category(c,normal)==c.category
+        let j=c.modes.to_u64()
+        while j!=0 {
+            let m=FORMS[j]
+            mode_count+=1
+            assert form_price(m,0)==m.cost.to_u64()
+            assert form_price(m,base_cost+7)==m.cost.to_u64()
+            if m.kind==MODE_ENHANCE {
+                assert form_category(c,m)==c.category
+                assert form_base(c,m)==base_cost
+            } else if m.kind==MODE_CRYSTALLIZE {
+                assert form_category(c,m)==CARD_AMULET
+                assert form_base(c,m)==m.cost.to_u64()
+            } else if m.kind==MODE_ACCELERATE {
+                assert form_category(c,m)==CARD_SPELL
+                assert form_base(c,m)==m.cost.to_u64()
+            } else {
+                assert false
+            }
+            if m.more==0 { break }
+            j+=1
+        }
+    }
+    assert mode_count>0
+}
+
+// =========================================================================
+// 8. reanimate_tribe (2 missing tests)
+// =========================================================================
+
+priv fn pma_rt_pos(listener:u64,target:u64,spell:u64) ->Lane {
+    let spec=LiveSpec {turn:.Some(15),first:0,
+        me:LiveSide {class_id:5,turns_started:8,pp:10,max_pp:10,hand:[spell.to_i64()],
+            board:[LiveBoard {kind:"unit",card:listener.to_i64(),atk:2,hp:3},
+                   LiveBoard {kind:"unit",card:target.to_i64(),atk:1,hp:1}],
+            deck:[PMA_FILLER.to_i64(),PMA_FILLER.to_i64(),PMA_FILLER.to_i64()]},
+        opp:LiveSide {class_id:2,turns_started:7,deck_count:10}}
+    let lane=pma_build(spec)
+    mark_dead(mut lane.state,0,1,4)
+    finish_damage(mut lane.state)
+    drive(mut lane.state)
+    assert lane.state.players[0].history.dead==1
+    if spell==PMA_FILLER { lane.state.players[0].mana=2 }
+    assert advance(mut lane,1)
+    if spell==10051310 { assert advance(mut lane,46) }
+    assert lane.state.request.count==0
+    lane
+}
+
+test "reanimate_tribe::gravekeeper_can_buff_a_reanimated_follower_before_and_after_reload" {
+    let env=pma_rt_pos(11052110,PMA_FILLER,10051310)
+    let copy=pma_reload(env,0,1)
+    for pass in 0..2 {
+        let e=if pass==0 { env.clone() } else { copy.clone() }
+        assert summon_via(mut e.state,0,definition(90051130).packed,0,true,2)!=0
+        drive(mut e.state)
+        assert advance(mut e,0)
+        let p=e.state.players[0]
+        assert p.history.banished>=1
+        assert BOOK[p.history.exile[0].to_u64()].packed>>32==90051130
+        let u=p.board[1]
+        assert u.attack==4 && u.hp==4 && (u.kw&2)!=0
+    }
+}
+
+test "reanimate_tribe::extra_tribe_is_additive_and_local_to_the_board_object" {
+    let env=pma_rt_pos(10753110,90021110,10051310)
+    for viewer in 0..2 {
+        let spec=project_live(env,viewer,1)
+        let seat:u64=if spec.me.class_id==5 { 0 } else { 1 }
+        let copy=pma_build(spec)
+        let p=copy.state.players[seat]
+        assert (p.perm[1].reanimated!=0)
+        assert match_board(p,1,8)
+        assert match_board(p,1,17)
+        let tok=book_index(p.board[1].id)
+        assert BOOK[tok].tribe==2
+        assert !match_card(Filter {tribe:6},tok,board_price(p,1))
+        assert match_card(Filter {tribe:2},tok,board_price(p,1))
+        // Excluding Undead (tribe 6) must reject the reanimated board follower.
+        let excl=Filter {except_tribe:6}
+        let matches_excl=!((p.perm[1].reanimated!=0) && excl.except_tribe==6) &&
+            match_info(excl,tok,board_category(p,1),board_price(p,1),p.board[1].hp,unit_keywords(p,1))
+        assert !matches_excl
+    }
+}

@@ -1,0 +1,2674 @@
+namespace swb
+
+// Ported faithful reference tests from source/swb-core/tests/public_worlds.rs.
+// All 74 missing public_worlds::* tests (the other 6 live in contract_prior_tests.blood).
+// All file-local helpers and constants use the `ppw_` / `PPW_` prefix.
+
+priv const PPW_A: u64 = 10031110
+priv const PPW_B: u64 = 10032120
+priv const PPW_FOOL: u64 = 10534110
+priv const PPW_END_TURN: u64 = 0
+priv const PPW_PLAY: u64 = 1
+priv const PPW_EVOLVE: u64 = 40
+priv const PPW_CHOICE: u64 = 45
+priv const PPW_SUPER_EVOLVE: u64 = 106
+
+priv fn ppw_game(cid: u64) -> Lane {
+    let cards: [u64; 80] = [0; 80]
+    for j in 0..40 {
+        cards[j] = definition(cid).packed
+        cards[40 + j] = definition(10002120).packed
+    }
+    let .Some(o) = deal_first(SeedTable.new(), cards, 77, 0) else {
+        assert false
+        return empty_lane()
+    }
+    let g = from_exchange(o)
+    g.players[0].class_id = 3
+    g.players[1].class_id = 1
+    build_bag(mut g, 0)
+    build_bag(mut g, 1)
+    Lane { state: g, decks: cards, seed: 77 }
+}
+
+priv fn ppw_live(raw: str) -> Lane {
+    let .Some(l) = decode_live(raw, false) else {
+        assert false
+        return empty_lane()
+    }
+    l
+}
+
+priv fn ppw_build(spec: LiveSpec) -> Lane {
+    let .Some(l) = build_live(spec) else {
+        assert false
+        return empty_lane()
+    }
+    l
+}
+
+priv fn ppw_view_json(l: Lane, viewer: u64, seed: u64) -> str {
+    let spec = project_live(l, viewer, seed)
+    let out = ""
+    emit_LiveSpec(spec, mut out)
+    out
+}
+
+priv fn ppw_side_json(r: LiveSide) -> str {
+    let out = ""
+    emit_LiveSide(r, mut out)
+    out
+}
+
+priv fn ppw_hand_info_json(hs: [LiveHand]) -> str {
+    let out = "["
+    for i in 0..hs.len() {
+        if i != 0 { out.push(",") }
+        emit_LiveHand(hs[i], mut out)
+    }
+    out.push("]")
+    out
+}
+
+priv fn ppw_board_json(bs: [LiveBoard]) -> str {
+    let out = "["
+    for i in 0..bs.len() {
+        if i != 0 { out.push(",") }
+        emit_LiveBoard(bs[i], mut out)
+    }
+    out.push("]")
+    out
+}
+
+priv fn ppw_destroyed_json(ds: [LiveDestroyed]) -> str {
+    let out = "["
+    for i in 0..ds.len() {
+        if i != 0 { out.push(",") }
+        emit_LiveDestroyed(ds[i], mut out)
+    }
+    out.push("]")
+    out
+}
+
+priv fn ppw_copy_constraints_json(cs: [LiveCopyConstraint]) -> str {
+    let out = "["
+    for i in 0..cs.len() {
+        if i != 0 { out.push(",") }
+        emit_LiveCopyConstraint(cs[i], mut out)
+    }
+    out.push("]")
+    out
+}
+
+priv fn ppw_hidden_costs_json(hs: [LiveHiddenCost]) -> str {
+    let out = "["
+    for i in 0..hs.len() {
+        if i != 0 { out.push(",") }
+        emit_LiveHiddenCost(hs[i], mut out)
+    }
+    out.push("]")
+    out
+}
+
+priv fn ppw_burns_json(bs: [LiveBurn]) -> str {
+    let out = "["
+    for i in 0..bs.len() {
+        if i != 0 { out.push(",") }
+        emit_LiveBurn(bs[i], mut out)
+    }
+    out.push("]")
+    out
+}
+
+priv fn ppw_grave_info_json(gs: [LiveGraveInfo]) -> str {
+    let out = "["
+    for i in 0..gs.len() {
+        if i != 0 { out.push(",") }
+        emit_LiveGraveInfo(gs[i], mut out)
+    }
+    out.push("]")
+    out
+}
+
+priv fn ppw_fusions_json(fs: [LiveFusion]) -> str {
+    let out = "["
+    for i in 0..fs.len() {
+        if i != 0 { out.push(",") }
+        emit_LiveFusion(fs[i], mut out)
+    }
+    out.push("]")
+    out
+}
+
+priv fn ppw_deck_changes_json(ds: [std.json.Value]) -> str {
+    let out = "["
+    for i in 0..ds.len() {
+        if i != 0 { out.push(",") }
+        out.push(std.json.encode(ds[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn ppw_reload(l: Lane, viewer: u64, seed: u64) -> Lane {
+    ppw_live(ppw_view_json(l, viewer, seed))
+}
+
+priv fn ppw_obs_v3(g: Battle, viewer: u64) -> [u8; 1024] {
+    let out: [u8; 1024] = [0; 1024]
+    observe(g, viewer, false, mut out)
+    out
+}
+
+priv fn ppw_obs_v4(g: Battle, viewer: u64) -> [u8; 1792] {
+    let out: [u8; 1792] = [0; 1792]
+    observe(g, viewer, true, mut out)
+    out
+}
+
+priv fn ppw_obs_eq(a: Battle, av: u64, b: Battle, bv: u64) -> bool {
+    let a3 = ppw_obs_v3(a, av)
+    let b3 = ppw_obs_v3(b, bv)
+    if !std.slice.eq(a3, b3) { return false }
+    let a4 = ppw_obs_v4(a, av)
+    let b4 = ppw_obs_v4(b, bv)
+    std.slice.eq(a4, b4)
+}
+
+priv fn ppw_belief_empty() -> ParsedBelief {
+    let words: [u64; 2] = [BELIEF_POOL, 0]
+    let ef: [f64; 1] = [0.0]
+    let .Some(b) = parse_belief(words, ef[0..0], false) else {
+        assert false
+        return ParsedBelief {}
+    }
+    b
+}
+
+priv fn ppw_belief_pool(cls: u64, ids: [u64]) -> ParsedBelief {
+    let words: Vec<u64> = [BELIEF_POOL, 1, cls, ids.len()]
+    for id in ids { words.push(id) }
+    let ef: [f64; 1] = [0.0]
+    let .Some(b) = parse_belief(words, ef[0..0], false) else {
+        assert false
+        return ParsedBelief {}
+    }
+    b
+}
+
+priv fn ppw_belief_repeat(cls: u64, cid: u64, n: u64) -> ParsedBelief {
+    let ids: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n { ids.push(cid) }
+    ppw_belief_pool(cls, ids)
+}
+
+priv fn ppw_belief_pool2(c1: u64, id1: u64, n1: u64, c2: u64, id2: u64, n2: u64) -> ParsedBelief {
+    let words: Vec<u64> = [BELIEF_POOL, 2, c1, n1]
+    for _ in 0..n1 { words.push(id1) }
+    words.push(c2)
+    words.push(n2)
+    for _ in 0..n2 { words.push(id2) }
+    let ef: [f64; 1] = [0.0]
+    let .Some(b) = parse_belief(words, ef[0..0], false) else {
+        assert false
+        return ParsedBelief {}
+    }
+    b
+}
+
+priv fn ppw_determinize(l: Lane, viewer: u64, belief: ParsedBelief, seed: u64) -> Lane {
+    let .Some(sample) = sample_parsed_lane(l, viewer, belief, seed, false) else {
+        assert false
+        return l
+    }
+    sample
+}
+
+priv fn ppw_hand_ids(p: Player) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(p.cards)
+    for i in 0..p.cards { out.push(p.hand[i] >> 32) }
+    out
+}
+
+priv fn ppw_deck_ids(g: Battle, seat: u64) -> Vec<u64> {
+    let n = g.players[seat].left
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for j in 0..n { out.push(deck_at(g, seat, j) >> 32) }
+    out
+}
+
+priv fn ppw_eq_u64(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn ppw_eq_i64(a: [i64], b: [i64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn ppw_push_unique_u64(mut v: Vec<u64>, x: u64) {
+    for item in v { if item == x { return } }
+    v.push(x)
+}
+
+priv fn ppw_push_unique_vec(mut v: Vec<Vec<u64>>, x: Vec<u64>) {
+    for item in v {
+        if ppw_eq_u64(item, x) { return }
+    }
+    v.push(x.clone())
+}
+
+priv fn ppw_set_hand_card(mut g: Battle, seat: u64, slot: u64, cid: u64, origin: u8, shown: bool) {
+    let old = g.players[seat].hand[slot] >> 32
+    if g.players[seat].hand_watch != 0 && hand_listener(old) { g.players[seat].hand_watch -= 1 }
+    let eid = g.players[seat].held[slot].entity
+    g.players[seat].hand[slot] = definition(cid).packed
+    g.players[seat].held[slot] = CardState { entity: eid, origin }
+    g.players[seat].shown[slot] = bit8(shown)
+    g.players[seat].created[slot] = bit8(origin != 0 && origin != 8)
+    g.players[seat].spells[slot] = 0
+    g.players[seat].boosts[slot] = 0
+    if hand_listener(cid) { g.players[seat].hand_watch += 1 }
+}
+
+priv fn ppw_truncate_hand(mut g: Battle, seat: u64, keep: u64) {
+    while g.players[seat].cards > keep {
+        let last = g.players[seat].cards - 1
+        let cid = g.players[seat].hand[last] >> 32
+        if g.players[seat].hand_watch != 0 && hand_listener(cid) { g.players[seat].hand_watch -= 1 }
+        g.players[seat].cards -= 1
+    }
+}
+
+priv fn ppw_private_copy(cid: u64) -> Lane {
+    let e = ppw_game(cid)
+    e.state.players[0].mana = 3
+    e.state.players[0].held[0].origin = 2
+    e.state.players[0].created[0] = 1
+    e.state.players[0].shown[0] = 0
+    e
+}
+
+priv fn ppw_destroy_board(mut g: Battle, owner: u64, slot: u64, dealer: u64) {
+    let obj = at_board(g, owner, slot)
+    execute_effect(mut g, Frame { seat: byte(dealer) }, Instruction { kind: OP_DESTROY, target: T_ENEMY_UNIT }, obj)
+    finish_damage(mut g)
+    drive(mut g)
+}
+
+priv fn ppw_destroy_first(mut g: Battle) {
+    ppw_destroy_board(mut g, 0, 0, 1)
+}
+
+priv fn ppw_transform_hand(mut g: Battle, seat: u64, slot: u64, replacement: u64) {
+    let obj = hand_ref(g.players[seat], seat, slot)
+    let op = Instruction { kind: OP_TRANSFORM, target: T_OWN_HAND, card: book_index(replacement).to_u16() }
+    execute_effect(mut g, Frame { seat: byte(seat) }, op, obj)
+    drive(mut g)
+}
+
+priv fn ppw_copy_leftmost(mut g: Battle) {
+    let ep = entrypoint(10502110, TR_EVOLVE)
+    assert ep != 0
+    let pc = ep + 1
+    assert PROGRAM[pc].kind == OP_COPY_LEFTMOST_HAND_TO_HAND
+    submit(mut g, Frame { id: 10502110, seat: 0, trigger: TR_EVOLVE, pc: pc.to_u16() })
+    drive(mut g)
+}
+
+priv fn ppw_sample_hand(l: Lane, seed: u64) -> Vec<u64> {
+    let belief = ppw_belief_repeat(3, PPW_A, 40)
+    let w = ppw_determinize(l, 1, belief, seed)
+    ppw_hand_ids(w.state.players[0])
+}
+
+priv fn ppw_set_deck(mut g: Battle, seat: u64, ids: [u64]) {
+    g.players[seat].left = ids.len()
+    for i in 0..ids.len() {
+        deck_set(mut g, seat, i, definition(ids[i]).packed)
+        g.players[seat].deck_prices[i] = DeckPrice {}
+        g.players[seat].boosts_deck[i] = 0
+    }
+    build_bag(mut g, seat)
+}
+
+priv fn ppw_loflad(ids: [u64]) -> Lane {
+    let e = ppw_game(10514110)
+    ppw_set_deck(mut e.state, 1, ids)
+    let ep = entrypoint(10514110, TR_EVOLVE)
+    assert ep != 0
+    submit(mut e.state, Frame { id: 10514110, seat: 0, trigger: TR_EVOLVE, pc: ep.to_u16() })
+    drive(mut e.state)
+    assert e.state.players[0].cards == std.num.min(ids.len(), 6)
+    e
+}
+
+priv fn ppw_boost_hand(mut g: Battle, count: u64) {
+    queue_boost(mut g, 0, count)
+    drive(mut g)
+}
+
+priv fn ppw_mark_private_copy(mut g: Battle, seat: u64, slot: u64, candidates: [u64]) {
+    let grp = next_copy_group(g.players[seat])
+    assert grp != 0
+    let k = grp.to_u64()
+    let pool = copy_groups(g.players[seat], k)
+    pool.begin[k] = pool.used
+    for cid in candidates {
+        pack_face(mut pool, k, CopyFace { token: token(cid).to_u16() })
+    }
+    g.players[seat].copy_pool = pool
+    g.players[seat].shown[slot] = 0
+    g.players[seat].created[slot] = 1
+    g.players[seat].held[slot].origin = 2
+    g.players[seat].held[slot].copy_kind = 1
+    g.players[seat].held[slot].copy_group = grp
+    g.players[seat].has_copies = 1
+}
+
+priv fn ppw_add_hand_cost_mod(mut g: Battle, seat: u64, slot: u64, mode: u8, amount: i64, dur: u8, public: bool) {
+    let c = definition(g.players[seat].hand[slot] >> 32)
+    let op = Instruction { kind: OP_CHANGE_COST, mode, duration: dur }
+    let h = g.players[seat].held[slot]
+    if public { note_price(mut h, op, amount, c.packed & 127) }
+    alter_price(mut h, (c.packed & 127).to_i64(), op, amount, g.turn)
+    g.players[seat].held[slot] = h
+    refresh_price(mut g.players[seat], slot)
+}
+
+priv fn ppw_choose_hand_entity(mut g: Battle, seat: u64, eid: u32) {
+    let obj = object(REF_HAND, seat, eid)
+    let idx: u64 = 99
+    for k in 0..g.request.count {
+        if g.request.objects[k] == obj {
+            idx = k
+            break
+        }
+    }
+    assert idx < 99
+    assert g.step(PPW_CHOICE + idx)
+}
+
+priv fn ppw_fuse_pair(mut g: Battle, seat: u64, fuser_slot: u64, mat_slot: u64) {
+    let mat_eid = g.players[seat].held[mat_slot].entity
+    begin_fusion(mut g, seat, fuser_slot)
+    ppw_choose_hand_entity(mut g, seat, mat_eid)
+    let confirm: u64 = 99
+    for k in 0..g.request.count {
+        if g.request.options[k] == 10 {
+            confirm = k
+            break
+        }
+    }
+    assert confirm < 99
+    assert g.step(PPW_CHOICE + confirm)
+}
+
+priv fn ppw_same_sample(a: Lane, b: Lane) {
+    assert ppw_view_json(a, 1, 0) == ppw_view_json(b, 1, 0)
+    assert public_key(a.state, 1) == public_key(b.state, 1)
+    let belief = ppw_belief_repeat(3, PPW_B, 40)
+    let seeds: [u64; 3] = [7, 13, 88]
+    for seed in seeds {
+        let x = ppw_determinize(a, 1, belief, seed)
+        let y = ppw_determinize(b, 1, belief, seed)
+        let vx = project_live(x, 0, 0)
+        let vy = project_live(y, 0, 0)
+        assert ppw_eq_i64(vx.me.hand, vy.me.hand)
+        assert ppw_hand_info_json(vx.me.hand_info) == ppw_hand_info_json(vy.me.hand_info)
+        assert ppw_board_json(vx.me.board) == ppw_board_json(vy.me.board)
+        assert ppw_destroyed_json(vx.me.destroyed) == ppw_destroyed_json(vy.me.destroyed)
+        assert ppw_grave_info_json(vx.me.graveyard_info) == ppw_grave_info_json(vy.me.graveyard_info)
+        assert ppw_fusions_json(vx.me.fusions) == ppw_fusions_json(vy.me.fusions)
+        assert ppw_obs_eq(x.state, 0, y.state, 0)
+        let rx = x.state.random.clone()
+        let ry = y.state.random.clone()
+        assert rx.below(1000001) == ry.below(1000001)
+    }
+}
+
+priv fn ppw_burn(cid: u64) -> Lane {
+    let e = ppw_game(cid)
+    e.state.tape.enabled = 1
+    while e.state.players[0].cards < 9 {
+        draw_many(mut e.state, 0, 1)
+    }
+    draw_many(mut e.state, 0, 1)
+    drive(mut e.state)
+    let found = false
+    let i: u64 = 0
+    while i < e.state.tape.size {
+        let w0 = e.state.tape.words[i]
+        let w1 = e.state.tape.words[i + 1]
+        if (w0 & 255) == 5 {
+            assert ((w0 >> 33) & 1) == 0
+            assert (w1 & 0xffffffff) == cid
+            found = true
+            break
+        }
+        i += 2
+    }
+    assert found
+    e
+}
+
+priv fn ppw_two_return_choices(source: u64, slot: u64, extra: bool, seed: u64) -> Lane {
+    let me = LiveSide { class_id: 7, pp: 10, max_pp: 10, turns_started: 8 }
+    me.hand.push(10172120)
+    me.hand.push(10071120)
+    me.hand.push(source.to_i64())
+    if extra { me.hand.push(10001110) }
+    for _ in 0..9 { me.deck.push(10001110) }
+    let opp = LiveSide { class_id: 3, turns_started: 7, deck_count: 12 }
+    let e = ppw_build(LiveSpec { seed, turn: .Some(15), first: 0, me, opp })
+    for _ in 0..3 { assert e.state.step(PPW_PLAY) }
+    if e.state.request.count > 0 { assert e.state.step(PPW_CHOICE + slot) }
+    assert e.state.step(PPW_END_TURN)
+    e
+}
+
+priv fn ppw_two_public_puppets(engage: bool, slot: u64, hidden: bool) -> Lane {
+    let me = LiveSide { class_id: 7, pp: 8, max_pp: 8, turns_started: 8 }
+    me.hand.push(10172120)
+    me.hand.push(10071120)
+    if !engage { me.hand.push(10272110) }
+    if hidden { me.hand.push(90071120) }
+    if engage { me.board.push(LiveBoard { kind: "amulet", card: 10602210 }) }
+    me.deck.push(10001110)
+    me.deck.push(10001110)
+    let opp = LiveSide { class_id: 3, turns_started: 7, deck_count: 12 }
+    let e = ppw_build(LiveSpec { turn: .Some(15), first: 0, me, opp })
+    for _ in 0..2 { assert e.state.step(PPW_PLAY) }
+    assert project_live(e, 1, 0).opp.known_hand.len() == 2
+    assert e.state.step(if engage { PPW_EVOLVE } else { PPW_PLAY })
+    assert e.state.step(PPW_CHOICE + slot)
+    assert e.state.step(PPW_END_TURN)
+    e
+}
+
+priv fn ppw_hand_cost(p: Player, slot: u64) -> i64 { (p.hand[slot] & 127).to_i64() }
+priv fn ppw_hand_atk(p: Player, slot: u64) -> i64 { ((p.hand[slot] >> 14) & 127).to_i64() }
+priv fn ppw_hand_hp(p: Player, slot: u64) -> i64 { ((p.hand[slot] >> 7) & 127).to_i64() }
+
+// =========================================================================
+// Batch 1 (tests 1-25)
+// =========================================================================
+
+test "public_worlds::copying_an_enemy_hand_card_does_not_reveal_the_card_before_a_private_transform" {
+    let deck = ppw_game(10912120)
+    let tok = deck.clone()
+    for k in 0..2 {
+        let env = if k == 0 { deck.clone() } else { tok.clone() }
+        let cid: u64 = if k == 0 { 10002120 } else { 90011110 }
+        let orig: u8 = if k == 0 { 0 } else { 7 }
+        ppw_truncate_hand(mut env.state, 1, 1)
+        ppw_set_hand_card(mut env.state, 1, 0, cid, orig, false)
+        ppw_transform_hand(mut env.state, 1, 0, 10001110)
+        env.state.players[0].maximum = 5
+        env.state.players[0].mana = 5
+        assert env.state.step(PPW_PLAY)
+        let last = env.state.players[0].cards - 1
+        assert (env.state.players[0].hand[last] >> 32) == 10001110
+        if k == 0 { deck = env } else { tok = env }
+    }
+    let h0 = ppw_hand_info_json(project_live(deck, 0, 0).me.hand_info)
+    let h1 = ppw_hand_info_json(project_live(tok, 0, 0).me.hand_info)
+    for k in 0..2 {
+        let env = if k == 0 { deck.clone() } else { tok.clone() }
+        let slot = env.state.players[0].cards - 1
+        assert env.state.step(PPW_PLAY + slot)
+        ppw_destroy_board(mut env.state, 0, 1, 1)
+        if k == 0 { deck = env } else { tok = env }
+    }
+    assert ppw_obs_eq(deck.state, 0, tok.state, 0)
+    assert ppw_destroyed_json(project_live(deck, 0, 0).me.destroyed) == ppw_destroyed_json(project_live(tok, 0, 0).me.destroyed)
+    assert h0 == h1
+}
+
+test "public_worlds::a_reanimated_token_does_not_become_a_direct_grant_in_a_destroyed_record" {
+    let e = ppw_game(PPW_A)
+    let obj = summon_via(mut e.state, 0, definition(90071130).packed, 0, true, 7)
+    assert obj != 0
+    let j = locate(e.state, obj)
+    e.state.players[0].board[j].source_token = 1
+    drive(mut e.state)
+    ppw_destroy_first(mut e.state)
+    let snapshot = project_live(e, 1, 0)
+    let restored = ppw_build(snapshot)
+    let prior = ppw_belief_empty()
+    for k in 0..2 {
+        let env = if k == 0 { e.clone() } else { restored.clone() }
+        let viewer: u64 = if k == 0 { 1 } else { 0 }
+        let world = ppw_determinize(env, viewer, prior, 8)
+        let d = project_live(world, 1 - viewer, 0).me.destroyed[0]
+        assert d.origin is .Some(o) && o == "reanimated"
+        assert d.derived && d.token && !d.from_token
+    }
+}
+
+test "public_worlds::resummoning_a_destroyed_token_after_sampling_keeps_the_public_token_origin" {
+    let e = ppw_game(PPW_A)
+    let tok = book_index(90001210).to_u16()
+    let flags: u8 = byte((4 - 1) | 32 | 64)
+    e.state.players[0].history.shrines[0] = LedgerEntry { token: tok, kind: 0, turn: byte(e.state.turn), source: BOOK[tok.to_u64()].countdown, flags, entity: 1 }
+    e.state.players[0].history.prior_deaths[0] = 0
+    e.state.players[0].history.lost = 1
+    let rebuilt = ppw_reload(e, 1, 9)
+    let prior = ppw_belief_empty()
+    let ep = entrypoint(10162130, TR_LAST_WORDS)
+    assert ep != 0
+    for k in 0..2 {
+        let env = if k == 0 { e.clone() } else { rebuilt.clone() }
+        let viewer: u64 = if k == 0 { 1 } else { 0 }
+        let world = ppw_determinize(env, viewer, prior, 3)
+        let owner = 1 - viewer
+        submit(mut world.state, Frame { id: 10162130, seat: byte(owner), trigger: TR_LAST_WORDS, pc: ep.to_u16() })
+        drive(mut world.state)
+        assert world.state.players[owner].count > 0
+        assert world.state.players[owner].board[0].id == 90001210
+        assert (world.state.players[owner].board[0].source_token!=0)
+        assert project_live(world, owner, 0).me.destroyed[0].from_token
+    }
+}
+
+test "public_worlds::copying_a_banished_enemy_cannot_import_its_hidden_token_ancestry" {
+    let env = ppw_game(11064120)
+    assert summon_via(mut env.state, 0, definition(11064120).packed, 0, false, 1) != 0
+    let id = summon_via(mut env.state, 1, definition(10532110).packed, 0, true, 1)
+    assert id != 0
+    let j = locate(env.state, id)
+    env.state.players[1].board[j].source_token = 1
+    env.state.players[1].perm[j].transformed = 1
+    drive(mut env.state)
+    let rebuilt = ppw_reload(env, 0, 0)
+    for k in 0..2 {
+        let e = if k == 0 { env.clone() } else { rebuilt.clone() }
+        remove_board(mut e.state, 1, 0, 1)
+        drive(mut e.state)
+        assert e.state.players[0].count == 2
+        assert e.state.players[0].board[1].id == 10532110
+        if k == 0 { env = e } else { rebuilt = e }
+    }
+    assert locate(env.state, id) == 5
+    assert ppw_board_json(project_live(env, 0, 0).me.board) == ppw_board_json(project_live(rebuilt, 0, 0).me.board)
+    for k in 0..2 {
+        let e = if k == 0 { env.clone() } else { rebuilt.clone() }
+        ppw_destroy_board(mut e.state, 0, 1, 1)
+        assert !project_live(e, 0, 0).me.destroyed[0].token
+    }
+}
+
+priv fn ppw_persp_play(other: u64) -> Lane {
+    let e = ppw_game(10912120)
+    ppw_truncate_hand(mut e.state, 1, 2)
+    ppw_set_hand_card(mut e.state, 1, 0, 10001110, 0, false)
+    ppw_set_hand_card(mut e.state, 1, 1, other, 0, false)
+    e.state.players[0].mana = 5
+    e.state.random = SeedTable.new().seed(1)
+    e.state.seeded = 1
+    assert e.state.step(PPW_PLAY)
+    let last = e.state.players[0].cards - 1
+    assert (e.state.players[0].hand[last] >> 32) == 10001110
+    e
+}
+
+test "public_worlds::perspective_switch_cannot_recover_the_uncopied_enemy_hand" {
+    let x = ppw_persp_play(PPW_A)
+    let y = ppw_persp_play(PPW_B)
+    assert ppw_view_json(x, 0, 1) == ppw_view_json(y, 0, 1)
+    let belief = ppw_belief_pool2(1, 10001110, 40, 3, PPW_FOOL, 40)
+    let a = ppw_determinize(x, 0, belief, 13)
+    let b = ppw_determinize(y, 0, belief, 13)
+    assert ppw_view_json(a, 1, 1) == ppw_view_json(b, 1, 1)
+    for seed in 0..32 {
+        let wa = ppw_determinize(a, 1, belief, seed)
+        let wb = ppw_determinize(b, 1, belief, seed)
+        let wx = ppw_determinize(x, 1, belief, seed)
+        let wy = ppw_determinize(y, 1, belief, seed)
+        let sa = wa.state.players[0].hand[wa.state.players[0].cards - 1] >> 32
+        let sb = wb.state.players[0].hand[wb.state.players[0].cards - 1] >> 32
+        let sx = wx.state.players[0].hand[wx.state.players[0].cards - 1] >> 32
+        let sy = wy.state.players[0].hand[wy.state.players[0].cards - 1] >> 32
+        assert sa == sb
+        assert sx == 10001110 || sx == PPW_A
+        assert sy == 10001110 || sy == PPW_B
+    }
+}
+
+test "public_worlds::random_deck_copies_sample_physical_cards_without_replacement" {
+    let cases: [[u64; 6]; 2] = [
+        [PPW_A, PPW_B, PPW_FOOL, 10002120, 10001110, 10514110],
+        [PPW_A, PPW_A, PPW_B, PPW_B, PPW_B, PPW_FOOL],
+    ]
+    for ci in 0..2 {
+        let ids: Vec<u64> = []
+        for x in cases[ci] { ids.push(x) }
+        let e = ppw_loflad(ids)
+        let rev: Vec<u64> = []
+        let r = ids.len()
+        while r > 0 {
+            r -= 1
+            rev.push(ids[r])
+        }
+        let reversed = ppw_loflad(rev)
+        ids.sort()
+        let orders: Vec<Vec<u64>> = []
+        for seed in 0..32 {
+            let drawn = ppw_sample_hand(e, seed)
+            assert ppw_eq_u64(drawn, ppw_sample_hand(reversed, seed))
+            ppw_push_unique_vec(mut orders, drawn)
+            drawn.sort()
+            assert ppw_eq_u64(drawn, ids)
+        }
+        assert orders.len() > 1
+    }
+}
+
+priv fn ppw_check_loflad_hand(g: Battle, owner: u64, discount: i64) {
+    let p: view Player = g.players[owner]
+    assert p.cards == 6
+    for i in 0..6 {
+        assert (p.shown[i]==0)
+        let base = (definition(p.hand[i] >> 32).packed & 127).to_i64()
+        let expected = std.num.max(base - discount, 0)
+        assert ppw_hand_cost(p, i) == expected
+    }
+}
+
+test "public_worlds::loflad_super_evolution_discounts_every_sample_without_revealing_the_draw" {
+    let raw = "{\"turn\":17,\"first\":0,\"me\":{\"class_id\":1,\"turns_started\":9,\"pp\":9,\"max_pp\":9,\"evo\":1,\"super_evo\":1,\"hand\":[10514110],\"deck\":[10011130,10011130]},\"opp\":{\"class_id\":3,\"deck_count\":8}}"
+    let prior = ppw_belief_empty()
+    let acts: [u64; 2] = [PPW_EVOLVE, PPW_SUPER_EVOLVE]
+    let discs: [i64; 2] = [0, 1]
+    let opp_deck: [u64; 8] = [PPW_A, PPW_B, PPW_FOOL, PPW_A, PPW_B, PPW_FOOL, 10002120, 10001110]
+    for k in 0..2 {
+        let e = ppw_live(raw)
+        ppw_set_deck(mut e.state, 1, opp_deck)
+        assert e.state.step(PPW_PLAY)
+        assert e.state.step(acts[k])
+        ppw_check_loflad_hand(e.state, 0, discs[k])
+        let public = project_live(e, 1, 0)
+        assert public.opp.hand.is_empty() && public.opp.known_hand.is_empty()
+        let rebuilt = ppw_build(public)
+        for seed in 0..8 {
+            ppw_check_loflad_hand(ppw_determinize(e, 1, prior, seed).state, 0, discs[k])
+            ppw_check_loflad_hand(ppw_determinize(rebuilt, 0, prior, seed).state, 1, discs[k])
+        }
+    }
+}
+
+test "public_worlds::playing_a_card_from_loflads_six_copies_preserves_the_other_five" {
+    let raw = "{\"turn\":17,\"first\":0,\"me\":{\"class_id\":1,\"turns_started\":9,\"pp\":9,\"max_pp\":9,\"super_evo\":1,\"hand\":[10514110],\"deck\":[10011130]},\"opp\":{\"class_id\":3,\"deck_count\":6}}"
+    let seconds: [u64; 2] = [PPW_A, 10002120]
+    for second in seconds {
+        let env = ppw_live(raw)
+        let ids: [u64; 6] = [10002120, PPW_B, PPW_FOOL, second, 10001110, 10032310]
+        ppw_set_deck(mut env.state, 1, ids)
+        assert env.state.step(PPW_PLAY)
+        assert env.state.step(PPW_SUPER_EVOLVE)
+        let expected: Vec<u64> = []
+        for i in 1..6 { expected.push(ids[i]) }
+        expected.sort()
+        let ref_wire = ""
+        let has_ref = false
+        let pool = ppw_belief_repeat(1, 10011130, 40)
+        for slot in 0..env.state.players[0].cards {
+            if (env.state.players[0].hand[slot] >> 32) != 10002120 { continue }
+            let e = env.clone()
+            assert e.state.step(PPW_PLAY + slot)
+            let visible = project_live(e, 1, 4)
+            assert visible.opp.copy_constraints.len() == 5
+            let rev_has = false
+            for rv in visible.opp.revealed { if rv == 10002120 { rev_has = true } }
+            assert !rev_has
+            let wire = ""
+            emit_LiveSpec(visible, mut wire)
+            if has_ref { assert wire == ref_wire } else { ref_wire = wire
+                has_ref = true }
+            let rebuilt = ppw_live(ref_wire)
+            for k in 0..2 {
+                let input = if k == 0 { e.clone() } else { rebuilt.clone() }
+                let seat: u64 = if k == 0 { 1 } else { 0 }
+                for seed in 0..16 {
+                    let world = ppw_determinize(input, seat, pool, seed)
+                    let p = world.state.players[1 - seat]
+                    let got = ppw_hand_ids(p)
+                    got.sort()
+                    assert ppw_eq_u64(got, expected)
+                    for i in 0..p.cards {
+                        let base = (definition(p.hand[i] >> 32).packed & 127).to_i64()
+                        assert ppw_hand_cost(p, i) == std.num.max(base - 1, 0)
+                    }
+                }
+            }
+        }
+        assert has_ref
+    }
+}
+
+test "public_worlds::discounts_on_face_down_draws_survive_sampling_without_fixing_their_names" {
+    let prior = ppw_belief_repeat(3, PPW_B, 40)
+    let cids: [u64; 3] = [10504110, 10853310, 10853310]
+    let turns_arr: [u64; 3] = [8, 8, 3]
+    let choices: [u64; 3] = [1, 0, 0]
+    let discs: [i64; 3] = [8, 1, 0]
+    let b_cost = (definition(PPW_B).packed & 127).to_i64()
+    for ci in 0..3 {
+        let cid = cids[ci]
+        let turns = turns_arr[ci]
+        let choice = choices[ci]
+        let discount = discs[ci]
+        let e = ppw_game(PPW_A)
+        e.state.players[0].turns = turns
+        e.state.players[0].mana = turns
+        e.state.players[0].maximum = turns
+        ppw_set_hand_card(mut e.state, 0, 0, cid, 0, false)
+        assert e.state.step(PPW_PLAY)
+        assert e.state.step(PPW_CHOICE + choice)
+        let n = e.state.players[0].cards
+        assert n >= 2
+        for j in 0..2 {
+            let slot = n - 1 - j
+            let base = (definition(e.state.players[0].hand[slot] >> 32).packed & 127).to_i64()
+            assert ppw_hand_cost(e.state.players[0], slot) == std.num.max(base - discount, 0)
+        }
+        let spec = project_live(e, 1, 0)
+        assert spec.opp.hand.is_empty() && spec.opp.known_hand.is_empty()
+        let opp_wire = ppw_side_json(spec.opp)
+        let restored = ppw_build(spec)
+        for k in 0..2 {
+            let input = if k == 0 { e.clone() } else { restored.clone() }
+            let who: u64 = if k == 0 { 1 } else { 0 }
+            let world = ppw_determinize(input, who, prior, 9)
+            assert ppw_side_json(project_live(world, who, 0).opp) == opp_wire
+            let own_p = world.state.players[1 - who]
+            for rev_i in 0..own_p.cards {
+                let slot = own_p.cards - 1 - rev_i
+                assert (own_p.hand[slot] >> 32) == PPW_B
+                let exp = if rev_i < 2 { std.num.max(b_cost - discount, 0) } else { b_cost }
+                assert ppw_hand_cost(own_p, slot) == exp
+            }
+            if cid == 10504110 {
+                assert set_scenario_order(mut world.state, world.state.first.to_i64(), (1 - who).to_i64(), world.state.turn.to_i64())
+                world.state.players[1 - who].mana = 2
+                let m = world.state.mask()
+                assert m.contains(PPW_PLAY)
+                assert m.contains(PPW_PLAY + 1)
+                assert world.state.step(PPW_PLAY)
+                assert world.state.players[1 - who].mana == 0
+                assert ppw_hand_cost(world.state.players[1 - who], 0) == 2
+                let again = ppw_determinize(world, who, prior, 12)
+                assert ppw_hand_cost(again.state.players[1 - who], 0) == 2
+            }
+        }
+    }
+}
+
+test "public_worlds::goddess_clones_keep_the_sampled_identity_of_each_leftmost_card" {
+    let e = ppw_loflad([PPW_A, PPW_B, PPW_FOOL, 10002120, 10001110, 10514110])
+    ppw_copy_leftmost(mut e.state)
+    for seed in 0..32 {
+        let h = ppw_sample_hand(e, seed)
+        assert h.len() == 9
+        for i in 0..3 { assert h[i] == h[6 + i] }
+    }
+}
+
+test "public_worlds::own_reload_keeps_public_copy_candidates_and_their_cost_evidence" {
+    let env = ppw_game(10001110)
+    env.state.players[0].maximum = 5
+    env.state.players[0].mana = 5
+    ppw_set_hand_card(mut env.state, 0, 0, 10803110, 0, false)
+    assert summon_via(mut env.state, 0, definition(10002120).packed, 0, true, 2) != 0
+    drive(mut env.state)
+    ppw_destroy_first(mut env.state)
+    assert env.state.step(PPW_PLAY)
+    let freeze = Instruction { kind: OP_CHANGE_COST, target: T_ALL_ENEMY_HAND, amount: 1, mode: COST_ADD, duration: DUR_UNTIL_END_OF_OPPONENT_TURN }
+    let f = Frame { id: 90044310, seat: 1, trigger: TR_PLAY }
+    for j in 0..env.state.players[0].cards {
+        execute_effect(mut env.state, f, freeze, hand_ref(env.state.players[0], 0, j))
+    }
+    drive(mut env.state)
+    let other = ppw_reload(env, 0, 4)
+    for k in 0..2 {
+        let e = if k == 0 { env.clone() } else { other.clone() }
+        assert e.state.step(PPW_PLAY)
+        let opp = project_live(e, 1, 9).opp
+        let n = e.state.players[0].cards
+        assert opp.hidden_costs.len() == n - 1
+        assert opp.copy_constraints.len() == 1
+        assert opp.copy_constraints[0].candidates.len() == 1 && opp.copy_constraints[0].candidates[0] == 10002120
+        assert opp.copy_constraints[0].cost_modifiers.len() == 1
+        for i in 0..n {
+            let base = (definition(e.state.players[0].hand[i] >> 32).packed & 127).to_i64()
+            assert ppw_hand_cost(e.state.players[0], i) == base + 1
+        }
+        if k == 0 { env = e } else { other = e }
+    }
+    assert ppw_hidden_costs_json(project_live(env, 1, 7).opp.hidden_costs) == ppw_hidden_costs_json(project_live(other, 1, 7).opp.hidden_costs)
+    assert ppw_copy_constraints_json(project_live(env, 1, 7).opp.copy_constraints) == ppw_copy_constraints_json(project_live(other, 1, 7).opp.copy_constraints)
+}
+
+priv fn ppw_retire_setup(played: u64, last: u64, public: bool) -> Lane {
+    let e = ppw_loflad([PPW_A, PPW_B, PPW_FOOL, 10001110, 10514110, 10032310])
+    let n = e.state.players[1].left
+    deck_set(mut e.state, 1, n, definition(last).packed)
+    e.state.players[1].left = n + 1
+    build_bag(mut e.state, 1)
+    let grp = e.state.players[0].held[0].copy_group.to_u64()
+    assert grp != 0
+    pack_face(mut e.state.players[0].copy_pool, grp, CopyFace { token: token(last).to_u16() })
+    let idx = e.state.players[0].cards
+    e.state.entities += 1
+    e.state.players[0].hand[idx] = definition(played).packed
+    e.state.players[0].held[idx] = CardState { entity: e.state.entities.to_u32(), origin: 0 }
+    e.state.players[0].shown[idx] = bit8(public)
+    e.state.players[0].created[idx] = 0
+    e.state.players[0].cards += 1
+    if hand_listener(played) { e.state.players[0].hand_watch += 1 }
+    e.state.players[0].mana = 8
+    e.state.players[0].maximum = 8
+    e
+}
+
+test "public_worlds::a_private_source_pool_cannot_signal_its_contents_by_retiring_the_copy_tag" {
+    let played_arr: [u64; 2] = [90021320, 10002120]
+    let extra_arr: [u64; 2] = [10133310, 10002120]
+    let pub_arr: [bool; 2] = [true, false]
+    for ci in 0..2 {
+        let a = ppw_retire_setup(played_arr[ci], 10001110, pub_arr[ci])
+        let b = ppw_retire_setup(played_arr[ci], extra_arr[ci], pub_arr[ci])
+        assert ppw_view_json(a, 0, 3) == ppw_view_json(b, 0, 3)
+        assert a.state.step(PPW_PLAY + 6)
+        assert b.state.step(PPW_PLAY + 6)
+        assert project_live(a, 0, 3).me.copy_constraints.len() == project_live(b, 0, 3).me.copy_constraints.len()
+        assert ppw_view_json(a, 0, 3) == ppw_view_json(b, 0, 3)
+        assert public_key(a.state, 0) == public_key(b.state, 0)
+    }
+}
+
+test "public_worlds::an_own_copy_does_not_export_the_other_players_deck_candidates" {
+    let e = ppw_loflad([PPW_A, PPW_B, PPW_FOOL, 10001110, 10002120, 10514110])
+    ppw_copy_leftmost(mut e.state)
+    let v = project_live(e, 0, 5)
+    assert v.me.copy_constraints.len() == 9
+    for c in v.me.copy_constraints { assert c.candidates.is_empty() }
+    assert v.me.copy_constraints[6].same_as is .Some(sa) && sa == 0
+    let v_wire = ""
+    emit_LiveSpec(v, mut v_wire)
+    let me_wire = ppw_side_json(v.me)
+    let rebuilt = ppw_live(v_wire)
+    assert ppw_side_json(project_live(rebuilt, 0, 5).me) == me_wire
+    for c in project_live(rebuilt, 1, 5).opp.copy_constraints { assert c.candidates.is_empty() }
+    let other = e.clone()
+    let grp = other.state.players[0].held[0].copy_group.to_u64()
+    let pool = copy_groups(other.state.players[0], grp)
+    pool.begin[grp] = pool.used
+    for _ in 0..12 { pack_face(mut pool, grp, CopyFace { token: token(PPW_B).to_u16() }) }
+    other.state.players[0].copy_pool = pool
+    assert ppw_view_json(other, 0, 5) == v_wire
+}
+
+test "public_worlds::public_reconstruction_preserves_the_deck_owners_copy_constraints" {
+    let e = ppw_loflad([PPW_A, PPW_B, PPW_FOOL, 10002120, 10001110, 10514110])
+    ppw_copy_leftmost(mut e.state)
+    let v = project_live(e, 1, 3)
+    assert v.opp.hand_hidden == 9
+    assert v.opp.hand.is_empty() && v.opp.known_hand.is_empty()
+    let opp_wire = ppw_side_json(v.opp)
+    let wire = ""
+    emit_LiveSpec(v, mut wire)
+    let rebuilt = ppw_live(wire)
+    assert ppw_side_json(project_live(rebuilt, 0, 3).opp) == opp_wire
+    let belief = ppw_belief_repeat(3, PPW_A, 40)
+    for seed in 0..32 {
+        let world = ppw_determinize(rebuilt, 0, belief, seed)
+        let sampled = ppw_hand_ids(world.state.players[1])
+        assert ppw_eq_u64(sampled, ppw_sample_hand(e, seed))
+    }
+}
+
+test "public_worlds::a_face_down_copy_carries_only_its_later_visible_cost_and_boosts_after_reload" {
+    let e = ppw_loflad([PPW_A, PPW_B, 10001110])
+    for i in 0..e.state.players[0].cards {
+        e.state.players[0].held[i].copy_kind = 1
+    }
+    ppw_add_hand_cost_mod(mut e.state, 0, 0, COST_ADD, 1, DUR_UNTIL_END_OF_OPPONENT_TURN, true)
+    ppw_add_hand_cost_mod(mut e.state, 0, 0, COST_ADD, 1, DUR_UNTIL_END_OF_OPPONENT_TURN, false)
+    e.state.players[0].boosts[0] += 2
+    e.state.players[0].held[0].public_evo += 2
+    ppw_boost_hand(mut e.state, 3)
+    ppw_copy_leftmost(mut e.state)
+    let belief = ppw_belief_repeat(3, PPW_A, 40)
+    let restored = ppw_reload(e, 1, 0)
+    for k in 0..2 {
+        let env = if k == 0 { e.clone() } else { restored.clone() }
+        let who: u64 = if k == 0 { 1 } else { 0 }
+        for seed in 0..8 {
+            env = ppw_determinize(env, who, belief, seed)
+            let p = env.state.players[1 - who]
+            assert (p.hand[0] >> 32) == (p.hand[3] >> 32)
+            let slots: [u64; 2] = [0, 3]
+            for i in slots {
+                let cid = p.hand[i] >> 32
+                let count: u8 = if cid == PPW_B { 3 } else { 0 }
+                assert p.spells[i] == count && p.boosts[i] == 2
+                let wprices = wire_prices(p.held[i].cost, p.held[i].baseline, p.held[i].reset_at, env.state, who)
+                assert wprices.len() == 1
+                assert wprices[0].duration == "until_end_of_opponent_turn"
+            }
+        }
+    }
+}
+
+test "public_worlds::private_copy_evidence_does_not_report_the_anonymous_position_even_after_a_reload" {
+    let e = ppw_game(PPW_A)
+    let f = e.clone()
+    ppw_transform_hand(mut e.state, 0, 0, 10001110)
+    ppw_transform_hand(mut f.state, 0, 3, 10001110)
+    assert ppw_view_json(e, 1, 0) == ppw_view_json(f, 1, 0)
+    let r = ppw_reload(f, 1, 0)
+    let belief = ppw_belief_repeat(3, PPW_A, 40)
+    for seed in 0..16 {
+        let x = ppw_determinize(r, 0, belief, seed)
+        let ids = ppw_hand_ids(x.state.players[1])
+        assert ppw_eq_u64(ids, ppw_sample_hand(e, seed))
+    }
+}
+
+test "public_worlds::goddess_copies_of_hidden_draws_do_not_spend_three_more_deck_cards" {
+    let e = ppw_game(PPW_A)
+    ppw_copy_leftmost(mut e.state)
+    let pool: Vec<u64> = []
+    for _ in 0..20 { pool.push(PPW_A) }
+    for _ in 0..20 { pool.push(PPW_B) }
+    let belief = ppw_belief_pool(3, pool)
+    for seed in 0..32 {
+        let world = ppw_determinize(e, 1, belief, seed)
+        let p = world.state.players[0]
+        let ids = ppw_hand_ids(p)
+        let n = ids.len()
+        for i in 0..3 { assert ids[i] == ids[n - 3 + i] }
+        let a_count: u64 = 0
+        for i in 0..(n - 3) { if ids[i] == PPW_A { a_count += 1 } }
+        for j in 0..p.left { if (deck_at(world.state, 0, j) >> 32) == PPW_A { a_count += 1 } }
+        assert (n - 3) + p.left == 40
+        assert a_count == 20
+    }
+}
+
+test "public_worlds::goddess_cannot_locate_a_preceding_private_transform" {
+    let a = ppw_game(PPW_A)
+    let b = a.clone()
+    ppw_transform_hand(mut a.state, 0, 0, 10001110)
+    ppw_copy_leftmost(mut a.state)
+    ppw_transform_hand(mut b.state, 0, 3, 10001110)
+    ppw_copy_leftmost(mut b.state)
+    ppw_same_sample(a, b)
+    for seed in 0..32 {
+        let h = ppw_sample_hand(a, seed)
+        let n = h.len()
+        for i in 0..3 { assert h[i] == h[n - 3 + i] }
+        let hit: u64 = 0
+        for i in 0..(n - 3) { if h[i] == 10001110 { hit += 1 } }
+        assert hit == 1
+    }
+}
+
+test "public_worlds::two_different_destroyed_names_must_stay_different_in_every_world" {
+    let e = ppw_game(10572310)
+    let cids: [u64; 3] = [PPW_A, PPW_A, PPW_B]
+    for cid in cids {
+        assert summon_via(mut e.state, 0, definition(cid).packed, 0, false, 1) != 0
+        drive(mut e.state)
+        ppw_destroy_first(mut e.state)
+    }
+    let ep = entrypoint(10572310, TR_PLAY)
+    assert ep != 0 && PROGRAM[ep + 1].kind == OP_COPY_DESTROYED_FOLLOWERS_TO_HAND
+    submit(mut e.state, Frame { id: 10572310, seat: 0, trigger: TR_PLAY, pc: (ep + 1).to_u16() })
+    drive(mut e.state)
+    for seed in 0..32 {
+        let h = ppw_sample_hand(e, seed)
+        let n = h.len()
+        let names: Vec<u64> = [h[n - 2], h[n - 1]]
+        names.sort()
+        assert names[0] == PPW_A && names[1] == PPW_B
+    }
+}
+
+test "public_worlds::copies_of_deck_copies_preserve_owner_only_candidate_visibility" {
+    let env = ppw_game(10514110)
+    ppw_truncate_hand(mut env.state, 0, 0)
+    let ep = entrypoint(10514110, TR_EVOLVE)
+    assert ep != 0 && PROGRAM[ep + 1].kind == OP_COPY_RANDOM_ENEMY_DECK_TO_HAND
+    submit(mut env.state, Frame { id: 10514110, seat: 0, trigger: TR_EVOLVE, pc: (ep + 1).to_u16() })
+    drive(mut env.state)
+    assert env.state.players[0].cards == 6
+    ppw_copy_leftmost(mut env.state)
+    assert env.state.players[0].cards == 9
+    let belief = ppw_belief_pool2(1, 10001110, 40, 3, PPW_A, 40)
+    let a = ppw_determinize(env, 0, belief, 13)
+    let b = ppw_determinize(env, 1, belief, 13)
+    let nested = ppw_determinize(a, 1, belief, 13)
+    for k in 0..3 {
+        let g = if k == 0 { env.state.clone() } else if k == 1 { a.state.clone() } else { b.state.clone() }
+        for i in 0..g.players[0].cards { assert (g.players[0].hand[i] >> 32) == 10002120 }
+    }
+    for i in 0..nested.state.players[0].cards { assert (nested.state.players[0].hand[i] >> 32) == 10001110 }
+}
+
+test "public_worlds::public_copy_inherits_visible_modifiers_only_and_keeps_their_expiry" {
+    let e = ppw_game(10001110)
+    ppw_truncate_hand(mut e.state, 0, 1)
+    e.state.players[0].shown[0] = 1
+    ppw_add_hand_cost_mod(mut e.state, 0, 0, COST_ADD, 1, DUR_UNTIL_END_OF_OPPONENT_TURN, true)
+    ppw_add_hand_cost_mod(mut e.state, 0, 0, COST_ADD, 1, DUR_UNTIL_END_OF_OPPONENT_TURN, false)
+    e.state.players[0].spells[0] = 4
+    e.state.players[0].held[0].public_boost = 2
+    ppw_copy_leftmost(mut e.state)
+    let base_cost = (definition(10001110).packed & 127).to_i64()
+    assert e.state.players[0].cards == 2
+    assert ppw_hand_cost(e.state.players[0], 1) == base_cost + 2
+    let belief = ppw_belief_repeat(3, PPW_A, 40)
+    let b0 = ppw_reload(e, 0, 1)
+    let b1 = ppw_reload(e, 1, 1)
+    for k in 0..3 {
+        let branch = if k == 0 { e.clone() } else if k == 1 { b0.clone() } else { b1.clone() }
+        let owner: u64 = if k == 2 { 1 } else { 0 }
+        let sample = ppw_determinize(branch, 1 - owner, belief, 3)
+        let p = sample.state.players[owner]
+        for i in 0..p.cards {
+            assert p.spells[i] == 2
+            assert ppw_hand_cost(p, i) == base_cost + 1
+            let wp = wire_prices(p.held[i].cost, p.held[i].baseline, p.held[i].reset_at, sample.state, 1 - owner)
+            assert wp.len() == 1
+            assert wp[0].duration == "until_end_of_opponent_turn"
+        }
+    }
+}
+
+test "public_worlds::a_private_hand_transform_does_not_name_its_sacrifice_after_play_or_death" {
+    let e = ppw_game(10001110)
+    e.state.players[0].mana = 3
+    let transformed = e.clone()
+    transformed.state.players[0].held[0].origin = 7
+    transformed.state.players[0].created[0] = 1
+    ppw_transform_hand(mut transformed.state, 0, 0, 10001110)
+    let copy = ppw_reload(transformed, 0, 0)
+    assert e.state.step(PPW_PLAY)
+    assert transformed.state.step(PPW_PLAY)
+    assert copy.state.step(PPW_PLAY)
+    assert ppw_board_json(project_live(e, 1, 0).opp.board) == ppw_board_json(project_live(transformed, 1, 0).opp.board)
+    assert ppw_obs_eq(e.state, 1, transformed.state, 1)
+    let board = ppw_reload(transformed, 0, 0)
+    ppw_destroy_first(mut e.state)
+    ppw_destroy_first(mut transformed.state)
+    ppw_destroy_first(mut copy.state)
+    ppw_destroy_first(mut board.state)
+    let e_opp_dest = ppw_destroyed_json(project_live(e, 1, 0).opp.destroyed)
+    for k in 0..3 {
+        let env = if k == 0 { transformed.clone() } else if k == 1 { copy.clone() } else { board.clone() }
+        assert project_live(env, 0, 0).me.destroyed[0].token
+        assert ppw_destroyed_json(project_live(env, 1, 0).opp.destroyed) == e_opp_dest
+    }
+    assert ppw_obs_eq(e.state, 1, transformed.state, 1)
+}
+
+test "public_worlds::an_effect_copy_is_public_even_when_the_original_was_a_hidden_hand_copy" {
+    let cids: [u64; 2] = [10711110, 11024110]
+    let prior = ppw_belief_empty()
+    for cid in cids {
+        let plain = ppw_game(cid)
+        let hidden = ppw_private_copy(cid)
+        let pub0 = ""
+        let pub1 = ""
+        for k in 0..2 {
+            let e = if k == 0 { plain.clone() } else { hidden.clone() }
+            e.state.players[0].mana = 10
+            assert e.state.step(PPW_PLAY)
+            assert e.state.players[0].count == 2
+            let spec = project_live(e, 1, 0)
+            let bjson = ppw_board_json(spec.opp.board)
+            if k == 0 { pub0 = bjson } else { pub1 = bjson }
+            let owner = ppw_reload(e, 0, 0)
+            let enemy = ppw_build(spec)
+            let sample = ppw_determinize(e, 1, prior, 92)
+            for m in 0..4 {
+                let st = if m == 0 { e.clone() } else if m == 1 { owner.clone() } else if m == 2 { enemy.clone() } else { sample.clone() }
+                let seat: u64 = if m == 2 { 1 } else { 0 }
+                ppw_destroy_board(mut st.state, seat, 1, 1 - seat)
+                let opp = project_live(st, 1 - seat, 0).opp
+                assert opp.destroyed[0].derived
+                assert !opp.destroyed[0].private_copy && !opp.destroyed[0].from_token
+                assert opp.graveyard_info[0].origin is .Some(_)
+                let v3 = ppw_obs_v3(st.state, 1 - seat)
+                assert (v3[402] & 16) != 0
+                let again = ppw_reload(st, seat, 0)
+                assert project_live(again, 1, 0).opp.destroyed[0].derived
+            }
+            if k == 0 { plain = e } else { hidden = e }
+        }
+        assert pub0 == pub1
+        assert public_key(plain.state, 1) == public_key(hidden.state, 1)
+    }
+}
+
+test "public_worlds::resummoned_amulets_do_not_look_like_concealed_hand_copies" {
+    let e = ppw_game(PPW_A)
+    let tok = book_index(10662210).to_u16()
+    let flags: u8 = byte(5 - 1)
+    e.state.players[0].history.shrines[0] = LedgerEntry { token: tok, kind: 0, turn: byte(e.state.turn), source: BOOK[tok.to_u64()].countdown, flags, entity: 1 }
+    e.state.players[0].history.prior_deaths[0] = 0
+    e.state.players[0].history.lost = 1
+    let ep = entrypoint(10162130, TR_LAST_WORDS)
+    assert ep != 0
+    submit(mut e.state, Frame { id: 10162130, seat: 0, trigger: TR_LAST_WORDS, pc: ep.to_u16() })
+    drive(mut e.state)
+    assert e.state.players[0].board[0].id == 10662210
+    mark_dead(mut e.state, 0, 0, 4)
+    finish_damage(mut e.state)
+    drive(mut e.state)
+    let opp_d = project_live(e, 1, 0).opp.destroyed
+    let me_d = project_live(e, 0, 0).me.destroyed
+    assert opp_d[opp_d.len() - 1].derived
+    assert !me_d[me_d.len() - 1].private_copy
+}
+
+test "public_worlds::owner_rebuild_keeps_a_private_copy_through_play_and_death" {
+    let e = ppw_private_copy(10001110)
+    let hand = ppw_reload(e, 0, 0)
+    assert e.state.step(PPW_PLAY)
+    assert hand.state.step(PPW_PLAY)
+    assert ppw_board_json(project_live(e, 0, 0).me.board) == ppw_board_json(project_live(hand, 0, 0).me.board)
+    let board = ppw_reload(e, 0, 0)
+    for k in 0..3 {
+        let env = if k == 0 { e.clone() } else if k == 1 { hand.clone() } else { board.clone() }
+        ppw_destroy_first(mut env.state)
+        assert project_live(env, 0, 0).me.destroyed[0].derived
+        assert !project_live(env, 1, 0).opp.destroyed[0].derived
+        let again = ppw_reload(env, 0, 0)
+        assert !project_live(again, 1, 0).opp.destroyed[0].derived
+    }
+}
+
+// =========================================================================
+// Batch 2 (tests 26-50)
+// =========================================================================
+
+test "public_worlds::public_board_key_does_not_disclose_a_private_hand_copy" {
+    let cids: [u64; 2] = [10001110, 10002210]
+    for cid in cids {
+        let real = ppw_game(cid)
+        real.state.players[0].mana = 3
+        let copy = ppw_private_copy(cid)
+        assert real.state.step(PPW_PLAY)
+        assert copy.state.step(PPW_PLAY)
+        assert ppw_board_json(project_live(real, 1, 0).opp.board) == ppw_board_json(project_live(copy, 1, 0).opp.board)
+        assert public_key(real.state, 1) == public_key(copy.state, 1)
+        assert public_key(real.state, 0) != public_key(copy.state, 0)
+    }
+}
+
+test "public_worlds::bouncing_a_card_preserves_visible_origins_without_identifying_private_copies" {
+    let real = ppw_game(10001110)
+    real.state.players[0].mana = 3
+    let copy = ppw_private_copy(10001110)
+    let added = real.clone()
+    added.state.players[0].held[0].origin = 2
+    added.state.players[0].created[0] = 1
+    added.state.players[0].shown[0] = 1
+    let forced = added.clone()
+    ppw_truncate_hand(mut forced.state, 0, 1)
+    for k in 0..4 {
+        let e = if k == 0 { real.clone() } else if k == 1 { copy.clone() } else if k == 2 { added.clone() } else { forced.clone() }
+        assert e.state.step(PPW_PLAY)
+        let obj = at_board(e.state, 0, 0)
+        bounce(mut e.state, Frame { seat: 0 }, obj, false)
+        drive(mut e.state)
+        if k == 0 { real = e } else if k == 1 { copy = e } else if k == 2 { added = e } else { forced = e }
+    }
+    ppw_same_sample(real, copy)
+    let prior = ppw_belief_empty()
+    for k in 0..4 {
+        let e = if k == 0 { real.clone() } else if k == 1 { copy.clone() } else if k == 2 { added.clone() } else { forced.clone() }
+        let exp_gen = k == 3
+        let spec = project_live(e, 1, 0)
+        let restored = ppw_build(spec)
+        for m in 0..2 {
+            let input = if m == 0 { e.clone() } else { restored.clone() }
+            let viewer: u64 = if m == 0 { 1 } else { 0 }
+            let world = ppw_determinize(input, viewer, prior, 31)
+            let p = world.state.players[1 - viewer]
+            let last = p.cards - 1
+            assert (p.shown[last]!=0)
+            if exp_gen {
+                assert p.held[last].origin == 2 || (p.created[last]!=0)
+            } else {
+                assert p.held[last].origin == 0 && (p.created[last]==0)
+            }
+            assert (p.held[last].source_token==0)
+        }
+    }
+    assert public_key(real.state, 1) != public_key(added.state, 1)
+    let hi = project_live(added, 0, 0).me.hand_info
+    assert hi[hi.len() - 1].origin is .Some(o) && o == "private_grant"
+}
+
+test "public_worlds::destroyed_copy_does_not_disclose_its_private_origin_to_opposing_observations" {
+    let real = ppw_game(10001110)
+    real.state.players[0].mana = 3
+    let copy = ppw_private_copy(10001110)
+    assert real.state.step(PPW_PLAY)
+    ppw_destroy_first(mut real.state)
+    assert copy.state.step(PPW_PLAY)
+    ppw_destroy_first(mut copy.state)
+    assert ppw_obs_eq(real.state, 1, copy.state, 1)
+    assert !ppw_obs_eq(real.state, 0, copy.state, 0)
+}
+
+test "public_worlds::super_evolve_fool_decks_over_forty_do_not_encode_the_next_draw" {
+    let e = ppw_game(PPW_A)
+    e.state.players[0].turns = 8
+    e.state.players[0].left = 31
+    build_bag(mut e.state, 0)
+    assert summon_via(mut e.state, 0, definition(PPW_FOOL).packed, 0, false, 1) != 0
+    drive(mut e.state)
+    assert e.state.step(PPW_SUPER_EVOLVE)
+    assert e.state.players[0].left == 41
+    // Sort deck by token index.
+    let n = e.state.players[0].left
+    for i in 1..n {
+        let w = deck_at(e.state, 0, i)
+        let k = i
+        while k > 0 && token(deck_at(e.state, 0, k - 1) >> 32) > token(w >> 32) {
+            deck_set(mut e.state, 0, k, deck_at(e.state, 0, k - 1))
+            k -= 1
+        }
+        deck_set(mut e.state, 0, k, w)
+    }
+    build_bag(mut e.state, 0)
+    let first3 = ppw_obs_v3(e.state, 0)
+    let first4 = ppw_obs_v4(e.state, 0)
+    let d0 = deck_at(e.state, 0, 0)
+    let d40 = deck_at(e.state, 0, 40)
+    deck_set(mut e.state, 0, 0, d40)
+    deck_set(mut e.state, 0, 40, d0)
+    build_bag(mut e.state, 0)
+    let second3 = ppw_obs_v3(e.state, 0)
+    let second4 = ppw_obs_v4(e.state, 0)
+    assert std.slice.eq(first3, second3)
+    assert std.slice.eq(first4, second4)
+    let expected: Vec<u64> = []
+    for i in 0..41 { expected.push(token(deck_at(e.state, 0, i) >> 32)) }
+    expected.sort()
+    for i in 0..40 {
+        let v3_val = first3[896 + 2 * i].to_u64() | (first3[896 + 2 * i + 1].to_u64() << 8)
+        let v4_val = first4[1552 + 2 * i].to_u64() | (first4[1552 + 2 * i + 1].to_u64() << 8)
+        assert v3_val == expected[i]
+        assert v4_val == expected[i] + 1
+    }
+}
+
+test "public_worlds::hidden_hand_metadata_is_private_in_both_seats" {
+    let env = ppw_game(PPW_A)
+    for viewer in 0..2 {
+        let other = env.clone()
+        let opp = 1 - viewer
+        other.state.players[opp].held[0].flags = other.state.players[opp].held[0].flags | 3
+        other.state.players[opp].spells[0] = 3
+        alter_hand_keyword(mut other.state.players[opp].held[0], definition(other.state.players[opp].hand[0] >> 32), Instruction { kind: OP_ADD_KEYWORD, keyword: 1, duration: 0 })
+        let top = deck_at(other.state, opp, other.state.players[opp].left - 1)
+        let j = other.state.players[opp].left - 1
+        while j > 0 {
+            deck_set(mut other.state, opp, j, deck_at(other.state, opp, j - 1))
+            j -= 1
+        }
+        deck_set(mut other.state, opp, 0, top)
+        build_bag(mut other.state, opp)
+        assert ppw_view_json(env, viewer, 1) == ppw_view_json(other, viewer, 1)
+        assert public_key(env.state, viewer) == public_key(other.state, viewer)
+        assert ppw_obs_eq(env.state, viewer, other.state, viewer)
+    }
+}
+
+test "public_worlds::graveyard_observations_survive_reload_even_with_burns_and_concealed_copies" {
+    let g = ppw_private_copy(10001110)
+    assert g.state.step(PPW_PLAY)
+    ppw_destroy_first(mut g.state)
+    grave_arrival(mut g.state, 0, PPW_B, 8, false, 0)
+    grave_arrival(mut g.state, 0, 90071110, 7, true, 0)
+    grave_arrival(mut g.state, 0, 10032310, 9, true, 0)
+    grave_arrival(mut g.state, 0, 10001110, 2, true, 0)
+    drive(mut g.state)
+    let ref_burns = ppw_burns_json(project_live(g, 1, 6).opp.graveyard_burns)
+    for viewer in 0..2 {
+        let copy = ppw_reload(g, viewer, 6)
+        let exp3 = ppw_obs_v3(g.state, viewer)
+        let exp4 = ppw_obs_v4(g.state, viewer)
+        let reb3 = ppw_obs_v3(copy.state, 0)
+        let reb4 = ppw_obs_v4(copy.state, 0)
+        assert std.slice.eq(exp3[304..496], reb3[304..496])
+        assert std.slice.eq(exp4[1152..1344], reb4[1152..1344])
+        let other = project_live(copy, 1 - viewer, 6).opp
+        let exp_gy: [i64; 3] = [10001110, 90071110, 10001110]
+        assert ppw_eq_i64(other.graveyard, exp_gy)
+        assert ppw_burns_json(other.graveyard_burns) == ref_burns
+    }
+}
+
+test "public_worlds::burned_card_is_visible_only_to_its_owner_in_observations" {
+    let a = ppw_burn(PPW_A)
+    let b = ppw_burn(10032310)
+    assert ppw_obs_eq(a.state, 1, b.state, 1)
+    let same = a.clone()
+    let b_tok = book_index(PPW_B).to_u16()
+    same.state.players[0].history.cemetery[0].token = b_tok
+    let old_g = same.state.players[0].history.graves[0]
+    same.state.players[0].history.graves[0] = (old_g & 0xffff0000) | b_tok.to_u32()
+    assert !std.slice.eq(ppw_obs_v3(a.state, 0), ppw_obs_v3(same.state, 0))
+    assert !std.slice.eq(ppw_obs_v4(a.state, 0), ppw_obs_v4(same.state, 0))
+}
+
+test "public_worlds::burned_card_does_not_identify_the_opposing_deck" {
+    let a = ppw_burn(PPW_A)
+    let b = ppw_burn(PPW_B)
+    assert a.state.players[0].history.reveals == 0
+    assert public_key(a.state, 1) == public_key(b.state, 1)
+    assert ppw_view_json(a, 1, 7) == ppw_view_json(b, 1, 7)
+    let me_gy = project_live(a, 0, 7).me.graveyard
+    assert me_gy.len() == 1 && me_gy[0] == PPW_A.to_i64()
+    let restored = ppw_reload(a, 1, 7)
+    assert restored.state.players[1].history.gy == 1
+    assert project_live(restored, 0, 7).opp.graveyard.is_empty()
+    let own = ppw_reload(a, 0, 7)
+    assert project_live(own, 1, 7).opp.graveyard.is_empty()
+}
+
+test "public_worlds::sampling_hidden_burns_keeps_the_graveyard_size_without_the_secret_identity" {
+    let a = ppw_burn(PPW_A)
+    let b = ppw_burn(PPW_B)
+    let belief = ppw_belief_repeat(3, 10032310, 40)
+    for k in 0..2 {
+        let env = if k == 0 { a.clone() } else { b.clone() }
+        let sample = ppw_determinize(env, 1, belief, 34)
+        assert sample.state.players[0].history.gy == 1
+        assert (BOOK[sample.state.players[0].history.cemetery[0].token.to_u64()].packed >> 32) == 10032310
+        assert public_key(env.state, 1) == public_key(sample.state, 1)
+        assert ppw_obs_eq(env.state, 1, sample.state, 1)
+    }
+}
+
+test "public_worlds::playing_eikas_face_down_copy_is_indistinguishable_from_playing_the_original" {
+    let normal = ppw_game(10001110)
+    normal.state.players[0].maximum = 4
+    normal.state.players[0].mana = 4
+    ppw_set_hand_card(mut normal.state, 0, 0, 10803110, 0, false)
+    assert summon_via(mut normal.state, 0, definition(10001110).packed, 0, false, 1) != 0
+    drive(mut normal.state)
+    ppw_destroy_first(mut normal.state)
+    assert normal.state.step(PPW_PLAY)
+    let copy = normal.clone()
+    let last = copy.state.players[0].cards - 1
+    assert copy.state.players[0].held[last].copy_history != 0 || copy.state.players[0].held[last].copy_kind != 0
+    assert normal.state.step(PPW_PLAY)
+    assert copy.state.step(PPW_PLAY + last)
+    assert ppw_view_json(normal, 1, 0) == ppw_view_json(copy, 1, 0)
+    assert public_key(normal.state, 1) == public_key(copy.state, 1)
+    ppw_same_sample(normal, copy)
+    ppw_destroy_board(mut normal.state, 0, 1, 1)
+    ppw_destroy_board(mut copy.state, 0, 1, 1)
+    assert ppw_obs_eq(normal.state, 1, copy.state, 1)
+    ppw_same_sample(normal, copy)
+}
+
+test "public_worlds::consuming_one_of_two_identical_public_tokens_keeps_one_known_copy" {
+    let sources: [u64; 3] = [10111310, 10833110, 11072110]
+    let tokens: [u64; 3] = [90011110, 90031310, 90001210]
+    for ci in 0..3 {
+        let source = sources[ci]
+        let tok = tokens[ci]
+        let cls = definition(source).leader.to_i64()
+        for hi in 0..2 {
+            let hidden = hi == 1
+            let me = LiveSide { class_id: cls, pp: 9, max_pp: 9, turns_started: 9 }
+            me.hand.push(source.to_i64())
+            me.deck.push(tok.to_i64())
+            me.deck.push(tok.to_i64())
+            let opp = LiveSide { class_id: 6, turns_started: 8, deck_count: 12 }
+            let e = ppw_build(LiveSpec { turn: .Some(17), first: 0, me, opp })
+            if hidden {
+                draw_many(mut e.state, 0, 1)
+                drive(mut e.state)
+                assert e.state.players[0].held[1].origin == 0 && (e.state.players[0].created[1]==0)
+            }
+            assert e.state.step(PPW_PLAY)
+            let opp_h = project_live(e, 1, 0).opp.hand
+            assert opp_h.len() == 2 && opp_h[0] == tok.to_i64() && opp_h[1] == tok.to_i64()
+            let has_ctrl = false
+            let ctrl = e.clone()
+            for slot in 0..e.state.players[0].cards {
+                let branch = e.clone()
+                assert branch.state.step(PPW_PLAY + slot)
+                let side = project_live(branch, 1, 0).opp
+                assert side.hand.len() == 1 && side.hand[0] == tok.to_i64()
+                assert side.hand_hidden == (if hidden { 1 } else { 0 })
+                if has_ctrl {
+                    ppw_same_sample(branch, ctrl)
+                } else {
+                    ctrl = branch.clone()
+                    has_ctrl = true
+                }
+                if tok == 90011110 && hidden {
+                    let other = ctrl.clone()
+                    ppw_destroy_first(mut branch.state)
+                    ppw_destroy_first(mut other.state)
+                    assert project_live(branch, 1, 0).opp.destroyed[0].origin is .Some(o) && o == "token"
+                    assert ppw_obs_eq(branch.state, 1, other.state, 1)
+                    ppw_same_sample(branch, other)
+                    let me_orig = project_live(branch, 0, 0).me.destroyed[0].origin
+                    if slot == 0 {
+                        assert me_orig is .None
+                    } else {
+                        assert me_orig is .Some(o2) && o2 == "token"
+                    }
+                    let restored = ppw_reload(branch, 0, 0)
+                    assert ppw_destroyed_json(project_live(restored, 1, 0).opp.destroyed) == ppw_destroyed_json(project_live(branch, 1, 0).opp.destroyed)
+                }
+            }
+        }
+    }
+}
+
+test "public_worlds::playing_either_hidden_copy_cannot_locate_the_known_card_between_them" {
+    let raw = "{\"turn\":15,\"first\":0,\"me\":{\"class_id\":7,\"pp\":8,\"max_pp\":8,\"turns_started\":8,\"hand\":[10002120,10071120],\"deck\":[10002120,10002120]},\"opp\":{\"class_id\":3,\"turns_started\":7,\"deck_count\":12}}"
+    let a = ppw_live(raw)
+    assert a.state.step(PPW_PLAY + 1)
+    assert a.state.step(PPW_END_TURN)
+    assert a.state.step(PPW_END_TURN)
+    let exp_h: [i64; 3] = [10002120, 90071120, 10002120]
+    assert ppw_eq_i64(project_live(a, 0, 0).me.hand, exp_h)
+    let b = a.clone()
+    assert a.state.step(PPW_PLAY)
+    assert a.state.step(PPW_END_TURN)
+    assert b.state.step(PPW_PLAY + 2)
+    assert b.state.step(PPW_END_TURN)
+    assert ppw_obs_eq(a.state, 1, b.state, 1)
+    ppw_same_sample(a, b)
+    let public = project_live(a, 1, 0)
+    assert public.opp.hand.len() == 1 && public.opp.hand[0] == 90071120
+    assert public.opp.hand_span is .Some(sp) && sp.len() == 2 && sp[0] == 0 && sp[1] == 2
+    let invalid = public.clone()
+    invalid.opp.hand_span = .Some([0, 3])
+    assert build_live(invalid) is .None
+    assert a.state.step(PPW_END_TURN)
+    assert b.state.step(PPW_END_TURN)
+    assert a.state.players[0].cards == 3 && b.state.players[0].cards == 3
+    ppw_same_sample(a, b)
+    let belief = ppw_belief_repeat(7, 10002120, 40)
+    let rb = ppw_reload(b, 1, 0)
+    for k in 0..2 {
+        let env = if k == 0 { a.clone() } else { rb.clone() }
+        let who: u64 = if k == 0 { 1 } else { 0 }
+        let slots: [bool; 2] = [false; 2]
+        for seed in 0..32 {
+            let world = ppw_determinize(env, who, belief, seed)
+            let h = world.state.players[1 - who]
+            assert h.cards == 3
+            let cnt: u64 = 0
+            let pos: u64 = 9
+            for i in 0..3 {
+                if (h.hand[i] >> 32) == 90071120 {
+                    cnt += 1
+                    pos = i
+                }
+            }
+            assert cnt == 1 && pos < 2
+            slots[pos] = true
+        }
+        assert slots[0] && slots[1]
+    }
+}
+
+test "public_worlds::a_public_reveal_of_the_same_name_cannot_identify_a_returned_copy" {
+    let raw = "{\"turn\":15,\"first\":0,\"me\":{\"class_id\":7,\"pp\":8,\"max_pp\":8,\"turns_started\":8,\"hand\":[10002120,10002120],\"hand_info\":[{\"public_known\":true},{}],\"deck\":[10001110,10001110]},\"opp\":{\"class_id\":3,\"turns_started\":7,\"deck_count\":12}}"
+    let a = ppw_live(raw)
+    let b = a.clone()
+    assert a.state.step(1)
+    assert b.state.step(2)
+    assert ppw_obs_eq(a.state, 1, b.state, 1)
+    ppw_same_sample(a, b)
+}
+
+test "public_worlds::copying_the_remaining_puppet_uses_the_same_private_return_as_the_deck" {
+    for choice in 0..2 {
+        let e = ppw_two_return_choices(10101110, choice, false, 110)
+        assert e.state.players[0].cards == 2
+        ppw_copy_leftmost(mut e.state)
+        let prior = ppw_belief_repeat(7, 10001110, 40)
+        let rb = ppw_reload(e, 1, 8)
+        for k in 0..2 {
+            let env = if k == 0 { e.clone() } else { rb.clone() }
+            let viewer: u64 = if k == 0 { 1 } else { 0 }
+            let outcomes: Vec<u64> = []
+            for seed in 0..32 {
+                let w = ppw_determinize(env, viewer, prior, seed)
+                let p = w.state.players[1 - viewer]
+                assert p.cards == 4
+                let left = p.hand[0] >> 32
+                assert left == (p.hand[2] >> 32)
+                assert (p.hand[1] >> 32) == (p.hand[3] >> 32)
+                let toks: Vec<u64> = []
+                for j in 0..p.left {
+                    let id = deck_at(w.state, 1 - viewer, j) >> 32
+                    if id == 90071110 || id == 90071120 { toks.push(id) }
+                }
+                for j in 0..2 {
+                    let id = p.hand[j] >> 32
+                    if id == 90071110 || id == 90071120 { toks.push(id) }
+                }
+                toks.sort()
+                assert toks.len() == 2 && toks[0] == 90071110 && toks[1] == 90071120
+                ppw_push_unique_u64(mut outcomes, left)
+            }
+            assert outcomes.len() == 2
+        }
+    }
+}
+
+test "public_worlds::a_later_private_copy_cannot_dissolve_a_three_way_return" {
+    let raw = "{\"turn\":15,\"first\":0,\"me\":{\"class_id\":1,\"pp\":8,\"max_pp\":8,\"evo\":1,\"turns_started\":8,\"hand\":[10711120,10213310,10412110,90001210],\"hand_info\":[{},{\"public_known\":true},{\"public_known\":true},{\"public_known\":true}],\"board\":[{\"kind\":\"unit\",\"card\":10912120,\"atk\":3,\"hp\":3}],\"deck\":[10001110,10001110,10001110,10001110,10001110,10001110,10001110,10001110,10001110]},\"opp\":{\"class_id\":3,\"turns_started\":7,\"hand\":[10002120],\"deck_count\":9}}"
+    let root = ppw_live(raw)
+    assert root.state.step(PPW_PLAY)
+    let prior = ppw_belief_repeat(1, 10001110, 40)
+    let pub_wire = ""
+    let has_pub = false
+    let names: [u64; 3] = [10213310, 10412110, 90001210]
+    for choice in 0..3 {
+        let env = root.clone()
+        assert env.state.step(PPW_CHOICE + choice)
+        for _ in 0..2 { assert env.state.step(PPW_PLAY + 2) }
+        assert env.state.step(PPW_EVOLVE)
+        assert env.state.step(PPW_END_TURN)
+        let spec = project_live(env, 1, 77)
+        assert spec.opp.hand_links.len() == 3
+        assert spec.opp.copy_constraints.len() == 1
+        let wire = ""
+        emit_LiveSpec(spec, mut wire)
+        if has_pub { assert wire == pub_wire } else { pub_wire = wire
+            has_pub = true }
+        let rebuilt = ppw_live(pub_wire)
+        for k in 0..2 {
+            let e = if k == 0 { env.clone() } else { rebuilt.clone() }
+            let viewer: u64 = if k == 0 { 1 } else { 0 }
+            let seen: Vec<u64> = []
+            for seed in 0..48 {
+                let w = ppw_determinize(e, viewer, prior, seed)
+                let again = ppw_determinize(w, viewer, prior, seed)
+                for m in 0..2 {
+                    let cand = if m == 0 { w.clone() } else { again.clone() }
+                    let p = cand.state.players[1 - viewer]
+                    assert (p.hand[2] >> 32) == 10002120
+                    let returned: Vec<u64> = []
+                    for j in 0..p.left {
+                        let cid = deck_at(cand.state, 1 - viewer, j) >> 32
+                        if cid == names[0] || cid == names[1] || cid == names[2] { returned.push(cid) }
+                    }
+                    assert returned.len() == 1
+                    ppw_push_unique_u64(mut seen, returned[0])
+                    let surv: Vec<u64> = []
+                    for nm in names { if nm != returned[0] { surv.push(nm) } }
+                    assert (p.hand[0] >> 32) == surv[0] && (p.hand[1] >> 32) == surv[1]
+                }
+            }
+            assert seen.len() == 3
+        }
+    }
+}
+
+test "public_worlds::a_private_return_cannot_identify_a_public_addition_or_reveal_the_remaining_slot" {
+    for ei in 0..2 {
+        let extra = ei == 1
+        let a = ppw_two_return_choices(10101110, 0, extra, 110)
+        let b = ppw_two_return_choices(10101110, 1, extra, 110)
+        assert !ppw_eq_i64(project_live(a, 0, 0).me.hand, project_live(b, 0, 0).me.hand)
+        assert ppw_deck_changes_json(project_live(a, 1, 0).opp.deck_changes) == ppw_deck_changes_json(project_live(b, 1, 0).opp.deck_changes)
+        assert ppw_obs_eq(a.state, 1, b.state, 1)
+        ppw_same_sample(a, b)
+        if extra {
+            ppw_same_sample(a, ppw_two_return_choices(10101110, 2, true, 110))
+        }
+    }
+}
+
+test "public_worlds::a_returned_puppet_and_the_one_in_hand_must_be_different_physical_cards" {
+    let belief = ppw_belief_repeat(7, 10001110, 40)
+    for ai in 0..2 {
+        let added = ai == 1
+        let a = ppw_two_return_choices(10101110, 0, added, 110)
+        let b = ppw_two_return_choices(10101110, 1, added, 110)
+        let rb = ppw_reload(b, 0, 8)
+        let ra = ppw_reload(a, 1, 9)
+        for k in 0..3 {
+            let env = if k == 0 { a.clone() } else if k == 1 { rb.clone() } else { ra.clone() }
+            let who: u64 = if k == 2 { 0 } else { 1 }
+            let seen: Vec<Vec<u64>> = []
+            for seed in 0..64 {
+                let sample = ppw_determinize(env, who, belief, seed)
+                let again = ppw_determinize(sample, who, belief, seed)
+                for m in 0..2 {
+                    let e = if m == 0 { sample.clone() } else { again.clone() }
+                    let side = e.state.players[1 - who]
+                    let toks: Vec<u64> = []
+                    for j in 0..side.cards {
+                        let id = side.hand[j] >> 32
+                        if id == 90071110 || id == 90071120 { toks.push(id) }
+                    }
+                    for j in 0..side.left {
+                        let id = deck_at(e.state, 1 - who, j) >> 32
+                        if id == 90071110 || id == 90071120 { toks.push(id) }
+                    }
+                    toks.sort()
+                    assert toks.len() == 2 && toks[0] == 90071110 && toks[1] == 90071120
+                    let take_n: u64 = if added { 2 } else { 1 }
+                    let in_hand: Vec<u64> = []
+                    for j in 0..take_n {
+                        let id = side.hand[j] >> 32
+                        if id >= 90000000 && id < 100000000 { in_hand.push(id) }
+                    }
+                    ppw_push_unique_vec(mut seen, in_hand)
+                }
+            }
+            assert seen.len() == (if added { 3 } else { 2 })
+        }
+    }
+}
+
+test "public_worlds::rabbit_evolves_even_if_the_hand_has_no_card_to_banish" {
+    let raw = "{\"turn\":15,\"first\":0,\"me\":{\"class_id\":6,\"pp\":8,\"max_pp\":8,\"turns_started\":8,\"hand\":[90061140],\"deck\":[10001110,10001110]},\"opp\":{\"class_id\":4,\"turns_started\":7,\"deck_count\":12}}"
+    let e = ppw_live(raw)
+    e.state.tape.enabled = 1
+    assert e.state.step(PPW_PLAY)
+    assert (e.state.players[0].board[0].evolved!=0)
+    assert e.state.players[0].history.banished == 0
+    assert e.state.players[0].cards == 0
+    let i: u64 = 0
+    while i < e.state.tape.size {
+        let kind = e.state.tape.words[i] & 255
+        assert kind != 33 && kind != 39
+        i += 2
+    }
+}
+
+test "public_worlds::ties_for_lowest_cost_are_private_in_both_hand_and_banish" {
+    let has_eq = false
+    let equal = empty_lane()
+    let seen: Vec<u64> = []
+    let belief = ppw_belief_repeat(7, 10001110, 40)
+    for seed in 0..12 {
+        let me = LiveSide { class_id: 7, pp: 8, max_pp: 8, turns_started: 8 }
+        me.hand.push(10171320)
+        me.hand.push(90061140)
+        me.deck.push(10001110)
+        me.deck.push(10001110)
+        let opp = LiveSide { class_id: 6, turns_started: 7, deck_count: 12 }
+        let e = ppw_build(LiveSpec { seed, turn: .Some(15), first: 0, me, opp })
+        assert e.state.step(PPW_PLAY)
+        e.state.tape.enabled = 1
+        e.state.tape.size = 0
+        assert e.state.step(PPW_PLAY)
+        assert e.state.players[0].history.banished == 1
+        let banished_id = BOOK[e.state.players[0].history.exile[0].to_u64()].packed >> 32
+        let banish_count: u64 = 0
+        let banish_seq: u64 = 999
+        let evo_seq: u64 = 999
+        let i: u64 = 0
+        while i < e.state.tape.size {
+            let w0 = e.state.tape.words[i]
+            let w1 = e.state.tape.words[i + 1]
+            let kind = w0 & 255
+            if kind == 39 {
+                banish_count += 1
+                banish_seq = i
+                assert (w1 & 0xffffffff) == banished_id
+                assert ((w0 >> 8) & 1) == 0
+                assert ((w0 >> 33) & 255) == 1
+            } else if kind == 33 {
+                assert false
+            } else if kind == 21 && evo_seq == 999 {
+                evo_seq = i
+            }
+            i += 2
+        }
+        assert banish_count == 1 && banish_seq < evo_seq
+        assert e.state.players[0].history.exile_count == 0
+        for li in 0..std.num.min(e.state.players[0].history.logs, 128) {
+            let ev = e.state.players[0].history.snapshots[li].to_u64()
+            assert ((ev >> 16) & 255) != 5
+        }
+        let v1 = project_live(e, 1, 1)
+        assert v1.opp.banished.is_empty() && v1.opp.banished_hidden == 1
+        assert e.state.step(PPW_END_TURN)
+        ppw_push_unique_u64(mut seen, e.state.players[0].hand[0] >> 32)
+        assert e.state.players[0].history.banished == 1
+        if has_eq {
+            ppw_same_sample(e, equal)
+        } else {
+            equal = e.clone()
+            has_eq = true
+        }
+        let rb = ppw_reload(e, 1, 0)
+        for k in 0..2 {
+            let env = if k == 0 { e.clone() } else { rb.clone() }
+            let viewer: u64 = if k == 0 { 1 } else { 0 }
+            let w = ppw_determinize(env, viewer, belief, seed)
+            let side = w.state.players[1 - viewer]
+            let ids: Vec<u64> = [side.hand[0] >> 32, BOOK[side.history.exile[0].to_u64()].packed >> 32]
+            ids.sort()
+            assert ids[0] == 90071210 && ids[1] == 90071220
+        }
+    }
+    assert seen.len() == 2
+}
+
+test "public_worlds::repeated_random_returns_never_announce_which_two_of_three_were_selected" {
+    let seen: Vec<u64> = []
+    let has_same = false
+    let same = empty_lane()
+    let prior = ppw_belief_repeat(7, 10001110, 40)
+    for seed in 0..24 {
+        let me = LiveSide { class_id: 7, pp: 10, max_pp: 10, turns_started: 10 }
+        me.hand.push(10171320)
+        me.hand.push(10071120)
+        me.board.push(LiveBoard { kind: "amulet", card: 10563210 })
+        for _ in 0..10 { me.deck.push(10001110) }
+        let opp = LiveSide { class_id: 6, turns_started: 9, deck_count: 12 }
+        let e = ppw_build(LiveSpec { seed, turn: .Some(19), first: 0, me, opp })
+        assert e.state.step(PPW_PLAY)
+        assert e.state.step(PPW_PLAY)
+        assert e.state.step(PPW_EVOLVE)
+        assert e.state.step(PPW_END_TURN)
+        ppw_push_unique_u64(mut seen, e.state.players[0].hand[0] >> 32)
+        if has_same {
+            ppw_same_sample(e, same)
+        } else {
+            same = e.clone()
+            has_same = true
+        }
+        let env = ppw_reload(e, 1, 0)
+        let w = ppw_determinize(env, 0, prior, seed)
+        let p = w.state.players[1]
+        let ids: Vec<u64> = []
+        for j in 0..p.cards {
+            let id = p.hand[j] >> 32
+            if id == 90071120 || id == 90071210 || id == 90071220 { ids.push(id) }
+        }
+        for j in 0..p.left {
+            let id = deck_at(w.state, 1, j) >> 32
+            if id == 90071120 || id == 90071210 || id == 90071220 { ids.push(id) }
+        }
+        ids.sort()
+        assert ids.len() == 3 && ids[0] == 90071120 && ids[1] == 90071210 && ids[2] == 90071220
+    }
+    assert seen.len() == 3
+}
+
+test "public_worlds::playing_a_confirmed_artifact_keeps_the_adjacent_copy_pairs_after_reload" {
+    let raw = "{\"turn\":17,\"first\":0,\"me\":{\"class_id\":7,\"pp\":9,\"max_pp\":9,\"turns_started\":9,\"hand\":[10002120,10001110,10502110,90071210,90071220],\"hand_info\":[{},{},{},{\"public_known\":true},{\"public_known\":true}],\"deck\":[10001110,10001110]},\"opp\":{\"class_id\":3,\"turns_started\":8,\"deck_count\":10}}"
+    let e = ppw_live(raw)
+    ppw_fuse_pair(mut e.state, 0, 3, 4)
+    assert (e.state.players[0].hand[3] >> 32) == 90072110
+    ppw_copy_leftmost(mut e.state)
+    let other = ppw_reload(e, 0, 0)
+    assert e.state.step(PPW_PLAY + 3)
+    assert other.state.step(PPW_PLAY + 3)
+    assert e.state.players[0].history.fusion_links == other.state.players[0].history.fusion_links
+    ppw_same_sample(e, other)
+    for seed in 0..32 {
+        let h = ppw_sample_hand(e, seed)
+        assert h.len() == 6
+        for i in 0..3 { assert h[i] == h[3 + i] }
+        for id in h { assert id != 90072110 }
+    }
+}
+
+test "public_worlds::a_conditional_transform_cannot_reveal_a_private_hit_by_erasing_a_known_follower" {
+    let hiddens: [i64; 2] = [10001110, 10131310]
+    let has_ref = false
+    let reference = empty_lane()
+    for hidden in hiddens {
+        let me = LiveSide { class_id: 3, pp: 9, max_pp: 9, turns_started: 9 }
+        me.hand.push(10334120)
+        me.hand.push(hidden)
+        me.hand.push(10002120)
+        me.hand_span = .Some([1, 3])
+        me.hand_info.push(LiveHand {})
+        me.hand_info.push(LiveHand {})
+        me.hand_info.push(LiveHand { public_known: true })
+        me.deck.push(10001110)
+        me.deck.push(10001110)
+        let opp = LiveSide { class_id: 1, turns_started: 8, deck_count: 10 }
+        let e = ppw_build(LiveSpec { turn: .Some(17), first: 0, me, opp })
+        assert e.state.step(PPW_PLAY)
+        let exp_id: u64 = if hidden == 10131310 { 90034310 } else { hidden.to_u64() }
+        assert (e.state.players[0].hand[0] >> 32) == exp_id
+        let opp_h = project_live(e, 1, 0).opp.hand
+        assert opp_h.len() == 1 && opp_h[0] == 10002120
+        if has_ref {
+            ppw_same_sample(e, reference)
+        } else {
+            reference = e
+            has_ref = true
+        }
+    }
+}
+
+test "public_worlds::spending_a_card_available_by_draw_and_public_grant_hides_its_origin" {
+    let sources: [i64; 2] = [10101120, 10931310]
+    let grants: [i64; 2] = [10001210, 10031320]
+    for ci in 0..2 {
+        let source = sources[ci]
+        let gr = grants[ci]
+        let me = LiveSide { class_id: 3, pp: 9, max_pp: 9, turns_started: 9 }
+        me.hand.push(source)
+        me.hand.push(gr)
+        me.deck.push(10001110)
+        me.deck.push(10001110)
+        let opp = LiveSide { class_id: 1, turns_started: 8, deck_count: 10 }
+        let e = ppw_build(LiveSpec { turn: .Some(17), first: 0, me, opp })
+        assert e.state.step(PPW_PLAY)
+        if source == 10101120 { ppw_destroy_first(mut e.state) }
+        assert e.state.players[0].held[0].origin == 0 && (e.state.players[0].created[0]==0)
+        assert e.state.players[0].held[1].origin == 2 || (e.state.players[0].created[1]!=0)
+        let added = e.clone()
+        assert e.state.step(PPW_PLAY)
+        assert added.state.step(PPW_PLAY + 1)
+        assert ppw_obs_eq(e.state, 1, added.state, 1)
+        ppw_same_sample(e, added)
+        if source == 10101120 {
+            mark_dead(mut e.state, 0, 0, 4)
+            finish_damage(mut e.state)
+            drive(mut e.state)
+            mark_dead(mut added.state, 0, 0, 4)
+            finish_damage(mut added.state)
+            drive(mut added.state)
+            assert ppw_obs_eq(e.state, 1, added.state, 1)
+            ppw_same_sample(e, added)
+        }
+        let ge = project_live(e, 0, 0).me.graveyard_info
+        let ga = project_live(added, 0, 0).me.graveyard_info
+        assert ge[ge.len() - 1].origin is .None
+        assert ga[ga.len() - 1].origin is .Some(_)
+        let restored = ppw_reload(added, 0, 0)
+        assert ppw_side_json(project_live(restored, 1, 0).opp) == ppw_side_json(project_live(added, 1, 0).opp)
+    }
+}
+
+test "public_worlds::separately_allocated_public_discounts_on_identical_spells_do_not_hide_the_survivor" {
+    let raw = "{\"turn\":17,\"first\":0,\"me\":{\"class_id\":3,\"pp\":9,\"max_pp\":9,\"turns_started\":9,\"evo\":1,\"hand\":[10833110],\"deck\":[10001110,10001110]},\"opp\":{\"class_id\":1,\"turns_started\":8,\"deck_count\":10}}"
+    let e = ppw_live(raw)
+    assert e.state.step(PPW_PLAY)
+    assert e.state.step(PPW_EVOLVE)
+    for i in 0..e.state.players[0].cards { assert ppw_hand_cost(e.state.players[0], i) == 0 }
+    let other = e.clone()
+    assert e.state.step(PPW_PLAY)
+    assert other.state.step(PPW_PLAY + 1)
+    ppw_same_sample(e, other)
+    let spec = project_live(e, 1, 0)
+    assert spec.opp.hand.len() == 1 && spec.opp.hand[0] == 90031310
+    let rb = ppw_build(spec)
+    let prior = ppw_belief_empty()
+    for k in 0..2 {
+        let env = if k == 0 { e.clone() } else { rb.clone() }
+        let viewer: u64 = if k == 0 { 1 } else { 0 }
+        let w = ppw_determinize(env, viewer, prior, 9)
+        assert ppw_hand_cost(w.state.players[1 - viewer], 0) == 0
+    }
+}
+
+test "public_worlds::a_cost_filtered_hand_transform_does_not_reveal_an_earlier_private_selection" {
+    let spells: [i64; 2] = [10333310, 10243310]
+    let t0: [i64; 2] = [10011110, 10111120]
+    let t1: [i64; 2] = [10011120, 10111140]
+    for si in 0..2 {
+        let spell = spells[si]
+        let targets: [i64; 2] = [t0[si], t1[si]]
+        let has_before = false
+        let before = empty_lane()
+        let has_after = false
+        let after = empty_lane()
+        for choice in 0..2 {
+            let me = LiveSide { class_id: 1, pp: 9, max_pp: 9, turns_started: 9 }
+            me.hand.push(spell)
+            me.hand.push(targets[0])
+            me.hand.push(targets[1])
+            me.hand.push(10114120)
+            me.hand.push(10211120)
+            me.hand.push(10012110)
+            me.hand_info.push(LiveHand {})
+            me.hand_info.push(LiveHand { public_known: true })
+            me.hand_info.push(LiveHand { public_known: true })
+            me.hand_info.push(LiveHand {})
+            me.hand_info.push(LiveHand { public_known: true })
+            me.hand_info.push(LiveHand { public_known: true })
+            me.deck.push(10001110)
+            me.deck.push(10001110)
+            let opp = LiveSide { class_id: 3, turns_started: 8, deck_count: 10 }
+            let e = ppw_build(LiveSpec { turn: .Some(17), first: 0, me, opp })
+            assert e.state.step(PPW_PLAY)
+            let eid = e.state.players[0].held[choice].entity
+            ppw_choose_hand_entity(mut e.state, 0, eid)
+            assert e.state.step(PPW_END_TURN)
+            assert e.state.step(PPW_END_TURN)
+            if has_before {
+                ppw_same_sample(e, before)
+            } else {
+                before = e.clone()
+                has_before = true
+            }
+            let rebuilt = ppw_reload(e, 0, 0)
+            for k in 0..2 {
+                let env = if k == 0 { e.clone() } else { rebuilt.clone() }
+                assert env.state.step(PPW_PLAY + 2)
+                let changed: u64 = if spell == 10333310 { 1 - choice } else { choice }
+                let p = env.state.players[0]
+                assert (p.hand[changed] >> 32) == 90014310
+                assert (p.hand[1 - changed] >> 32) == targets[1 - changed].to_u64()
+                assert (p.shown[2]!=0) && (p.hand[2] >> 32) == 10211120
+                assert (p.hand[3] >> 32) == 90014310
+                assert (p.shown[3]!=0)
+                if has_after {
+                    ppw_same_sample(env, after)
+                } else {
+                    after = env
+                    has_after = true
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Batch 3 (tests 51-74)
+// =========================================================================
+
+test "public_worlds::a_known_homework_cannot_disclose_the_private_recipient_of_a_boost" {
+    for n in 0..4 {
+        let me = LiveSide { class_id: 3, pp: 9, max_pp: 9, turns_started: 9 }
+        me.hand.push(10131310)
+        me.hand.push(10133310)
+        me.hand.push(10131110)
+        me.hand_info.push(LiveHand {})
+        me.hand_info.push(LiveHand { public_known: true })
+        me.hand_info.push(LiveHand { public_known: true })
+        me.deck.push(10001110)
+        me.deck.push(10001110)
+        let opp = LiveSide { class_id: 1, turns_started: 8, deck_count: 10 }
+        let original = ppw_build(LiveSpec { turn: .Some(17), first: 0, me, opp })
+        ppw_boost_hand(mut original.state, n)
+        let other = original.clone()
+        for k in 0..2 {
+            let e = if k == 0 { original.clone() } else { other.clone() }
+            assert e.state.step(PPW_PLAY)
+            let eid = e.state.players[0].held[k].entity
+            ppw_choose_hand_entity(mut e.state, 0, eid)
+            if n < 3 {
+                assert (e.state.players[0].shown[0]!=0)
+                e = ppw_reload(e, 0, 0)
+                ppw_boost_hand(mut e.state, 1)
+            }
+            assert e.state.players[0].shown[0] == bit8((n < 2))
+            assert (e.state.players[0].shown[1]!=0)
+            if k == 0 { original = e } else { other = e }
+        }
+        assert (original.state.players[0].hand[0] >> 32) == (if n >= 2 { 90033310 } else { 10133310 })
+        assert (other.state.players[0].hand[0] >> 32) == 10133310
+        assert ppw_obs_eq(original.state, 1, other.state, 1)
+        ppw_same_sample(original, other)
+    }
+}
+
+test "public_worlds::a_private_random_spell_transform_does_not_single_out_the_survivor" {
+    let has_same = false
+    let same = empty_lane()
+    let seen: Vec<u64> = []
+    for seed in 0..20 {
+        let me = LiveSide { class_id: 3, pp: 9, max_pp: 9, turns_started: 9 }
+        me.hand.push(10334120)
+        me.hand.push(90014320)
+        me.hand.push(90014310)
+        me.hand.push(10001110)
+        me.hand_info.push(LiveHand {})
+        me.hand_info.push(LiveHand { public_known: true })
+        me.hand_info.push(LiveHand { public_known: true })
+        me.hand_info.push(LiveHand { public_known: true })
+        me.deck.push(10001110)
+        me.deck.push(10001110)
+        let opp = LiveSide { class_id: 1, turns_started: 8, deck_count: 10 }
+        let e = ppw_build(LiveSpec { seed, turn: .Some(17), first: 0, me, opp })
+        assert e.state.step(PPW_PLAY)
+        let p = e.state.players[0]
+        let pos: u64 = 9
+        for i in 0..p.cards {
+            if (p.hand[i] >> 32) == 90034310 {
+                pos = i
+                break
+            }
+        }
+        assert pos < 9
+        ppw_push_unique_u64(mut seen, pos)
+        assert ppw_hand_cost(p, pos) == 0
+        let spec = project_live(e, 1, 0)
+        assert spec.opp.known_hand.len() == 1
+        assert spec.opp.known_hand[0].card == 10001110
+        if has_same {
+            ppw_same_sample(e, same)
+        } else {
+            same = e
+            has_same = true
+        }
+    }
+    assert seen.len() == 2
+}
+
+test "public_worlds::a_private_transform_of_a_known_puppet_cannot_expose_its_target" {
+    for eng in 0..2 {
+        let engage = eng == 1
+        for ext in 0..2 {
+            let extra = ext == 1
+            let a = ppw_two_public_puppets(engage, 0, extra)
+            let b = ppw_two_public_puppets(engage, 1, extra)
+            assert !ppw_eq_i64(project_live(a, 0, 0).me.hand, project_live(b, 0, 0).me.hand)
+            assert ppw_obs_eq(a.state, 1, b.state, 1)
+            ppw_same_sample(a, b)
+            if extra {
+                ppw_same_sample(a, ppw_two_public_puppets(engage, 2, true))
+            }
+        }
+    }
+}
+
+test "public_worlds::one_surviving_puppet_in_every_sample_even_after_rotation" {
+    let belief = ppw_belief_repeat(7, 10001110, 40)
+    for eng in 0..2 {
+        let engage = eng == 1
+        let a = ppw_two_public_puppets(engage, 0, false)
+        let b = ppw_two_public_puppets(engage, 1, false)
+        let rb = ppw_reload(b, 0, 8)
+        let ra = ppw_reload(a, 1, 9)
+        for k in 0..3 {
+            let env = if k == 0 { a.clone() } else if k == 1 { rb.clone() } else { ra.clone() }
+            let who: u64 = if k == 2 { 0 } else { 1 }
+            let seen: [bool; 2] = [false; 2]
+            for seed in 0..64 {
+                let sample = ppw_determinize(env, who, belief, seed)
+                let again = ppw_determinize(sample, who, belief, seed)
+                for m in 0..2 {
+                    let e = if m == 0 { sample.clone() } else { again.clone() }
+                    let p = e.state.players[1 - who]
+                    assert p.cards == 2
+                    let left = (p.hand[0] >> 32) == 90071110
+                    let right = (p.hand[1] >> 32) == 90071120
+                    assert left != right
+                    let idx: u64 = if left { 1 } else { 0 }
+                    seen[idx] = true
+                    if !engage {
+                        assert (p.hand[idx] >> 32) == 90072130
+                    }
+                }
+            }
+            assert seen[0] && seen[1]
+        }
+    }
+}
+
+test "public_worlds::a_private_transform_does_not_name_the_target_hand_slot_when_sampling" {
+    let a = ppw_game(PPW_A)
+    let b = a.clone()
+    ppw_transform_hand(mut a.state, 0, 0, 10001110)
+    ppw_transform_hand(mut b.state, 0, 1, 10001110)
+    ppw_same_sample(a, b)
+}
+
+test "public_worlds::visible_discount_on_a_public_addition_survives_sampling" {
+    let e = ppw_game(10922310)
+    e.state.players[0].mana = 3
+    assert summon_via(mut e.state, 1, definition(10001110).packed, 0, false, 1) != 0
+    drive(mut e.state)
+    assert e.state.step(PPW_PLAY)
+    if e.state.request.count > 0 { assert e.state.step(PPW_CHOICE) }
+    let belief = ppw_belief_repeat(3, PPW_A, 40)
+    let r0 = ppw_reload(e, 0, 7)
+    let r1 = ppw_reload(e, 1, 7)
+    for k in 0..3 {
+        let branch = if k == 0 { e.clone() } else if k == 1 { r0.clone() } else { r1.clone() }
+        let owner: u64 = if k == 2 { 1 } else { 0 }
+        for _ in 0..3 {
+            let p = branch.state.players[owner]
+            let last = p.cards - 1
+            assert (p.shown[last]!=0)
+            assert (p.hand[last] >> 32) == 10922310
+            assert ppw_hand_cost(p, last) == 1
+            branch = ppw_determinize(branch, 1 - owner, belief, 7)
+        }
+    }
+}
+
+test "public_worlds::public_cost_evidence_changes_the_public_key_but_private_costs_do_not" {
+    let e = ppw_game(10001110)
+    e.state.players[0].shown[1] = 1
+    let base = public_key(e.state, 1)
+    ppw_add_hand_cost_mod(mut e.state, 0, 1, COST_ADD, 2, 0, false)
+    assert base == public_key(e.state, 1)
+    let h = e.state.players[0].held[1]
+    note_price(mut h, Instruction { kind: OP_CHANGE_COST, mode: COST_ADD, duration: 0 }, 2, definition(10001110).packed & 127)
+    e.state.players[0].held[1] = h
+    assert base != public_key(e.state, 1)
+    let restored = ppw_reload(e, 1, 0)
+    let base_cost = (definition(10001110).packed & 127).to_i64()
+    assert ppw_hand_cost(restored.state.players[1], 1) == base_cost + 2
+}
+
+test "public_worlds::a_private_hand_target_cannot_change_the_public_cost_of_a_revealed_follower" {
+    for pi in 0..2 {
+        let pub_flag = pi == 0
+        let x = ppw_game(10001110)
+        x.state.players[0].mana = 4
+        ppw_set_hand_card(mut x.state, 0, 0, 10333310, 0, false)
+        x.state.players[0].shown[1] = bit8(pub_flag)
+        if !pub_flag {
+            ppw_mark_private_copy(mut x.state, 0, 1, [10001110])
+        }
+        let y = x.clone()
+        for k in 0..2 {
+            let e = if k == 0 { x.clone() } else { y.clone() }
+            assert e.state.step(PPW_PLAY)
+            let eid = e.state.players[0].held[k].entity
+            ppw_choose_hand_entity(mut e.state, 0, eid)
+            if k == 0 { x = e } else { y = e }
+        }
+        assert ppw_hand_cost(x.state.players[0], 0) == ppw_hand_cost(y.state.players[0], 0) + 1
+        ppw_same_sample(x, y)
+    }
+}
+
+test "public_worlds::a_private_spellboost_threshold_must_not_reveal_homework_or_clear_other_evidence" {
+    for wc in 0..2 {
+        let with_copy = wc == 1
+        let a = ppw_game(PPW_A)
+        a.state.players[0].mana = 10
+        a.state.players[0].maximum = 10
+        ppw_set_hand_card(mut a.state, 0, 0, 10731310, 0, true)
+        assert record_tutor(mut a.state.players[0].history, Tutor { spec: DeclaredFilter { category: CARD_SPELL } })
+        let b = a.clone()
+        let counts: [u8; 2] = [3, 4]
+        for k in 0..2 {
+            let env = if k == 0 { a.clone() } else { b.clone() }
+            ppw_set_hand_card(mut env.state, 0, 1, 10133310, 0, false)
+            env.state.players[0].spells[1] = counts[k]
+            if with_copy {
+                ppw_mark_private_copy(mut env.state, 0, 1, [10133310, PPW_B])
+            }
+            assert env.state.step(PPW_PLAY)
+            if k == 0 { a = env } else { b = env }
+        }
+        assert (a.state.players[0].hand[0] >> 32) == 10133310
+        assert (b.state.players[0].hand[0] >> 32) == 90033310
+        let x = project_live(a, 1, 0)
+        let y = project_live(b, 1, 0)
+        assert a.state.players[0].history.tutor_count == 1
+        assert b.state.players[0].history.tutor_count == 1
+        assert ppw_copy_constraints_json(x.opp.copy_constraints) == ppw_copy_constraints_json(y.opp.copy_constraints)
+        assert ppw_obs_eq(a.state, 1, b.state, 1)
+        ppw_same_sample(a, b)
+    }
+}
+
+test "public_worlds::a_private_conditional_transform_does_not_disclose_whether_there_was_a_spell" {
+    let x = ppw_game(10001110)
+    x.state.players[0].mana = 9
+    ppw_set_hand_card(mut x.state, 0, 0, 10334120, 0, false)
+    let y = x.clone()
+    ppw_set_hand_card(mut y.state, 0, 1, 10131310, 0, false)
+    assert x.state.step(PPW_PLAY)
+    assert y.state.step(PPW_PLAY)
+    assert (y.state.players[0].hand[0] >> 32) == 90034310
+    assert (x.state.players[0].hand[0] >> 32) == 10001110
+    ppw_same_sample(x, y)
+}
+
+test "public_worlds::public_boosts_on_a_private_copy_depend_on_the_sample_not_the_hidden_card" {
+    let x = ppw_private_copy(PPW_A)
+    let y = x.clone()
+    ppw_set_hand_card(mut y.state, 0, 0, PPW_B, 2, false)
+    ppw_mark_private_copy(mut x.state, 0, 0, [PPW_A, PPW_B])
+    ppw_boost_hand(mut x.state, 2)
+    ppw_mark_private_copy(mut y.state, 0, 0, [PPW_A, PPW_B])
+    ppw_boost_hand(mut y.state, 2)
+    ppw_same_sample(x, y)
+    assert x.state.players[0].spells[0] == 0
+    assert y.state.players[0].spells[0] == 2
+    let belief = ppw_belief_repeat(3, PPW_A, 40)
+    let r1 = ppw_reload(x, 1, 2)
+    let r0 = ppw_reload(x, 0, 2)
+    for k in 0..3 {
+        let env = if k == 0 { x.clone() } else if k == 1 { r1.clone() } else { r0.clone() }
+        let who: u64 = if k == 1 { 0 } else { 1 }
+        let seen: [bool; 2] = [false; 2]
+        for seed in 0..32 {
+            let w = ppw_determinize(env, who, belief, seed)
+            let p = w.state.players[1 - who]
+            let eligible = (p.hand[0] >> 32) == PPW_B
+            let idx: u64 = if eligible { 1 } else { 0 }
+            seen[idx] = true
+            assert p.spells[0] == (if eligible { 2 } else { 0 })
+        }
+        assert seen[0] && seen[1]
+    }
+}
+
+priv fn ppw_boost_stat_make(cid: u64) -> Lane {
+    let e = ppw_private_copy(PPW_A)
+    ppw_set_hand_card(mut e.state, 0, 0, cid, 2, false)
+    ppw_mark_private_copy(mut e.state, 0, 0, [PPW_A, 10131110, 10434110])
+    ppw_boost_hand(mut e.state, 3)
+    e
+}
+
+test "public_worlds::boost_stats_follow_the_sampled_copy_without_disclosing_its_real_name" {
+    let a = ppw_boost_stat_make(PPW_A)
+    let b = ppw_boost_stat_make(10131110)
+    let c = ppw_boost_stat_make(10434110)
+    ppw_same_sample(a, b)
+    ppw_same_sample(a, c)
+    let pool = ppw_belief_repeat(3, PPW_A, 40)
+    let rb = ppw_reload(b, 1, 0)
+    let rc = ppw_reload(c, 0, 0)
+    for k in 0..3 {
+        let env = if k == 0 { a.clone() } else if k == 1 { rb.clone() } else { rc.clone() }
+        let viewer: u64 = if k == 1 { 0 } else { 1 }
+        let seen: Vec<u64> = []
+        for seed in 0..48 {
+            let first = ppw_determinize(env, viewer, pool, seed)
+            let again = ppw_determinize(first, viewer, pool, seed)
+            for m in 0..2 {
+                let e = if m == 0 { first.clone() } else { again.clone() }
+                let p = e.state.players[1 - viewer]
+                let cid = p.hand[0] >> 32
+                ppw_push_unique_u64(mut seen, cid)
+                let n: i64 = if cid == PPW_A { 0 } else { 3 }
+                let base_word = definition(cid).packed
+                let base_atk = ((base_word >> 14) & 127).to_i64()
+                let base_hp = ((base_word >> 7) & 127).to_i64()
+                assert p.spells[0].to_i64() == n
+                assert ppw_hand_atk(p, 0) == base_atk + n
+                assert ppw_hand_hp(p, 0) == base_hp + n
+                assert p.held[0].public_atk == 0 && p.held[0].public_hp == 0
+            }
+        }
+        assert seen.len() == 3
+    }
+}
+
+test "public_worlds::repeated_resampling_deducts_pre_copy_counts_only_once" {
+    let e = ppw_private_copy(PPW_B)
+    e.state.players[0].spells[0] = 6
+    e.state.players[0].boosts[0] = 2
+    ppw_mark_private_copy(mut e.state, 0, 0, [PPW_B])
+    ppw_boost_hand(mut e.state, 3)
+    e.state.players[0].boosts[0] += 1
+    e.state.players[0].held[0].public_evo += 1
+    let belief = ppw_belief_repeat(3, PPW_A, 40)
+    for _ in 0..3 {
+        e = ppw_determinize(e, 1, belief, 7)
+        assert e.state.players[0].spells[0] == 3 && e.state.players[0].boosts[0] == 1
+    }
+}
+
+test "public_worlds::redrawing_a_private_copy_does_not_keep_the_actual_token_marker" {
+    let root = ppw_game(10912120)
+    root.state.players[0].maximum = 5
+    root.state.players[0].mana = 5
+    ppw_truncate_hand(mut root.state, 1, 2)
+    ppw_set_hand_card(mut root.state, 1, 0, 10001110, 0, false)
+    ppw_set_hand_card(mut root.state, 1, 1, 90011110, 7, true)
+    let has_a = false
+    let has_b = false
+    let a = empty_lane()
+    let b = empty_lane()
+    for seed in 0..16 {
+        let e = root.clone()
+        e.state.random = SeedTable.new().seed(seed)
+        e.state.seeded = 1
+        assert e.state.step(PPW_PLAY)
+        let cid = e.state.players[0].hand[e.state.players[0].cards - 1] >> 32
+        if cid == 10001110 {
+            a = e
+            has_a = true
+        } else if cid == 90011110 {
+            b = e
+            has_b = true
+        }
+    }
+    assert has_a && has_b
+    assert ppw_view_json(a, 1, 0) == ppw_view_json(b, 1, 0)
+    assert public_key(a.state, 1) == public_key(b.state, 1)
+    let belief = ppw_belief_repeat(3, PPW_A, 40)
+    for seed in 0..8 {
+        let wa = ppw_determinize(a, 1, belief, seed)
+        let wb = ppw_determinize(b, 1, belief, seed)
+        let ha = project_live(wa, 0, 0).me.hand_info
+        let hb = project_live(wb, 0, 0).me.hand_info
+        let sa = ""
+        let sb = ""
+        emit_LiveHand(ha[ha.len() - 1], mut sa)
+        emit_LiveHand(hb[hb.len() - 1], mut sb)
+        assert sa == sb
+        let hia = wa.state.players[0].cards - 1
+        let hib = wb.state.players[0].cards - 1
+        assert wa.state.step(PPW_PLAY + hia)
+        assert wb.state.step(PPW_PLAY + hib)
+        assert public_key(wa.state, 1) == public_key(wb.state, 1)
+        assert ppw_obs_eq(wa.state, 1, wb.state, 1)
+    }
+}
+
+test "public_worlds::even_a_face_down_graveyard_card_has_a_private_banish_record" {
+    for seat in 0..2 {
+        let e = ppw_game(PPW_A)
+        grave_arrival(mut e.state, seat, PPW_A, 8, false, 0)
+        grave_arrival(mut e.state, seat, PPW_B, 8, false, 0)
+        drive(mut e.state)
+        e.state.tape.enabled = 1
+        e.state.tape.size = 0
+        resolve_grave(mut e.state, Frame { tag: JOB_PROGRAM, seat: byte(seat), id: 10002120 }, Instruction { kind: OP_BANISH_FROM_GRAVEYARD, target: T_ALL_OWN_GRAVEYARD_CARDS })
+        drive(mut e.state)
+        assert e.state.players[seat].history.gy == 0
+        assert e.state.players[seat].history.banished == 2
+        let lost0 = BOOK[e.state.players[seat].history.exile[0].to_u64()].packed >> 32
+        let lost1 = BOOK[e.state.players[seat].history.exile[1].to_u64()].packed >> 32
+        let log_ids: Vec<u64> = []
+        let i: u64 = 0
+        while i < e.state.tape.size {
+            let w0 = e.state.tape.words[i]
+            let w1 = e.state.tape.words[i + 1]
+            let kind = w0 & 255
+            if kind == 39 {
+                assert ((w0 >> 8) & 1) == seat
+                assert ((w0 >> 33) & 255) == 3
+                log_ids.push(w1 & 0xffffffff)
+            } else if kind == 33 {
+                assert false
+            }
+            i += 2
+        }
+        assert log_ids.len() == 2 && log_ids[0] == lost0 && log_ids[1] == lost1
+        assert e.state.players[seat].history.exile_count == 0
+        assert project_live(e, 1 - seat, 1).opp.banished_hidden == 2
+    }
+}
+
+test "public_worlds::private_deck_banish_and_transform_are_not_reveals" {
+    let a = ppw_game(PPW_A)
+    let b = ppw_game(PPW_B)
+    for k in 0..2 {
+        let e = if k == 0 { a.clone() } else { b.clone() }
+        e.state.tape.enabled = 1
+        e.state.tape.size = 0
+        execute_effect(mut e.state, Frame { seat: 0, id: 10002120 }, Instruction { kind: OP_BANISH_DECK_DUPLICATES, target: T_OWN_LEADER }, object(REF_LEADER, 0, 0))
+        drive(mut e.state)
+        let n_ban = e.state.players[0].history.banished
+        assert n_ban > 0
+        let logged: u64 = 0
+        let i: u64 = 0
+        while i < e.state.tape.size {
+            let w0 = e.state.tape.words[i]
+            let kind = w0 & 255
+            if kind == 39 {
+                assert ((w0 >> 33) & 255) == 2
+                logged += 1
+            } else if kind == 33 {
+                assert false
+            }
+            i += 2
+        }
+        assert logged == n_ban
+        ppw_transform_hand(mut e.state, 0, 0, 10032310)
+        assert e.state.players[0].history.reveals == 0
+        assert project_live(e, 1, 7).opp.banished.is_empty()
+        assert project_live(e, 0, 7).me.banished.len() == std.num.min(n_ban, 16)
+        if k == 0 { a = e } else { b = e }
+    }
+    assert ppw_view_json(a, 1, 7) == ppw_view_json(b, 1, 7)
+    let belief = ppw_belief_repeat(3, 10032310, 40)
+    let w1 = ppw_determinize(a, 1, belief, 41)
+    let w2 = ppw_determinize(b, 1, belief, 41)
+    let b1 = project_live(w1, 0, 7).me.banished
+    let b2 = project_live(w2, 0, 7).me.banished
+    assert ppw_eq_i64(b1, b2)
+    assert w1.state.players[0].history.banished == a.state.players[0].history.banished
+    assert ppw_view_json(w1, 1, 7) == ppw_view_json(a, 1, 7)
+}
+
+test "public_worlds::public_history_roundtrip_preserves_old_turns_banish_causes_and_predicates" {
+    let e = ppw_game(10001110)
+    e.state.players[0].maximum = 7
+    e.state.players[0].mana = 7
+    ppw_set_hand_card(mut e.state, 0, 1, 10002210, 0, false)
+    let offers = play_choices(e.state, 0, 0)
+    let enh_act: u64 = 112
+    for k in 0..offers.count.to_u64() {
+        let m = offers.special[k]
+        if m != FORM_FUSION && FORMS[m.to_u64()].kind == MODE_ENHANCE {
+            enh_act = 79 + k
+            break
+        }
+    }
+    assert enh_act < 112
+    assert e.state.step(enh_act)
+    let nb = e.state.players[0].history.banished
+    e.state.players[0].history.exile[nb & 15] = book_index(PPW_B).to_u16()
+    e.state.players[0].history.banished += 1
+    remove_board(mut e.state, 0, 0, 5)
+    drive(mut e.state)
+    assert e.state.step(PPW_PLAY)
+    let spec_f = DeclaredFilter {
+        category: CARD_FOLLOWER,
+        leader: 1,
+        costs: 12,
+        card: book_index(10001110).to_u16(),
+        name: definition(10001110).name,
+        life_min: 1,
+        life_max: 4,
+        base_cost: 1,
+    }
+    let names: [u16; 4] = [book_index(10001110).to_u16(), book_index(10001120).to_u16(), 0, 0]
+    assert record_tutor(mut e.state.players[0].history, Tutor { spec: spec_f, names })
+    assert e.state.players[0].history.tutor_count == 2
+    for who in 0..2 {
+        if who == 1 { assert e.state.step(PPW_END_TURN) }
+        let spec_wire = ppw_view_json(e, who, 4)
+        let copy = ppw_live(spec_wire)
+        assert ppw_view_json(copy, 0, 4) == spec_wire
+        let owner: u64 = who
+        assert copy.state.players[owner].history.exile_count == 1
+        assert ((copy.state.players[owner].history.public_exile[0] >> 16) & 15) == 3
+        assert copy.state.players[owner].history.tutor_count == 2
+        let actual = e.clone()
+        assert ppw_obs_eq(actual.state, who, copy.state, 0)
+        for m in 0..2 {
+            let env = if m == 0 { actual.clone() } else { copy.clone() }
+            let seat: u64 = if m == 0 { 0 } else { owner }
+            let tok = token(10001110)
+            retire_tutors(mut env.state.players[seat].history, tok, 2, 0)
+            assert env.state.players[seat].history.tutor_count == 1
+            retire_tutors(mut env.state.players[seat].history, tok, 2, 0)
+            assert env.state.players[seat].history.tutor_count == 0
+        }
+    }
+}
+
+test "public_worlds::exposing_a_fuser_is_public_evidence_even_without_playing_it" {
+    let e = ppw_game(10933110)
+    ppw_fuse_pair(mut e.state, 0, 0, 1)
+    let original = project_live(e, 1, 0).opp.revealed
+    assert original.len() == 1 && original[0] == 10933110
+    let own = ppw_reload(e, 0, 0)
+    assert ppw_eq_i64(project_live(own, 1, 0).opp.revealed, original)
+    let blank = e.clone()
+    blank.state.players[0].history.reveals = 0
+    assert public_key(blank.state, 1) != public_key(e.state, 1)
+}
+
+test "public_worlds::playing_a_known_derivative_cannot_create_new_deck_evidence_on_rotation" {
+    let e = ppw_game(PPW_A)
+    e.state.players[0].mana = 10
+    e.state.players[0].held[0].origin = 2
+    e.state.players[0].created[0] = 1
+    e.state.players[0].shown[0] = 1
+    assert e.state.step(PPW_PLAY)
+    assert project_live(e, 1, 0).opp.revealed.is_empty()
+    let own = ppw_reload(e, 0, 0)
+    assert project_live(own, 1, 0).opp.revealed.is_empty()
+}
+
+test "public_worlds::visible_cards_stay_revealed_across_resampling_and_reload" {
+    let e = ppw_game(PPW_A)
+    e.state.players[0].mana = 10
+    assert e.state.step(PPW_PLAY)
+    remove_board(mut e.state, 0, 0, 1)
+    drive(mut e.state)
+    let v = project_live(e, 1, 4)
+    assert v.opp.banished.len() == 1 && v.opp.banished[0] == PPW_A.to_i64()
+    assert v.opp.revealed.len() == 1 && v.opp.revealed[0] == PPW_A.to_i64()
+    let belief = ppw_belief_repeat(3, PPW_B, 40)
+    let sample = ppw_determinize(e, 1, belief, 55)
+    let sr = project_live(sample, 1, 4).opp.revealed
+    assert sr.len() == 1 && sr[0] == PPW_A.to_i64()
+    let copy = project_live(ppw_build(v), 0, 4)
+    assert copy.opp.banished.len() == 1 && copy.opp.banished[0] == PPW_A.to_i64()
+    assert copy.opp.revealed.len() == 1 && copy.opp.revealed[0] == PPW_A.to_i64()
+}
+
+test "public_worlds::seeded_public_sample_is_independent_of_actual_draw_order_and_private_deck_copies" {
+    let a = ppw_game(PPW_A)
+    ppw_set_deck(mut a.state, 0, [PPW_A, PPW_B])
+    let b = a.clone()
+    ppw_set_deck(mut b.state, 0, [PPW_B, PPW_A])
+    let op = Instruction { kind: OP_COPY_RANDOM_ENEMY_DECK_TO_HAND, target: T_OWN_LEADER, amount: 1 }
+    execute_effect(mut a.state, Frame { seat: 1, id: 10002120 }, op, object(REF_LEADER, 1, 0))
+    drive(mut a.state)
+    execute_effect(mut b.state, Frame { seat: 1, id: 10002120 }, op, object(REF_LEADER, 1, 0))
+    drive(mut b.state)
+    assert ppw_view_json(a, 0, 43) == ppw_view_json(b, 0, 43)
+    let belief = ppw_belief_repeat(1, 10002120, 40)
+    for seed in 0..12 {
+        let w1 = ppw_determinize(a, 0, belief, seed)
+        let w2 = ppw_determinize(b, 0, belief, seed)
+        assert ppw_eq_u64(ppw_deck_ids(w1.state, 0), ppw_deck_ids(w2.state, 0))
+        let h1 = w1.state.players[1].hand[w1.state.players[1].cards - 1] >> 32
+        let h2 = w2.state.players[1].hand[w2.state.players[1].cards - 1] >> 32
+        assert h1 == h2
+    }
+}
+
+test "public_worlds::unseen_deck_and_hand_modifiers_do_not_transfer_to_the_sampled_cards" {
+    let plain = ppw_game(PPW_A)
+    let belief = ppw_belief_repeat(3, PPW_B, 40)
+    for zi in 0..2 {
+        let altered = plain.clone()
+        if zi == 0 {
+            altered.state.players[0].spells[0] = 6
+            altered.state.players[0].held[0].flags = altered.state.players[0].held[0].flags | 1
+            alter_hand_keyword(mut altered.state.players[0].held[0], definition(altered.state.players[0].hand[0] >> 32), Instruction { kind: OP_ADD_KEYWORD, keyword: 1, duration: 0 })
+        } else {
+            altered.state.players[0].boosts_deck[0] = 5
+            let w0 = deck_at(altered.state, 0, 0)
+            let info0 = definition(w0 >> 32)
+            if (info0.traits & PASS_SPELLBOOST_COST_REDUCTION) != 0 {
+                let p0 = std.num.min(natural((w0 & 127).to_i64() - 5), 127)
+                deck_set(mut altered.state, 0, 0, (w0 - (w0 & 127)) | p0)
+            }
+        }
+        assert ppw_view_json(plain, 1, 0) == ppw_view_json(altered, 1, 0)
+        let a = ppw_determinize(plain, 1, belief, 77)
+        let b = ppw_determinize(altered, 1, belief, 77)
+        assert ppw_hand_cost(a.state.players[0], 0) == ppw_hand_cost(b.state.players[0], 0)
+        assert (deck_at(a.state, 0, 0) & 127) == (deck_at(b.state, 0, 0) & 127)
+        assert ppw_view_json(a, 0, 0) == ppw_view_json(b, 0, 0)
+    }
+}
+
+test "public_worlds::private_deck_modifier_allocation_order_does_not_control_the_sampled_draw" {
+    let a = ppw_game(PPW_B)
+    a.state.players[0].left = 2
+    let base_word = definition(PPW_B).packed
+    let base_cost = (base_word & 127).to_i64()
+    for i in 0..2 {
+        let amt = (i + 1).to_i64()
+        let p = std.num.min(natural(base_cost - amt), 127)
+        deck_set(mut a.state, 0, i, (base_word - (base_word & 127)) | p)
+        a.state.players[0].deck_prices[i] = DeckPrice { baseline: (-amt).to_i16(), modified: 4 }
+    }
+    build_bag(mut a.state, 0)
+    let b = a.clone()
+    let d0 = deck_at(b.state, 0, 0)
+    let d1 = deck_at(b.state, 0, 1)
+    let dp0 = b.state.players[0].deck_prices[0]
+    let dp1 = b.state.players[0].deck_prices[1]
+    deck_set(mut b.state, 0, 0, d1)
+    deck_set(mut b.state, 0, 1, d0)
+    b.state.players[0].deck_prices[0] = dp1
+    b.state.players[0].deck_prices[1] = dp0
+    build_bag(mut b.state, 0)
+    assert ppw_view_json(a, 0, 0) == ppw_view_json(b, 0, 0)
+    assert public_key(a.state, 0) == public_key(b.state, 0)
+    let prior = ppw_belief_empty()
+    let wa = ppw_determinize(a, 0, prior, 27)
+    let wb = ppw_determinize(b, 0, prior, 27)
+    let la = wa.state.players[0].left - 1
+    let lb = wb.state.players[0].left - 1
+    assert (deck_at(wa.state, 0, la) & 127) == (deck_at(wb.state, 0, lb) & 127)
+}
+
+test "public_worlds::deck_order_with_different_versions_of_one_card_is_not_public" {
+    let a = ppw_game(PPW_B)
+    a.state.players[0].boosts_deck[0] = 3
+    let w0 = deck_at(a.state, 0, 0)
+    let p0 = std.num.min(natural((w0 & 127).to_i64() - 3), 127)
+    deck_set(mut a.state, 0, 0, (w0 - (w0 & 127)) | p0)
+    let b = a.clone()
+    let n = b.state.players[0].left
+    for i in 0..(n / 2) {
+        let j = n - 1 - i
+        let wi = deck_at(b.state, 0, i)
+        let wj = deck_at(b.state, 0, j)
+        let bi = b.state.players[0].boosts_deck[i]
+        let bj = b.state.players[0].boosts_deck[j]
+        deck_set(mut b.state, 0, i, wj)
+        deck_set(mut b.state, 0, j, wi)
+        b.state.players[0].boosts_deck[i] = bj
+        b.state.players[0].boosts_deck[j] = bi
+    }
+    for viewer in 0..2 {
+        assert ppw_view_json(a, viewer, 13) == ppw_view_json(b, viewer, 13)
+        assert public_key(a.state, viewer) == public_key(b.state, viewer)
+    }
+    let spec = project_live(a, 0, 13)
+    assert project_live(b, 1, 13).opp.deck_info.is_empty()
+    let copy = ppw_build(spec)
+    let c7: u64 = 0
+    let c10: u64 = 0
+    for i in 0..copy.state.players[0].left {
+        let cost = deck_at(copy.state, 0, i) & 127
+        if cost == 7 { c7 += 1 }
+        if cost == 10 { c10 += 1 }
+    }
+    assert c7 == 1 && c10 == copy.state.players[0].left - 1
+}

@@ -1,0 +1,164 @@
+namespace swb
+
+priv fn obs_emblem(id:u64) ->u64 {
+    for j in 1..EMBLEMS.len() {
+        if EMBLEMS[j].source.to_u64()==id { return j }
+    }
+    0
+}
+
+priv fn put_emblem(mut g:Battle,s:u64,def:u64,countdown:u8) ->u64 {
+    let n=g.players[s].nleader
+    assert def>0 && n<5
+    g.entities+=1
+    g.players[s].leader[n]=LeaderObject {entity:g.entities.to_u32(),cid:EMBLEMS[def].source,
+        definition:byte(def),countdown,before:countdown,order:(n+1).to_u16()}
+    g.players[s].nleader+=1
+    g.players[s].emblems+=1
+    n
+}
+
+priv fn wheel_setup(positive:u8,negative:u8) -> Battle {
+    let g=scenario(17,8)
+    g.first=0
+    g.turn=15
+    g.players[0].maximum=8
+    g.players[0].class_id=7
+    g.players[0].turns=8
+    g.players[0].left=1
+    g.players[1].class_id=7
+    g.players[1].turns=7
+    g.players[1].left=8
+    g.players[1].hp=19
+    g.deck[0]=definition(10001110).packed
+    build_bag(mut g,0)
+    build_bag(mut g,1)
+    give(mut g,0,10001110)
+    if positive!=0 {
+        place(mut g,1,10574110)
+        g.players[1].board[0].attack=2
+        g.players[1].board[0].hp=1
+        g.players[1].perm[0].random_b=positive
+    }
+    if negative!=0 {
+        put_emblem(mut g,1,obs_emblem(10574110),4-used_count(negative))
+        g.players[1].leader[0].random_a=negative
+    }
+    g
+}
+
+test "random_progress::recorded_effects_fit_the_current_layout" {
+    let ix=obs_emblem(10574110)
+    assert ix!=0 && definition(10574110).fusion==0
+    let d=EMBLEMS[ix]
+    let r=REACTIONS[d.reactions.to_u64()]
+    assert r.more==0 && r.once==0 && r.limit==0 && r.period==0
+    assert r.event==EV_TURN_STARTED && PROGRAM[r.body.to_u64()].variant==1
+    assert PROGRAM[entrypoint(10574110,TR_TURN_START)].variant==2
+    // The bytecode stores the identical opening and expiry wheel once.
+    assert d.expire==0 && d.death==0
+    let lower:u64=0
+    let upper:u64=0
+    for j in 1..PROGRAM.len() {
+        let op=PROGRAM[j]
+        if op.kind!=OP_RANDOM_CHOICE || op.variant==0 { continue }
+        assert op.size<=3
+        if op.variant==1 { lower+=1 } else { assert op.variant==2
+            upper+=1 }
+    }
+    assert lower==1 && upper==1
+    let k=definition(10574110).reactions.to_u64()
+    while k!=0 {
+        let t=REACTIONS[k]
+        assert t.zone!=ZONE_LEADER_AREA || (t.once==0 && t.period==0 && t.limit==0)
+        if t.more==0 { break }
+        k+=1
+    }
+}
+
+test "random_progress::slaus_will_heal_or_buff_the_board" {
+    let a=wheel_setup(3,0)
+    let b=wheel_setup(5,0)
+    assert obs_same_legal(a,b)
+    for s in 0..2 { obs_compare(a,b,s,false) }
+    assert a.step(0) && b.step(0)
+    assert a.players[1].hp==20 && b.players[1].hp==19
+    assert a.players[1].board[0].attack==2 && b.players[1].board[0].attack==4
+}
+
+test "random_progress::identical_countdowns_do_not_imply_the_same_last_roll" {
+    let a=wheel_setup(0,3)
+    let b=wheel_setup(0,5)
+    assert obs_same_legal(a,b)
+    for s in 0..2 { obs_compare(a,b,s,false) }
+    assert a.step(0) && b.step(0)
+    assert a.players[1].hp==16 && b.players[1].hp==19
+}
+
+test "random_progress::all_five_emblems_and_both_sides_preserve_independent_masks" {
+    let ix=obs_emblem(10574110)
+    for slot in 0..5 {
+        let g=wheel_setup(3,0)
+        for s in 0..2 {
+            let mask=byte(slot+1+s)
+            let j:u64=1
+            for k in 0..5 {
+                if k==(slot+s)%5 {
+                    put_emblem(mut g,s,ix,4-used_count(mask))
+                    g.players[s].leader[k].random_a=mask
+                } else {
+                    if j==ix { j+=1 }
+                    put_emblem(mut g,s,j,EMBLEMS[j].countdown)
+                    j+=1
+                }
+            }
+        }
+        for seat in 0..2 {
+            let a:[u8;1024]=[0;1024]
+            let b:[u8;1792]=[0;1792]
+            observe(g,seat,false,mut a)
+            observe(g,seat,true,mut b)
+            for side in 0..2 {
+                let owner=side^seat
+                for j in 0..5 {
+                    let mask=if j==(slot+owner)%5 { slot+1+owner } else { 0 }
+                    let low=(a[827+j].to_u64()>>(2*side))&3
+                    let high=(a[825+side].to_u64()>>(j+1))&1
+                    assert (low|(high<<2))==mask
+                    assert b[1706+5*side+j]==byte(mask)
+                    assert (a[825+side]&1)==0 && b[1642+5*side+j]==0
+                }
+            }
+            let j=5*(1-seat)
+            assert a[110+12*j]>>5==3
+            assert b[1696+j]==3 && b[1686+j]==0
+        }
+    }
+}
+
+priv fn apply_wheel_pick(mut g:Battle,index:u64) {
+    let f=Frame {source:at_board(g,1,0),seat:1,id:10574110}
+    let op=PROGRAM[entrypoint(10574110,TR_TURN_START)]
+    let c=Choices {}
+    include_option(mut c,(op.first.to_u64()+index).to_u32())
+    save_wheel(mut g,f,op,c)
+}
+
+test "random_progress::option_order_does_not_matter_and_all_used_is_distinct" {
+    let a=wheel_setup(1,5)
+    let b=wheel_setup(2,5)
+    apply_wheel_pick(mut a,1)
+    apply_wheel_pick(mut b,0)
+    let c=b.clone()
+    apply_wheel_pick(mut c,2)
+    for s in 0..2 {
+        obs_compare(a,b,s,true)
+        obs_compare(a,c,s,false)
+        let x:[u8;1024]=[0;1024]
+        let y:[u8;1792]=[0;1792]
+        observe(c,s,false,mut x)
+        observe(c,s,true,mut y)
+        let j=5*(1-s)
+        assert x[110+12*j]>>5==7 && y[1696+j]==7
+    }
+}

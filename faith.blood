@@ -1,0 +1,125 @@
+namespace swb
+
+priv fn initialize_faiths(mut g:Battle) {
+    let total:u64=0
+    for s in 0..2 {
+        let found:u64=0
+        for i in 0..40 {
+            let ix=definition(g.deck[s*40+i]>>32).faith
+            if ix!=0 { found=found|(1<<ix.to_u64()) }
+        }
+        for j in 1..FAITHS.len() {
+            if (found&(1<<j))==0 || g.players[s].nleader==5 { continue }
+            let d=FAITHS[j]
+            let i=g.players[s].nleader
+            total+=1
+            let id=BOOK[d.source.to_u64()].packed>>32
+            g.players[s].leader[i]=LeaderObject {entity:total.to_u32(),cid:id.to_u32(),faith:byte(j),
+                progress:d.initial.to_u16(),order:(i+1).to_u16()}
+            g.players[s].nleader+=1
+            signal(mut g,EV_FAITH_PLACED,s,object(REF_FAITH,s,total.to_u32()),id,d.initial.to_u64())
+        }
+    }
+    if total==0 { return }
+    for s in 0..2 {
+        for i in 0..g.players[s].cards { g.players[s].held[i].entity+=total.to_u32() }
+    }
+    g.entities+=total
+}
+
+priv fn faith_bonus(p:Player) ->u64 {
+    let n:u64=0
+    for i in 0..p.nleader {
+        if p.leader[i].faith!=0 { n+=p.leader[i].bonus.to_u64() }
+    }
+    n
+}
+
+priv fn faith_slot(p:Player,code:u8) ->u64 {
+    for j in 0..p.nleader {
+        if p.leader[j].faith==code { return j }
+    }
+    12
+}
+
+priv fn faith_event(mut g:Battle,ev:Notice) {
+    let s=ev.seat.to_u64()
+    let trigger=ev.kind
+    if trigger==EV_CARD_PLAYED && (ev.flags&SIGNAL_ENHANCED)==0 { return }
+    if trigger==EV_FOLLOWER_SUPER_EVOLVED && (ev.flags&SIGNAL_EVOLVE)!=0 { trigger=EV_FOLLOWER_EVOLVED }
+    if trigger!=EV_CARD_PLAYED && trigger!=EV_FOLLOWER_EVOLVED && trigger!=EV_FOLLOWER_SUMMONED &&
+        trigger!=EV_MODE_SELECTED && trigger!=EV_AMULET_DESTROYED { return }
+    let n=g.players[s].nleader
+    for i in 0..n {
+        let a=g.players[s].leader[i]
+        if a.faith==0 || a.entity>ev.stamp.to_u32() { continue }
+        let r=FAITHS[a.faith.to_u64()]
+        if r.kind==trigger && event_filter(ev,r.filter) {
+            g.players[s].leader[i].progress+=r.amount.to_u16()
+            announce(mut g,EV_FAITH_VALUE_CHANGED,s,object(REF_FAITH,s,a.entity),a.cid.to_u64())
+        }
+    }
+    for i in 0..n {
+        let a=g.players[s].leader[n-i-1]
+        if a.faith==0 || a.stacks==0 || a.entity>ev.stamp.to_u32() { continue }
+        if (a.ability==1 && trigger==EV_FOLLOWER_EVOLVED) || (a.ability==2 && trigger==EV_CARD_PLAYED) ||
+            (a.ability==3 && trigger==EV_FOLLOWER_SUMMONED) {
+            let count=std.num.min(a.stacks,ev.abilities)
+            if count==0 { continue }
+            if (g.trace.enabled!=0) {
+                for _ in 0..count.to_u64() {
+                    signal(mut g,EV_FAITH_ABILITY_TRIGGERED,s,object(REF_FAITH,s,a.entity),a.cid.to_u64(),1)
+                }
+            }
+            let f=Frame {pc:a.grant,seat:byte(s),id:a.cid,source:object(REF_FAITH,s,a.entity),
+                event:ev.source,event_id:ev.cid,limit:a.grant,repeat:count-1}
+            submit(mut g,f)
+        }
+    }
+}
+
+priv fn change_faith(mut g:Battle,f:Frame,op:Instruction,n:u64) {
+    let s=f.seat.to_u64()
+    let i=faith_slot(g.players[s],op.faith)
+    if i==12 { return }
+    let instance=g.players[s].leader[i]
+    let obj=object(REF_FAITH,s,instance.entity)
+    if op.kind==OP_CONSUME_FAITH {
+        if instance.progress.to_u64()<n {
+            announce(mut g,EV_FAITH_CONSUME_FAILED,s,f.source,f.id.to_u64())
+            return
+        }
+        g.players[s].leader[i].progress-=n.to_u16()
+        announce(mut g,EV_FAITH_CONSUMED,s,f.source,f.id.to_u64())
+        announce(mut g,EV_FAITH_VALUE_CHANGED,s,obj,instance.cid.to_u64())
+        delegate(mut g,f,op.body)
+    } else if op.kind==OP_GRANT_FAITH_ABILITY {
+        g.players[s].leader[i].stacks+=1
+        g.players[s].leader[i].grant=op.body
+        g.players[s].leader[i].ability=op.variant
+        announce(mut g,EV_FAITH_ABILITY_GRANTED,s,f.source,f.id.to_u64())
+    } else {
+        g.players[s].leader[i].bonus+=byte(n)
+        announce(mut g,EV_FAITH_MODE_SELECTION_BONUS_GRANTED,s,f.source,f.id.to_u64())
+    }
+}
+
+priv fn distribute_faith(mut g:Battle,f:Frame,op:Instruction) {
+    let s=f.seat.to_u64()
+    let j=faith_slot(g.players[s],op.faith)
+    if j==12 { return }
+    let total=g.players[s].leader[j].progress.to_u64()
+    let count=op.size.to_u64()
+    let buckets:[u16;16]=[0;16]
+    if (g.seeded==0) && total>0 { g.chance=1
+        return }
+    for _ in 0..total { buckets[g.random.below(count)]+=1 }
+    announce(mut g,EV_RANDOM_DISTRIBUTION_RESOLVED,s,f.source,f.id.to_u64())
+    for ix in 0..count {
+        let i=count-ix-1
+        if buckets[i]==0 { continue }
+        let branch=f
+        branch.counter=buckets[i]
+        delegate(mut g,branch,BRANCHES[op.first.to_u64()+i].body)
+    }
+}

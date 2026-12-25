@@ -1,0 +1,148 @@
+namespace swb
+
+// action-112-v2: little-endian bits 0..63 and 64..111.
+@derive(Copy)
+pub struct Mask { lo: u64 = 0, hi: u64 = 0 }
+
+@inline
+@overflow(wrap)
+pub fn Mask.contains(m: Mask, i: u64) -> bool {
+    if i >= 112 { return false }
+    let word = if i < 64 { m.lo } else { m.hi }
+    (word & (1 << (i & 63))) != 0
+}
+
+@inline
+@overflow(wrap)
+pub fn Mask.enable(mut m: Mask, i: u64) {
+    if i < 64 { m.lo = m.lo | (1 << i) }
+    else if i < 112 { m.hi = m.hi | (1 << (i - 64)) }
+}
+
+@overflow(wrap)
+pub fn choice_mask(size: u64, grave: bool, page: u64) -> Mask {
+    let m = Mask {}
+    if !grave {
+        let n = std.num.min(size, 16)
+        m.lo = ((1 << n) - 1) << 45
+        return m
+    }
+    if page > 0 { m.enable(61) }
+    if size == 0 || page > (size - 1) / 16 { return m }
+    let left = size - 16 * page
+    if left > 16 { m.enable(62) }
+    for i in 0..std.num.min(left, 16) { m.enable(63 + i) }
+    m
+}
+
+@overflow(wrap)
+pub fn mulligan_mask(hand: u64, deck: u64) -> Mask {
+    if hand > 9 { return Mask {} }
+    let n = 1 << std.num.min(hand, 4)
+    if deck >= hand { return choice_mask(n, false, 0) }
+    let m = Mask {}
+    for i in 0..n {
+        let k = i
+        let count: u64 = 0
+        while k > 0 {
+            count += 1
+            k = k & (k - 1)
+        }
+        if count <= deck { m.enable(45 + i) }
+    }
+    m
+}
+
+// One column per board/hand slot. The caller supplies card-specific
+// offers. The rest depends only on visible units and turn resources.
+pub struct Decision {
+    second: bool
+    turns: u64
+    ep: u64
+    sep: u64
+    evolved: bool
+    super_evolved: bool
+    extra_available: bool
+    extra_active: bool
+    extra_uses: u64
+    normal: u64
+    special: u64
+    activate: u64
+    units: u64
+    already_evolved: u64
+    ready: u64
+    rush: u64
+    block_face: u64
+    block_units: u64
+    ignore_ward: u64
+    enemy: u64
+    ward: u64
+    ambush: u64
+    intimidate: u64
+}
+
+@overflow(wrap)
+pub fn Decision.mask(d: Decision) -> Mask {
+    let m = Mask { lo: 1 | ((d.normal & 511) << 1) | ((d.activate & 31) << 40),
+        hi: (d.special & 0x7ffffff) << 15 }
+    if d.second && d.extra_available && !d.extra_active && d.extra_uses < 2 { m.enable(111) }
+    if !d.evolved {
+        let targets = d.units & (31 ^ (d.already_evolved & 31))
+        let turn = d.turns + (if d.second { 1 } else { 0 })
+        if d.ep > 0 && turn >= 5 { m.lo = m.lo | (targets << 40) }
+        if d.sep > 0 && turn >= 7 && !d.super_evolved { m.hi = m.hi | (targets << 42) }
+    }
+    let ready = d.ready & d.units & 31
+    if ready == 0 { return m }
+    let visible = d.enemy & (31 ^ ((d.ambush | d.intimidate) & 31))
+    let guards = visible & d.ward
+    for i in 0..5 {
+        let bit: u64 = 1 << i
+        if ready & bit == 0 { continue }
+        let guarded = guards != 0 && (d.ignore_ward & bit) == 0
+        let targets: u64 = if (d.block_units & bit) != 0 { 0 } else if guarded { guards } else { visible }
+        let face: u64 = if guarded || ((d.block_face | d.rush) & bit) != 0 { 0 } else { 1 }
+        m.lo = m.lo | (((targets << 1) | face) << (10 + 6*i))
+    }
+    m
+}
+
+@export("swb_masks")
+pub fn masks(input: [u64], mut result: [u64]) -> u32 {
+    if input.len() % 24 != 0 || result.len() != input.len()/12 { return 0 }
+    for i in 0..(input.len()/24) {
+        let a = input[i*24..i*24+24]
+        let m = match a[0] {
+            0 => Mask {},
+            1 => choice_mask(a[1], false, 0),
+            2 => choice_mask(a[1], true, a[2]),
+            3 => mulligan_mask(a[1], a[2]),
+            4 => Decision {
+                second: a[1] != 0, turns: a[2], ep: a[3], sep: a[4],
+                evolved: a[5] != 0, super_evolved: a[6] != 0,
+                extra_available: a[7] != 0, extra_active: a[8] != 0, extra_uses: a[9],
+                normal: a[10], special: a[11], activate: a[12],
+                units: a[13], already_evolved: a[14], ready: a[15], rush: a[16],
+                block_face: a[17], block_units: a[18], ignore_ward: a[19],
+                enemy: a[20], ward: a[21], ambush: a[22], intimidate: a[23]
+            }.mask(),
+            _ => return 0
+        }
+        result[i*2] = m.lo
+        result[i*2+1] = m.hi
+    }
+    1
+}
+
+test "grave pages cross the word boundary" {
+    let a = choice_mask(17, true, 0)
+    assert a.contains(63) && a.contains(64) && a.contains(78)
+    assert !a.contains(61) && a.contains(62)
+    let b = choice_mask(17, true, 1)
+    assert b.contains(61) && !b.contains(62) && b.contains(63) && !b.contains(64)
+}
+
+test "short decks leave holes" {
+    let m = mulligan_mask(4, 1)
+    assert m.contains(45) && m.contains(53) && !m.contains(48) && !m.contains(60)
+}

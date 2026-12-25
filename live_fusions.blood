@@ -1,0 +1,416 @@
+namespace swb
+
+// Fusion material restoration and player-relative projection.
+// Never expose an opponent's hidden material card identity.
+@derive(Copy)
+priv struct FusionRec {
+    owner:u8=0
+    seq:i64=0
+    mat_idx:u16=0
+    card:i64=0
+    into_card:i64=0
+    known:bool=false
+}
+
+priv fn fusion_placeholder(filter:u16,class_id:u64) ->u64 {
+    let fallback:u64=0
+    for tok in 1..BOOK.len() {
+        let c=BOOK[tok]
+        if !match_entry(filter,c.packed) { continue }
+        if c.collectible!=0 && (c.leader==0 || c.leader.to_u64()==class_id) { return tok }
+        if fallback==0 { fallback=tok }
+    }
+    fallback
+}
+
+priv fn place_live_exit(k:u64,exits:[Vec<u64>],mut assigned:[u64],mut seen:[bool]) ->bool {
+    for pos in exits[k] {
+        if seen[pos] { continue }
+        seen[pos]=true
+        let prev=assigned[pos]
+        if prev==0 || place_live_exit(prev-1,exits,mut assigned,mut seen) {
+            assigned[pos]=k+1
+            return true
+        }
+    }
+    false
+}
+
+priv fn valid_live_exits(pool_len:u64,exits:[Vec<u64>]) ->bool {
+    if exits.is_empty() { return true }
+    if exits.len()>pool_len || exits.len()>9 { return false }
+    for row in exits {
+        if row.is_empty() { return false }
+        let prev:u64=0
+        let has_prev=false
+        for idx in row {
+            if idx>=pool_len || (has_prev && idx<=prev) { return false }
+            prev=idx
+            has_prev=true
+        }
+    }
+    let assigned:Vec<u64>=Vec.with_capacity(pool_len)
+    for _ in 0..pool_len { assigned.push(0) }
+    for k in 0..exits.len() {
+        let seen:Vec<bool>=Vec.with_capacity(pool_len)
+        for _ in 0..pool_len { seen.push(false) }
+        if !place_live_exit(k,exits,mut assigned,mut seen) { return false }
+    }
+    true
+}
+
+priv fn same_exits(a:[Vec<u64>],b:[Vec<u64>]) ->bool {
+    if a.len()!=b.len() { return false }
+    for i in 0..a.len() {
+        if !std.slice.eq(a[i],b[i]) { return false }
+    }
+    true
+}
+
+priv fn same_material_copy(a:LiveMaterial,b:LiveMaterial) ->bool {
+    if a.from_viewer!=b.from_viewer || a.from_opponent!=b.from_opponent ||
+        !same_exits(a.candidate_exits,b.candidate_exits) { return false }
+    if a.copy_candidates is .Some(va) {
+        if b.copy_candidates is .Some(vb) { std.slice.eq(va,vb) } else { false }
+    } else {
+        b.copy_candidates is .None
+    }
+}
+
+priv fn valid_fusion_chain(g:Battle,head:u16) ->bool {
+    let cur=head.to_u64()
+    let seen:[bool;128]=[false;128]
+    while cur!=0 {
+        if cur>g.materials.size || cur>128 || seen[cur-1] { return false }
+        seen[cur-1]=true
+        cur=g.materials.rows[cur-1].prev.to_u64()
+    }
+    true
+}
+
+priv fn valid_visible_fusions(g:Battle,viewer:u64) ->bool {
+    if viewer>1 || g.materials.size>128 { return false }
+    for seat in 0..2 {
+        let p:view Player=g.players[seat]
+        for i in 0..p.cards {
+            if seat!=viewer && (p.shown[i]==0) { continue }
+            if !valid_fusion_chain(g,p.held[i].fusion) { return false }
+        }
+        for j in 0..p.count {
+            if !valid_fusion_chain(g,p.perm[j].fusion) { return false }
+        }
+    }
+    true
+}
+
+// Per-owner 1-based monotonic consumption sequence. Never leak raw CardState.entity.
+priv fn material_sequence(g:Battle,idx:u64) ->i64 {
+    let m=g.materials.rows[idx]
+    if m.sequence!=0 { return m.sequence.to_i64() }
+    let seat=m.seat
+    let ent=m.entity
+    let seq:i64=0
+    for k in 0..=idx {
+        let r=g.materials.rows[k]
+        if r.seat!=seat { continue }
+        let dup=if r.entity!=0 {
+            for j in 0..k {
+                if g.materials.rows[j].seat==seat && g.materials.rows[j].entity==r.entity { break true }
+            } else { false }
+        } else { false }
+        if !dup { seq+=1 }
+        if k<idx && ent!=0 && r.entity==ent { return seq }
+    }
+    seq
+}
+
+priv fn attach_fusion_material(mut g:Battle,pi:u64,target_head:u16,is_spent:bool,m:LiveMaterial,
+    mut recs:[FusionRec;128],mut nrecs:u64) ->Option<u16> {
+    let into_tok=live_id(m.into_card)
+    if into_tok==0 || BOOK[into_tok].fusion==0 { return .None }
+    let form=FUSIONS[BOOK[into_tok].fusion.to_u64()]
+    let owner=if m.sequence==0 && !m.public_known {
+        if m.card is .None { 1 } else { 0 }
+    } else {
+        pi^bit_if(m.other_owner,1)
+    }
+    let has_cands=m.copy_candidates is .Some(_)
+    let cands_len=if m.copy_candidates is .Some(v) { v.len() } else { 0 }
+    if m.sequence<0 ||
+        (m.card is .None && (m.public_known || owner==0)) ||
+        (m.card is .Some(_) && !m.public_known && owner!=0) ||
+        (m.public_known && has_cands) ||
+        ((m.from_viewer || m.from_opponent || m.copy_group is .Some(_)) && !has_cands) ||
+        (m.from_opponent && (m.from_viewer || cands_len>0)) ||
+        (!m.candidate_exits.is_empty() && (!m.from_viewer || m.copy_group is .None || !valid_live_exits(cands_len,m.candidate_exits))) ||
+        (m.copy_group is .Some(cg) && (cg<1 || cg>m.sequence)) {
+        return .None
+    }
+    if m.copy_candidates is .Some(pool) {
+        for cid in pool { if live_id(cid)==0 { return .None } }
+    }
+    let card_val=m.card ?? 0
+    if m.sequence>0 {
+        for i in 0..nrecs {
+            let prev=recs[i]
+            if prev.owner.to_u64()==owner && prev.seq==m.sequence {
+                if is_spent || prev.card!=card_val || prev.into_card!=m.into_card || prev.known!=m.public_known {
+                    return .None
+                }
+                let orig=g.materials.rows[prev.mat_idx.to_u64()-1]
+                if orig.prev==target_head {
+                    return .Some(prev.mat_idx)
+                }
+                // Reuse the exact stored material token/metadata in a linked node for this subject.
+                if g.materials.size>=g.materials.rows.len() { return .None }
+                let row=orig
+                row.prev=target_head
+                row.inherited=0
+                g.materials.rows[g.materials.size]=row
+                g.materials.size+=1
+                return .Some(g.materials.size.to_u16())
+            }
+        }
+    }
+    let mat_tok=if m.card is .Some(cid) { live_id(cid) } else { fusion_placeholder(form.filter,g.players[owner].class_id) }
+    if mat_tok==0 || !match_entry(form.filter,BOOK[mat_tok].packed) { return .None }
+    if g.materials.size>=g.materials.rows.len() { return .None }
+    g.entities+=1
+    let seq_id=if m.sequence>0 { m.sequence.to_u16() } else { g.materials.seq[owner]+1 }
+    if seq_id>g.materials.seq[owner] { g.materials.seq[owner]=seq_id }
+    let row=Material {token:mat_tok.to_u16(),parent:into_tok.to_u16(),prev:target_head,inherited:0,
+        entity:seq_id,sequence:seq_id,seat:byte(owner),known:bit8(m.public_known)}
+    if m.copy_candidates is .Some(pool) && !pool.is_empty() && m.candidate_exits.is_empty() && !m.from_viewer {
+        if g.materials.used+pool.len()>g.materials.choices.len() { return .None }
+        row.choices_at=g.materials.used.to_u16()
+        row.choices_len=pool.len().to_u16()
+        row.batch=(m.copy_group ?? 0).to_u16()
+        for cid in pool {
+            g.materials.choices[g.materials.used]=live_id(cid).to_u16()
+            g.materials.used+=1
+        }
+    }
+    g.materials.rows[g.materials.size]=row
+    g.materials.size+=1
+    let idx=g.materials.size.to_u16()
+    if m.sequence>0 && nrecs<128 {
+        recs[nrecs]=FusionRec {owner:byte(owner),seq:m.sequence,mat_idx:idx,card:card_val,
+            into_card:m.into_card,known:m.public_known}
+        nrecs+=1
+    }
+    .Some(idx)
+}
+
+priv fn restore_side_fusions(mut g:Battle,pi:u64,side:LiveSide,mut recs:[FusionRec;128],mut nrecs:u64) ->bool {
+    for f in side.fusions {
+        if f.materials.is_empty() { return false }
+        let is_hand=f.zone=="hand"
+        let is_board=f.zone=="board"
+        if !is_hand && !is_board { return false }
+        if is_hand && (f.slot>=g.players[pi].cards || g.players[pi].held[f.slot].fusion!=0) { return false }
+        if is_board && (f.slot>=g.players[pi].count || g.players[pi].perm[f.slot].fusion!=0) { return false }
+        let head:u16=0
+        let seen_seq:Vec<i64>=[]
+        let seen_own:Vec<u64>=[]
+        for m in f.materials {
+            let owner=if m.sequence==0 && !m.public_known {
+                if m.card is .None { 1 } else { 0 }
+            } else {
+                pi^bit_if(m.other_owner,1)
+            }
+            if m.sequence>0 {
+                let dup=for k in 0..seen_seq.len() {
+                    if seen_seq[k]==m.sequence && seen_own[k]==owner { break true }
+                } else { false }
+                if dup { return false }
+                seen_seq.push(m.sequence)
+                seen_own.push(owner)
+            }
+            let .Some(next)=attach_fusion_material(mut g,pi,head,false,m,mut recs,mut nrecs) else { return false }
+            head=next
+        }
+        if is_hand {
+            g.players[pi].held[f.slot].fusion=head
+            if f.used_this_turn { g.players[pi].held[f.slot].fused_at=byte(g.turn) }
+        } else {
+            g.players[pi].perm[f.slot].fusion=head
+        }
+    }
+    true
+}
+
+priv fn collect_side_materials(side:LiveSide,pi:u64,mut owners:Vec<u64>,mut mats:Vec<LiveMaterial>) ->bool {
+    for f in side.fusions {
+        for m in f.materials {
+            let owner=if m.sequence==0 && !m.public_known {
+                if m.card is .None { 1 } else { 0 }
+            } else {
+                pi^bit_if(m.other_owner,1)
+            }
+            let matched=false
+            if m.sequence>0 {
+                for k in 0..mats.len() {
+                    if owners[k]==owner && mats[k].sequence==m.sequence {
+                        if !same_material_copy(mats[k],m) { return false }
+                        let g1=mats[k].copy_group ?? -1
+                        let g2=m.copy_group ?? -1
+                        if g1!=g2 { return false }
+                        matched=true
+                        break
+                    }
+                }
+            }
+            if !matched {
+                owners.push(owner)
+                mats.push(m.clone())
+            }
+        }
+    }
+    for m in side.spent_materials {
+        let owner=if m.sequence==0 && !m.public_known {
+            if m.card is .None { 1 } else { 0 }
+        } else {
+            pi
+        }
+        owners.push(owner)
+        mats.push(m.clone())
+    }
+    true
+}
+
+priv fn validate_fusion_copy_groups(spec:LiveSpec) ->bool {
+    let owners:Vec<u64>=[]
+    let mats:Vec<LiveMaterial>=[]
+    if !collect_side_materials(spec.me,0,mut owners,mut mats) ||
+        !collect_side_materials(spec.opp,1,mut owners,mut mats) { return false }
+    for i in 0..mats.len() {
+        let .Some(anchor)=mats[i].copy_group else { continue }
+        let owner=owners[i]
+        let has_anchor=false
+        let size:u64=0
+        for j in 0..mats.len() {
+            if owners[j]!=owner { continue }
+            let .Some(g)=mats[j].copy_group else { continue }
+            if g!=anchor { continue }
+            if mats[j].sequence==anchor { has_anchor=true }
+            if !same_material_copy(mats[j],mats[i]) { return false }
+            size+=1
+        }
+        if !has_anchor { return false }
+        if mats[i].copy_candidates is .Some(cands) && !cands.is_empty() &&
+            size+mats[i].candidate_exits.len()>cands.len() { return false }
+    }
+    true
+}
+
+priv fn restore_fusions(mut g:Battle,spec:LiveSpec) ->bool {
+    let recs:[FusionRec;128]=[FusionRec {};128]
+    let nrecs:u64=0
+    if !restore_side_fusions(mut g,0,spec.me,mut recs,mut nrecs) ||
+        !restore_side_fusions(mut g,1,spec.opp,mut recs,mut nrecs) { return false }
+    for m in spec.me.spent_materials {
+        if m.other_owner { return false }
+        if attach_fusion_material(mut g,0,0,true,m,mut recs,mut nrecs) is .None { return false }
+    }
+    for m in spec.opp.spent_materials {
+        if m.other_owner { return false }
+        if attach_fusion_material(mut g,1,0,true,m,mut recs,mut nrecs) is .None { return false }
+    }
+    validate_fusion_copy_groups(spec)
+}
+
+priv fn view_material_row(g:Battle,idx:u64,holder:u64,viewer:u64) ->LiveMaterial {
+    let m=g.materials.rows[idx]
+    let seen=m.seat.to_u64()==viewer || (m.known!=0)
+    let card:Option<i64>=if seen { .Some((BOOK[m.token.to_u64()].packed>>32).to_i64()) } else { .None }
+    let into_card=(BOOK[m.parent.to_u64()].packed>>32).to_i64()
+    let row=LiveMaterial {card,into_card,public_known:(m.known!=0),sequence:material_sequence(g,idx),
+        other_owner:m.seat.to_u64()!=holder}
+    if m.choices_len!=0 {
+        let ids:Vec<i64>=[]
+        for j in 0..m.choices_len.to_u64() {
+            let t=g.materials.choices[m.choices_at.to_u64()+j]
+            ids.push((BOOK[t.to_u64()].packed>>32).to_i64())
+        }
+        row.copy_candidates=.Some(ids)
+        if m.batch!=0 { row.copy_group=.Some(m.batch.to_i64()) }
+    }
+    row
+}
+
+priv fn collect_fusion_chain(g:Battle,head:u16,holder:u64,viewer:u64,mut used:[bool;128]) ->Vec<LiveMaterial> {
+    let rev:Vec<u16>=[]
+    let cur=head.to_u64()
+    let seen:[bool;128]=[false;128]
+    while cur!=0 && cur<=g.materials.size && cur<=128 && !seen[cur-1] && rev.len()<128 {
+        seen[cur-1]=true
+        rev.push(cur.to_u16())
+        used[cur-1]=true
+        cur=g.materials.rows[cur-1].prev.to_u64()
+    }
+    let out:Vec<LiveMaterial>=[]
+    let n=rev.len()
+    for i in 0..n {
+        let idx=rev[n-1-i].to_u64()-1
+        out.push(view_material_row(g,idx,holder,viewer))
+    }
+    out
+}
+
+priv fn mark_visible_materials(g:Battle,viewer:u64,mut used:[bool;128]) {
+    for seat in 0..2 {
+        let p:view Player=g.players[seat]
+        for i in 0..p.cards {
+            if seat!=viewer && (p.shown[i]==0) { continue }
+            let cur=p.held[i].fusion.to_u64()
+            while cur!=0 && cur<=g.materials.size && cur<=128 {
+                if used[cur-1] { break }
+                used[cur-1]=true
+                cur=g.materials.rows[cur-1].prev.to_u64()
+            }
+        }
+        for j in 0..p.count {
+            let cur=p.perm[j].fusion.to_u64()
+            while cur!=0 && cur<=g.materials.size && cur<=128 {
+                if used[cur-1] { break }
+                used[cur-1]=true
+                cur=g.materials.rows[cur-1].prev.to_u64()
+            }
+        }
+    }
+}
+
+priv fn live_fusions_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
+    if g.materials.size==0 { return }
+    let own=s==viewer
+    let p:view Player=g.players[s]
+    let order=public_order(p)
+    let used:[bool;128]=[false;128]
+    for k in 0..p.cards {
+        let i=if own { k } else { order[k].to_u64() }
+        if !own && (p.shown[i]==0) { continue }
+        let head=p.held[i].fusion
+        if head==0 { continue }
+        let mats=collect_fusion_chain(g,head,s,viewer,mut used)
+        if !mats.is_empty() {
+            r.fusions.push(LiveFusion {zone:"hand",slot:k,
+                used_this_turn:p.held[i].fused_at.to_u64()==g.turn,materials:mats})
+        }
+    }
+    for j in 0..p.count {
+        let head=p.perm[j].fusion
+        if head==0 { continue }
+        let mats=collect_fusion_chain(g,head,s,viewer,mut used)
+        if !mats.is_empty() {
+            r.fusions.push(LiveFusion {zone:"board",slot:j,used_this_turn:false,materials:mats})
+        }
+    }
+    let all_visible:[bool;128]=[false;128]
+    mark_visible_materials(g,viewer,mut all_visible)
+    for idx in 0..g.materials.size {
+        if all_visible[idx] { continue }
+        let m=g.materials.rows[idx]
+        if m.seat.to_u64()!=s { continue }
+        r.spent_materials.push(view_material_row(g,idx,s,viewer))
+    }
+}

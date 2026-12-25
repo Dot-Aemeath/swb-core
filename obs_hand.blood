@@ -1,0 +1,270 @@
+namespace swb
+
+// These counters contain only attributable modifiers. A hidden selection is
+// never inferred by comparing a hand card's actual and printed prices.
+priv fn cost_marks(p:Player) ->u64 {
+    let increased:u64=0
+    let reduced:u64=0
+    for j in 0..p.cards {
+        let h=p.held[j]
+        increased+=h.known_more.to_u64()+h.timed_more.to_u64()
+        reduced+=h.known_less.to_u64()+h.timed_less.to_u64()
+    }
+    std.num.min(increased,255) | (std.num.min(reduced,255)<<8)
+}
+
+priv fn public_condition(g:Battle,f:Frame,op:Instruction) ->bool {
+    if op.condition==0 { return true }
+    let k=EXPRESSIONS[op.condition.to_u64()].kind
+    k==X_SOURCE_SUPER_EVOLVED || k==X_CONTROLLER_SUPER_EVOLUTION_UNLOCKED ||
+        (k==X_SOURCE_HEALTH_AT_MOST && locate(g,f.source)<5)
+}
+
+priv fn creation_binding(g:Battle,f:Frame,op:Instruction,obj:u32) ->u8 {
+    if op.target==T_PREVIOUS_TARGET {
+        for j in 0..g.flow.bound {
+            let item=g.flow.bindings[j]
+            if item.scope==f.scope && item.key==op.key && item.subject==obj { return item.kind }
+        }
+    }
+    0
+}
+
+priv fn private_spellboost_listener(g:Battle,f:Frame) ->bool {
+    if f.limit==0 || f.limit.to_u64()>=REACTIONS.len() ||
+        REACTIONS[f.limit.to_u64()].event!=EV_SPELLBOOSTED { return false }
+    let i=g.flow.top
+    while i>0 {
+        i-=1
+        if g.flow.stack[i].tag==JOB_BOOST { return g.flow.stack[i].count!=0 }
+    }
+    false
+}
+
+priv fn public_selection(g:Battle,f:Frame,op:Instruction,s:u64,j:u64,kind:u8) ->bool {
+    if !public_condition(g,f,op) { return false }
+    let shown=g.players[s].shown[j]
+    if op.target==T_ALL_OWN_HAND || op.target==T_ALL_ENEMY_HAND { return op.filter==0 || (shown!=0) }
+    if op.target==T_SELF {
+        return (shown!=0) && f.source==hand_ref(g.players[s],s,j) && f.limit!=0 && !private_spellboost_listener(g,f)
+    }
+    kind==OP_ADD_CARD || kind==OP_DRAW || kind==OP_DRAW_FILTERED || kind==OP_COPY_RANDOM_ENEMY_DECK_TO_HAND
+}
+
+priv fn note_price_delta(mut h:CardState,temporary:bool,delta:i64) {
+    if delta>0 {
+        let n=delta.to_u64()
+        if temporary { h.timed_more=byte(h.timed_more.to_u64()+n) }
+        else { h.known_more=byte(h.known_more.to_u64()+n) }
+    } else if delta<0 {
+        let n=(-delta).to_u64()
+        if temporary { h.timed_less=byte(h.timed_less.to_u64()+n) }
+        else { h.known_less=byte(h.known_less.to_u64()+n) }
+    }
+    h.public_cost=(h.known_more.to_i16()+h.timed_more.to_i16())-(h.known_less.to_i16()+h.timed_less.to_i16())
+}
+
+priv fn note_price(mut h:CardState,op:Instruction,delta:i64,base_cost:u64=0) {
+    let temporary=op.duration!=0
+    if op.mode==COST_ADD {
+        note_price_delta(mut h,temporary,delta)
+    } else if op.mode==COST_SUBTRACT {
+        note_price_delta(mut h,temporary,-delta)
+    } else if op.mode==COST_SET {
+        h.public_cost=(delta-base_cost.to_i64()).to_i16()
+    }
+}
+
+priv fn clear_temporary_price(mut h:CardState) {
+    h.folded_timed=0
+    h.timed_less=0
+    h.timed_more=0
+    h.flags=h.flags&247
+    h.public_cost=h.known_more.to_i16()-h.known_less.to_i16()
+}
+
+priv fn forget_runtime(mut h:CardState) {
+    h.copy_kind=0
+    h.copy_group=0
+    h.copy_link=0
+    h.anonymous_width=0
+    h.known_copy=0
+    h.copy_history=0
+    h.copy_filter=0
+    h.deck_step=0
+    h.folded=0
+    h.folded_timed=0
+    h.known_more=0
+    h.known_less=0
+    h.timed_more=0
+    h.timed_less=0
+    h.public_cost=0
+    h.public_atk=0
+    h.public_hp=0
+    h.public_ability=0
+    h.random_public=0
+    h.public_boost=0
+    h.public_evo=0
+    h.public_flags=0
+    h.tutor_source=0
+}
+
+priv fn note_hand_effect(mut g:Battle,f:Frame,op:Instruction,s:u64,j:u64,a:i64,b:i64) {
+    let h=g.players[s].held[j]
+    let shown=g.players[s].shown[j]
+    let k=op.kind
+    let entered=creation_binding(g,f,op,hand_ref(g.players[s],s,j))
+    let visible=public_selection(g,f,op,s,j,entered)
+    if k==OP_CHANGE_COST && visible && attributable_price(g.players[s],j) {
+        note_price(mut h,op,a,definition(g.players[s].hand[j]>>32).packed&127)
+        if entered==OP_DRAW_FILTERED { h.tutor_source=(token(f.id.to_u64())+1).to_u16() }
+    } else if k==OP_BUFF_HAND_CARD || k==OP_SWAP_STATS {
+        let c=definition(g.players[s].hand[j]>>32)
+        if c.category==CARD_FOLLOWER {
+            h.flags=h.flags|4
+            if visible && (shown!=0) {
+                if k==OP_SWAP_STATS {
+                    let atk=((c.packed>>14)&127).to_i64()
+                    let life=((c.packed>>7)&127).to_i64()
+                    let original=atk+h.public_atk.to_i64()
+                    h.public_atk=(std.num.max(life+h.public_hp.to_i64(),1)-atk).to_i16()
+                    h.public_hp=(std.num.max(original,0)-life).to_i16()
+                } else {
+                    h.public_atk+=a.to_i16()
+                    h.public_hp+=b.to_i16()
+                }
+                h.public_flags=h.public_flags|4
+            }
+        }
+    } else if (k==OP_ADD_KEYWORD || k==OP_REMOVE_LAST_WORDS) && visible_grant(g,f,op,s,j,entered) {
+        if k==OP_ADD_KEYWORD { h.public_ability=h.public_ability|op.keyword }
+        if k==OP_REMOVE_LAST_WORDS { h.public_flags=h.public_flags|2 }
+    }
+    g.players[s].held[j]=h
+}
+
+priv fn could_match(p:Player,j:u64,tok:u64) ->bool {
+    let h=p.held[j]
+    if h.anonymous_width!=0 { return true }
+    if h.known_copy!=0 { return h.known_copy.to_u64()==tok }
+    if h.copy_history!=0 { return public_history_candidate(p.history,h.copy_history,h.copy_filter,tok) }
+    if h.copy_kind!=0 { return true }
+    if h.deck_step!=0 && !compatible_draw(p.history,h.deck_step,tok) { return false }
+    tutor_compatible(p.history,h.tutor_source,tok)
+}
+
+// A public spell can transform hidden cards. Do not preserve a discount
+// based on the absence of a private transform in the actual hand.
+priv fn visible_boost(mut p:Player,n:u64) {
+    let boosted:u16=0
+    for i in 0..p.cards {
+        let h=p.held[i]
+        if (p.shown[i]!=0) {
+            if spellboost_rate(p.hand[i]>>32)!=0 { p.held[i].public_boost=byte(h.public_boost.to_u64()+n) }
+        } else if h.copy_kind!=0 {
+            let group=h.copy_group.to_u64()
+            let perm_delta=h.known_more.to_i64()-h.known_less.to_i64()
+            let timed_delta=h.timed_more.to_i64()-h.timed_less.to_i64()
+            fold_copy_price(mut h)
+            h.public_boost=byte(h.public_boost.to_u64()+n)
+            p.held[i]=h
+            if group!=0 && (boosted&copy_bit(group))==0 {
+                boosted=boosted|copy_bit(group)
+                if perm_delta!=0 || timed_delta!=0 { fold_copy_pool_price(mut p,group,perm_delta,timed_delta,0) }
+                boost_copy_pool(mut p,group,n)
+            }
+        } else if h.tutor_source!=0 || h.public_cost!=0 || h.known_copy!=0 || h.copy_history!=0 || h.deck_step!=0 {
+            if could_match(p,i,token(10133310)) { forget_runtime(mut p.held[i]) }
+        }
+    }
+}
+
+// An all-hand transform may miss every actual target. Public information
+// must be retired on both branches before testing the private filters.
+priv fn forget_candidates(mut p:Player) {
+    p.history.tutor_count=0
+    for i in 0..p.cards { if (p.shown[i]==0) { forget_runtime(mut p.held[i]) } }
+}
+
+// Local group labels are allocated from visible groups only. Neither
+// physical entity ids nor hidden card identities are public evidence.
+priv fn next_copy_group(p:Player) ->u8 {
+    let taken:u64=0
+    for j in 0..p.cards { taken=taken|(1<<p.held[j].copy_group.to_u64()) }
+    for j in 1..10 { if (taken&(1<<j))==0 { return byte(j) } }
+    0
+}
+
+priv fn only_copy_group(p:Player,i:u64) ->bool {
+    let group=p.held[i].copy_group
+    if group==0 || (p.held[i].copy_kind!=2 && p.held[i].copy_history==0) { return false }
+    for j in 0..p.cards {
+        if (p.shown[j]==0) && p.held[j].copy_group!=group { return false }
+    }
+    true
+}
+
+priv fn same_hand_runtime(a:CardState,b:CardState) ->bool {
+    a.known_more==b.known_more && a.known_less==b.known_less && a.timed_more==b.timed_more &&
+        a.timed_less==b.timed_less && a.public_atk==b.public_atk && a.public_hp==b.public_hp &&
+        a.public_ability==b.public_ability && a.random_public==b.random_public && a.public_evo==b.public_evo && a.public_flags==b.public_flags &&
+        a.public_boost==b.public_boost
+}
+
+priv fn same_public_origin(p:Player,i:u64,j:u64) ->bool {
+    if p.hand[i]>>32>=90000000 { return true }
+    let a=p.held[i]
+    let b=p.held[j]
+    let ai=(p.created[i]!=0) && a.origin!=2 && a.origin!=5 && a.fusion==0
+    let bi=(p.created[j]!=0) && b.origin!=2 && b.origin!=5 && b.fusion==0
+    ai==bi && (!ai || a.origin==b.origin)
+}
+
+priv fn anonymous_width(p:Player,i:u64) ->u8 {
+    if (p.shown[i]!=0) { return 0 }
+    let count:u64=0
+    for j in 0..p.cards { if (p.shown[j]==0) { count+=1 } }
+    byte(count)
+}
+
+priv fn attributable_price(p:Player,i:u64) ->bool {
+    let h=p.held[i]
+    if (p.shown[i]!=0) || h.copy_kind!=0 || h.known_copy!=0 || h.copy_history!=0 { return true }
+    for j in 0..p.cards {
+        if p.held[j].anonymous_width!=0 { return false }
+    }
+    true
+}
+
+// The transform of a face-down card is visible; its position is not. Keep
+// the anonymous prior at the first hidden position in the canonical view,
+// retaining the candidate width. No actual name, price or slot is consulted.
+priv fn hand_evidence(p:Player,j:u64) ->CardState {
+    if (p.shown[j]!=0) { return projected_hand(p.held[j],true) }
+    let selected=j
+    if (p.has_copies!=0) {
+        let first:u64=9
+        for i in 0..p.cards {
+            if (p.shown[i]!=0) { continue }
+            if first==9 { first=i }
+            if p.held[i].anonymous_width!=0 {
+                if j==first { selected=i }
+                else if j==i { selected=first }
+                break
+            }
+        }
+    }
+    let h=projected_hand(p.held[selected],false)
+    h.entity=p.held[j].entity
+    h
+}
+
+priv fn fold_copy_price(mut h:CardState) {
+    h.folded+=h.known_more.to_i16()-h.known_less.to_i16()
+    h.folded_timed+=h.timed_more.to_i16()-h.timed_less.to_i16()
+    h.known_less=0
+    h.known_more=0
+    h.timed_less=0
+    h.timed_more=0
+    h.public_cost=0
+}

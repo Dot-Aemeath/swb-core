@@ -1,0 +1,205 @@
+namespace swb
+
+@inline
+priv fn truth(value:bool) -> i64 { if value { 1 } else { 0 } }
+@inline
+priv fn test_flag(flag:u8,on:bool) -> bool {
+    flag==0 || ((flag==2)==on)
+}
+@inline
+priv fn natural(value:i64) -> u64 {
+    if value<0 { 0 } else { value.to_u64() }
+}
+
+@inline
+priv fn intrinsic(c:CardInfo) -> u16 {
+    ((c.packed>>21)&511).to_u16() | (c.original & 0xfe00)
+}
+
+@inline
+priv fn unit_keywords(p:Player,j:u64) -> u16 {
+    let u=p.board[j]
+    let a=p.perm[j]
+    if (a.amulet!=0) { return 0 }
+    let kw=if (a.silenced!=0) { u.given } else { intrinsic(definition(u.id))|u.given }
+    kw & (65535^a.retired_keywords)
+}
+
+@overflow(wrap)
+priv fn match_info(f:Filter,t:u64,category:u8,cost:u64,life:u64,kw:u16) -> bool {
+    let c=BOOK[t]
+    if f.category!=0 && f.category!=category { return false }
+    if f.leader!=0 && f.leader!=c.leader+1 { return false }
+    if f.tribe!=0 && f.tribe!=c.tribe { return false }
+    if f.except_tribe!=0 && f.except_tribe==c.tribe { return false }
+    if f.name!=0 && f.name!=c.name { return false }
+    if f.card!=0 && f.card.to_u64()!=t { return false }
+    if f.omitted!=0 && f.omitted.to_u64()==t { return false }
+    if f.allowed!=0 && c.packed>>32!=90073120 && c.packed>>32!=90073130 { return false }
+    if cost<f.lower.to_u64() || (f.upper!=0 && cost>=f.upper.to_u64()) { return false }
+    if f.costs!=0 && (cost>=16 || (f.costs.to_u64() & (1<<cost))==0) { return false }
+    if f.life_min!=0 || f.life_max!=0 {
+        if category!=CARD_FOLLOWER || life<f.life_min.to_u64() || (f.life_max!=0 && life>=f.life_max.to_u64()) { return false }
+    }
+    f.keyword==0 || (kw&f.keyword)!=0
+}
+
+priv fn match_card(f:Filter,t:u64,cost:u64) -> bool {
+    let c=BOOK[t]
+    match_info(f,t,c.category,cost,(c.packed>>7)&127,intrinsic(c))
+}
+
+priv fn match_entry(code:u16,card:u64) -> bool {
+    if code==0 { return true }
+    let f=FILTERS[code.to_u64()]
+    let t=book_index(card>>32)
+    let c=BOOK[t]
+    let price=if f.base_cost!=0 { c.packed&127 } else { card&127 }
+    match_info(f,t,c.category,price,(card>>7)&127,intrinsic(c))
+}
+
+@overflow(wrap)
+priv fn match_board(p:Player,j:u64,code:u16) -> bool {
+    if code==0 { return true }
+    let f=FILTERS[code.to_u64()]
+    let u=p.board[j]
+    let permanent=p.perm[j]
+    if permanent.tribes!=0 {
+        if f.except_tribe!=0 && (permanent.tribes&(1<<f.except_tribe.to_u32()))!=0 { return false }
+        if (permanent.tribes&(1<<f.tribe.to_u32()))!=0 { f.tribe=0 }
+    }
+    if (permanent.reanimated!=0) {
+        if f.except_tribe==6 { return false }
+        if f.tribe==6 { f.tribe=0 }
+    }
+    if !test_flag(f.evolved,(u.evolved!=0)) || !test_flag(f.promoted,(u.super!=0)) { return false }
+    if (permanent.amulet!=0) && (f.injured!=0 || f.attacked!=0) { return false }
+    if !test_flag(f.injured,u.hp<u.max_hp) || !test_flag(f.attacked,u.remaining<u.capacity) { return false }
+    match_info(f,book_index(u.id),board_category(p,j),board_price(p,j),u.hp,unit_keywords(p,j))
+}
+
+priv fn words_match_form(code:u16,category:u8) ->bool {
+    if code==0 { return true }
+    let e=EXPRESSIONS[code.to_u64()]
+    if e.kind==X_SOURCE_CARD_TYPE_IS { return e.category==category }
+    if e.kind==X_AND { return words_match_form(e.left,category) && words_match_form(e.right,category) }
+    true
+}
+
+@overflow(wrap)
+priv fn words_present(p:Player,j:u64) -> bool {
+    let a=p.perm[j]
+    if a.last!=0 { return true }
+    if (a.no_last!=0) || (a.silenced!=0) { return false }
+    let pc=entrypoint(p.board[j].id,TR_LAST_WORDS)
+    while pc!=0 {
+        let op=PROGRAM[pc]
+        if words_match_form(op.condition,board_category(p,j)) { return true }
+        if op.more==0 { break }
+        pc+=1
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn board_count(p:Player,code:u16) -> u64 {
+    if code==0 { return p.count }
+    let n:u64=0
+    for j in 0..p.count {
+        if match_board(p,j,code) { n+=1 }
+    }
+    n
+}
+@overflow(wrap)
+priv fn filtered_hand(p:Player,code:u16) ->u64 {
+    if code==0 { return p.cards }
+    let n:u64=0
+    for j in 0..p.cards {
+        if match_entry(code,definition(p.hand[j]>>32).packed) { n+=1 }
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn same_cost(p:Player,n:u64) -> bool {
+    for i in 0..p.cards {
+        let count:u64=0
+        for j in i..p.cards {
+            if (p.hand[i]&127)==(p.hand[j]&127) { count+=1 }
+        }
+        if count>=n { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn high_prices(p:Player,n:u64) -> u64 {
+    let values:[u64;9]=[0;9]
+    for i in 0..p.cards {
+        let value=definition(p.hand[i]>>32).packed&127
+        let j=i
+        while j>0 && values[j-1]<value {
+            values[j]=values[j-1]
+            j-=1
+        }
+        values[j]=value
+    }
+    let sum:u64=0
+    for i in 0..std.num.min(n,p.cards) { sum+=values[i] }
+    sum
+}
+
+priv fn unique_names(g:Battle,s:u64) ->bool {
+    let names:[u64;64]=[0;64]
+    for i in 0..g.players[s].left {
+        let id=deck_at(g,s,i)>>32
+        if id==0 { return false }
+        let key=definition(id).name.to_u64()
+        let bit:u64=1<<(key&63)
+        if (names[key>>6]&bit)!=0 { return false }
+        names[key>>6]=names[key>>6]|bit
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn entered_count(p:Player,code:u16,distinct:bool) ->u64 {
+    let n:u64=0
+    let names:[u64;64]=[0;64]
+    for i in 0..std.num.min(p.history.entered,256) {
+        let c=BOOK[p.history.followers[i].to_u64()]
+        if !match_entry(code,c.packed) { continue }
+        if distinct {
+            let key=c.name.to_u64()
+            let bit:u64=1<<(key&63)
+            if (names[key>>6]&bit)!=0 { continue }
+            names[key>>6]=names[key>>6]|bit
+        }
+        n+=1
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn total_destroyed(g:Battle,s:u64,code:u16,atk:bool) -> u64 {
+    let value:u64=0
+    let h: view History = g.players[s].history
+    for i in 0..std.num.min(h.dead,256) {
+        let item=h.casualties[(h.dead-1-i)&255]
+        if item.turn.to_u64()!=g.turn { break }
+        let c=BOOK[item.token.to_u64()]
+        if item.kind!=CARD_FOLLOWER || !match_entry(code,c.packed) { continue }
+        value+=(c.packed>>(if atk { 14 } else { 7 }))&127
+    }
+    value
+}
+
+@overflow(wrap)
+priv fn counts_on_board(p:Player,earth:bool) ->u64 {
+    let sum:u64=0
+    for i in 0..p.count {
+        let a=p.perm[i]
+        sum+=if earth { a.earth.to_u64() } else { a.clues.to_u64() }
+    }
+    sum
+}

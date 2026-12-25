@@ -1,0 +1,521 @@
+namespace swb
+
+// Restore and project public copy constraints, unplaced discounts, and hand links.
+// Never expose private outcomes or hidden opposing candidate pools.
+priv fn restore_copy_face(mut g:Battle,cid:i64,rt:LiveCopyRuntime,has_rt:bool,turn:u64) ->Option<CopyFace> {
+    let tok=live_id(cid)
+    if tok==0 { return .None }
+    let face=CopyFace {token:tok.to_u16()}
+    if !has_rt { return .Some(face) }
+    if !live_u8(rt.spellboost) || !live_u8(rt.ub_bonus) { return .None }
+    let add_kw:u16=0
+    let rem_kw:u16=0
+    if !live_add_keywords(rt.kw,mut add_kw) || !live_add_keywords(rt.kw_removed,mut rem_kw) { return .None }
+    if (add_kw&rem_kw)!=0 { return .None }
+    if rt.replacement is .Some(rep) {
+        if live_id(rep)==0 { return .None }
+    }
+    let h=CardState {}
+    let c=BOOK[tok]
+    if !recover_prices(rt.cost_modifiers,turn,c.packed&127,mut h) || !recover_stats(rt.stat_modifiers,turn,mut h) {
+        return .None
+    }
+    h.ability=add_kw
+    h.retired_keywords=rem_kw
+    h.gauge=rt.ub_bonus.to_u8()
+    h.flags=h.flags|byte(bit_if(rt.effect_destroy_immunity,1)|bit_if(rt.last_words_removed,2))
+    if rt.fusion_used_turn is .Some(ft) {
+        if ft<0 || ft>255 { return .None }
+        h.fused_at=byte(ft.to_u64())
+    }
+    for gr in rt.granted_last_words {
+        let .Some(op)=resolve_live_grant(gr,OP_GRANT_LAST_WORDS) else { return .None }
+        if !attach_hand_last_words(mut g,mut h,op.body) { return .None }
+    }
+    face.spells=rt.spellboost.to_u8()
+    face.state=h
+    .Some(face)
+}
+
+priv fn copy_runtime_empty(rt:LiveCopyRuntime) ->bool {
+    rt.cost_modifiers.is_empty() && rt.stat_modifiers.is_empty() && rt.spellboost==0 &&
+        !rt.uncertain_cost && rt.ub_bonus==0 && rt.kw.is_empty() && rt.kw_removed.is_empty() &&
+        !rt.last_words_removed && !rt.effect_destroy_immunity && rt.granted_last_words.is_empty() &&
+        rt.fusion_used_turn is .None && rt.material_refs.is_empty() && rt.replacement is .None
+}
+
+priv fn export_copy_face(g:Battle,face:CopyFace,viewer:u64) ->LiveCopyRuntime {
+    let h=face.state
+    let rt=LiveCopyRuntime {
+        cost_modifiers:wire_prices(h.cost,h.baseline,h.reset_at,g,viewer),
+        stat_modifiers:wire_hand_stats(h,g,viewer),
+        spellboost:face.spells.to_i64(),
+        ub_bonus:face.evolutions.to_i64()+h.gauge.to_i64(),
+        kw:live_keywords(h.ability),
+        kw_removed:live_keywords(h.retired_keywords),
+        last_words_removed:(h.flags&2)!=0,
+        effect_destroy_immunity:(h.flags&1)!=0,
+    }
+    if h.fused_at!=0 && h.fused_at.to_u64()==g.turn { rt.fusion_used_turn=.Some(h.fused_at.to_i64()) }
+    if h.fusion!=0 {
+        let rev:Vec<u16>=[]
+        let seen:[bool;128]=[false;128]
+        let cur=h.fusion.to_u64()
+        while cur!=0 && cur<=g.materials.size && cur<=128 && !seen[cur-1] {
+            seen[cur-1]=true
+            rev.push(cur.to_u16())
+            cur=g.materials.rows[cur-1].prev.to_u64()
+        }
+        let n=rev.len()
+        for i in 0..n {
+            let idx=rev[n-1-i].to_u64()-1
+            let m=g.materials.rows[idx]
+            let other=m.seat.to_u64()!=viewer
+            let seq=material_sequence(g,idx)
+            let s=if other { "[true," } else { "[false," }
+            std.text.push_i64(mut s,seq)
+            s.push("]")
+            if jval_from_str(s) is .Some(v) { rt.material_refs.push(v) }
+        }
+    }
+    export_hand_grants(g,h,mut rt.granted_last_words)
+    rt
+}
+
+priv fn match_material_chain(g:Battle,head:u16,seats:[u64],seqs:[i64]) ->bool {
+    let rev:Vec<u64>=[]
+    let seen:[bool;128]=[false;128]
+    let cur=head.to_u64()
+    while cur!=0 && cur<=g.materials.size && cur<=128 && !seen[cur-1] {
+        seen[cur-1]=true
+        rev.push(cur-1)
+        cur=g.materials.rows[cur-1].prev.to_u64()
+    }
+    if rev.len()!=seats.len() { return false }
+    let n=rev.len()
+    for i in 0..n {
+        let idx=rev[n-1-i]
+        if g.materials.rows[idx].seat.to_u64()!=seats[i] || material_sequence(g,idx)!=seqs[i] { return false }
+    }
+    true
+}
+
+priv fn resolve_material_refs(mut g:Battle,refs:[std.json.Value]) ->Option<u16> {
+    if refs.is_empty() { return .Some(0) }
+    let seats:Vec<u64>=[]
+    let seqs:Vec<i64>=[]
+    let idxs:Vec<u64>=[]
+    for item in refs {
+        let .List { items: pair } = item else { return .None }
+        if pair.len()!=2 { return .None }
+        let .Bool { value: other } = pair[0] else { return .None }
+        let .Some(seq)=jval_i64(pair[1]) else { return .None }
+        if seq<1 { return .None }
+        let seat:u64=if other { 1 } else { 0 }
+        for k in 0..seats.len() {
+            if seats[k]==seat && seqs[k]==seq { return .None }
+        }
+        let found=for idx in 0..g.materials.size {
+            if g.materials.rows[idx].seat.to_u64()==seat && material_sequence(g,idx)==seq { break idx }
+        } else { 128 }
+        if found>=128 { return .None }
+        seats.push(seat)
+        seqs.push(seq)
+        idxs.push(found)
+    }
+    // Reuse an existing material chain head if it matches exactly (no duplicate Material rows).
+    for h in 1..=g.materials.size {
+        if match_material_chain(g,h.to_u16(),seats,seqs) { return .Some(h.to_u16()) }
+    }
+    // Otherwise link fresh chain nodes for multi-material detached references.
+    let head:u16=0
+    for k in 0..idxs.len() {
+        let orig=g.materials.rows[idxs[k]]
+        if orig.prev==head {
+            head=(idxs[k]+1).to_u16()
+            continue
+        }
+        if g.materials.size>=g.materials.rows.len() { return .None }
+        let row=Material {token:orig.token,parent:orig.parent,prev:head,inherited:0,
+            entity:orig.entity,sequence:orig.sequence,seat:orig.seat,known:orig.known}
+        g.materials.rows[g.materials.size]=row
+        g.materials.size+=1
+        head=g.materials.size.to_u16()
+    }
+    .Some(head)
+}
+
+priv fn link_copy_material_refs(mut g:Battle,spec:LiveSpec) ->bool {
+    let linked:[bool;10]=[false;10]
+    for rec in spec.opp.copy_constraints {
+        if rec.candidate_runtime.is_empty() { continue }
+        let .Some(slot)=rec.slot else { continue }
+        let grp=g.players[1].held[slot].copy_group.to_u64()
+        let heads:Vec<u16>=[]
+        let any_refs=false
+        for rt in rec.candidate_runtime {
+            if rt.material_refs.is_empty() {
+                heads.push(0)
+                continue
+            }
+            let .Some(head)=resolve_material_refs(mut g,rt.material_refs) else { return false }
+            heads.push(head)
+            any_refs=true
+        }
+        if !any_refs || grp==0 || grp>=10 || linked[grp] { continue }
+        linked[grp]=true
+        let pool=g.players[1].copy_pool
+        let count=pool.count[grp].to_u64()
+        if count!=heads.len() { return false }
+        let out=copy_groups(g.players[1],grp)
+        let bit=copy_bit(grp)
+        out.price_unknown=out.price_unknown|(pool.price_unknown&bit)
+        out.incomplete=out.incomplete|(pool.incomplete&bit)
+        out.begin[grp]=out.used
+        let at=pool.begin[grp].to_u64()
+        for ci in 0..count {
+            let face=unpack_face(pool,mut at)
+            if heads[ci]!=0 { face.state.fusion=heads[ci] }
+            pack_face(mut out,grp,face)
+        }
+        for j in 0..pool.exits.to_u64() {
+            if pool.group[j].to_u64()!=grp { continue }
+            let n=out.exits.to_u64()
+            out.group[n]=byte(grp)
+            out.left[n]=pool.left[j]
+            out.right[n]=pool.right[j]
+            out.exits+=1
+        }
+        g.players[1].copy_pool=out
+    }
+    true
+}
+
+priv fn restore_copy_constraints(mut g:Battle,s:u64,r:LiveSide,own:bool) ->bool {
+    let hidden_count:u64=0
+    for i in 0..g.players[s].cards {
+        if (g.players[s].shown[i]==0) { hidden_count+=1 }
+    }
+    if r.unplaced_copy_discounts.len()>hidden_count || r.unplaced_copy_discounts.len()>9 { return false }
+    for d in r.unplaced_copy_discounts {
+        if d<=0 || d>255 { return false }
+        g.players[s].history.discounts[g.players[s].history.ndiscounts.to_u64()]=byte(d.to_u64())
+        g.players[s].history.ndiscounts+=1
+    }
+    let recs=r.copy_constraints
+    if recs.is_empty() { return true }
+    if recs.len()>g.players[s].cards { return false }
+    let anon_count:u64=0
+    for c in recs { if c.slot is .None { anon_count+=1 } }
+    if anon_count>1 { return false }
+    let assigned:[bool;9]=[false;9]
+    let group_ids:[u8;9]=[0;9]
+    for idx in 0..recs.len() {
+        let c=recs[idx]
+        if (own && c.slot is .None) || (!own && (c.from_opponent || c.anonymous_slot)) ||
+            (c.from_opponent && (c.from_viewer || !c.candidates.is_empty())) ||
+            (c.anonymous_slot && !c.transformed) { return false }
+        if (c.exact_enemy_copy && (c.transformed || c.slot is .None || !(c.from_viewer || c.from_opponent))) ||
+            (!c.candidate_runtime.is_empty() && (own || !c.from_viewer || c.candidates.len()!=c.candidate_runtime.len())) {
+            return false
+        }
+        if c.folded_discount is .Some(fd) {
+            if fd<=0 || !c.exact_enemy_copy || c.same_as is .Some(_) || c.group is .Some(_) { return false }
+        }
+        if !c.candidate_exits.is_empty() &&
+            (own || c.group is .None || !c.from_viewer || !c.exact_enemy_copy || !valid_live_exits(c.candidates.len(),c.candidate_exits)) {
+            return false
+        }
+        if c.anonymous_width is .Some(w) {
+            if w==0 || (c.slot is .Some(_) && !c.anonymous_slot) { return false }
+        }
+        if !c.known_before.is_empty() {
+            let .Some(w)=c.anonymous_width else { return false }
+            if !c.transformed || w>hidden_count { return false }
+            let prev_k:i64=-1
+            for kb in c.known_before {
+                if kb.len()!=2 || kb[0]<=prev_k || kb[0]<0 || kb[0].to_u64()>=w || live_id(kb[1])==0 { return false }
+                prev_k=kb[0]
+            }
+        }
+        let slot=if c.slot is .Some(sl) {
+            sl
+        } else {
+            let pick=for i in 0..g.players[s].cards {
+                if (g.players[s].shown[i]==0) && !assigned[i] {
+                    let claimed=for other in recs { if other.slot is .Some(os) && os==i { break true } } else { false }
+                    if !claimed { break i }
+                }
+            } else { 9 }
+            if pick==9 { return false }
+            pick
+        }
+        if slot>=g.players[s].cards || (g.players[s].shown[slot]!=0) || assigned[slot] ||
+            !live_u8(c.spellboost) || !live_u8(c.evolutions) || !live_u8(c.union_bonus) ||
+            (c.slot is .None && !c.transformed) { return false }
+        assigned[slot]=true
+        let h=g.players[s].held[slot]
+        if c.same_as is .Some(peer) {
+            if c.group is .Some(_) || peer>=slot || (g.players[s].shown[peer]!=0) || c.slot is .None { return false }
+            h.copy_kind=4
+            h.copy_link=byte(peer+1)
+        } else if c.group is .Some(anchor) {
+            if anchor>slot || c.slot is .None { return false }
+            let anchor_idx=for k in 0..recs.len() {
+                if recs[k].slot is .Some(sl) && sl==anchor { break k }
+            } else { recs.len() }
+            if anchor_idx==recs.len() { return false }
+            let anc=recs[anchor_idx]
+            if !(anc.group is .Some(ag) && ag==anchor) || anc.from_viewer!=c.from_viewer ||
+                anc.from_opponent!=c.from_opponent || anc.candidates.len()!=c.candidates.len() ||
+                !same_exits(anc.candidate_exits,c.candidate_exits) { return false }
+            for k in 0..anc.candidates.len() { if anc.candidates[k]!=c.candidates[k] { return false } }
+            let member_count:u64=0
+            for other in recs { if other.group is .Some(og) && og==anchor { member_count+=1 } }
+            if !c.candidates.is_empty() && member_count+c.candidate_exits.len()>c.candidates.len() { return false }
+            h.copy_kind=2
+            if group_ids[anchor]==0 {
+                let grp=next_copy_group(g.players[s])
+                if grp==0 { return false }
+                group_ids[anchor]=grp
+                let k=grp.to_u64()
+                g.players[s].copy_pool.begin[k]=g.players[s].copy_pool.used
+                for ci in 0..c.candidates.len() {
+                    let has_rt=ci<c.candidate_runtime.len()
+                    let rt_val=if has_rt { c.candidate_runtime[ci].clone() } else { LiveCopyRuntime {} }
+                    let .Some(face)=restore_copy_face(mut g,c.candidates[ci],rt_val,has_rt,g.turn) else { return false }
+                    pack_face(mut g.players[s].copy_pool,k,face)
+                }
+                for ex in c.candidate_exits {
+                    let en=g.players[s].copy_pool.exits.to_u64()
+                    if en>=9 { return false }
+                    let lo:u64=0
+                    let hi:u64=0
+                    for bit in ex {
+                        if bit<64 { lo=lo|(1<<bit) }
+                        else if bit<128 { hi=hi|(1<<(bit-64)) }
+                    }
+                    g.players[s].copy_pool.left[en]=lo
+                    g.players[s].copy_pool.right[en]=hi
+                    g.players[s].copy_pool.group[en]=grp
+                    g.players[s].copy_pool.exits+=1
+                }
+            }
+            h.copy_group=group_ids[anchor]
+        } else {
+            h.copy_kind=if c.transformed { 3 } else { 1 }
+            if !c.from_viewer && !c.from_opponent && c.candidates.len()==1 {
+                let tok=live_id(c.candidates[0])
+                if tok==0 { return false }
+                h.known_copy=tok.to_u16()
+            } else if !c.candidates.is_empty() || c.from_opponent || c.from_viewer {
+                let grp=next_copy_group(g.players[s])
+                if grp==0 { return false }
+                let k=grp.to_u64()
+                g.players[s].copy_pool.begin[k]=g.players[s].copy_pool.used
+                for ci in 0..c.candidates.len() {
+                    let has_rt=ci<c.candidate_runtime.len()
+                    let rt_val=if has_rt { c.candidate_runtime[ci].clone() } else { LiveCopyRuntime {} }
+                    let .Some(face)=restore_copy_face(mut g,c.candidates[ci],rt_val,has_rt,g.turn) else { return false }
+                    pack_face(mut g.players[s].copy_pool,k,face)
+                }
+                h.copy_group=grp
+            }
+        }
+        if c.anonymous_width is .Some(w) { h.anonymous_width=byte(w) }
+        if c.folded_discount is .Some(fd) {
+            if fd>32767 { return false }
+            h.folded=-fd.to_i16()
+        }
+        let k_stats=CardState {}
+        if !known_prices(c.cost_modifiers,g.turn,0,mut h,own) || !recover_stats(c.stat_modifiers,g.turn,mut k_stats) {
+            return false
+        }
+        h.public_atk=k_stats.atk
+        h.public_hp=k_stats.hp
+        h.public_boost=c.spellboost.to_u8()
+        h.public_evo=c.evolutions.to_u8()
+        if own {
+            let boosts=if spellboost_rate(g.players[s].hand[slot]>>32)!=0 { c.spellboost } else { 0 }
+            if boosts>g.players[s].spells[slot].to_i64() { return false }
+            let avail=g.players[s].held[slot].gauge.to_i64()-c.union_bonus
+            if c.evolutions>avail { return false }
+            g.players[s].boosts[slot]=c.evolutions.to_u8()
+            h.gauge=(g.players[s].held[slot].gauge.to_i64()-c.evolutions).to_u8()
+        } else {
+            h.origin=if c.transformed { 4 } else { 2 }
+            h.atk=k_stats.atk
+            h.hp=k_stats.hp
+            h.buff_now=k_stats.buff_now
+            h.buff_later=k_stats.buff_later
+            h.life_now=k_stats.life_now
+            h.life_later=k_stats.life_later
+            h.gauge=c.union_bonus.to_u8()
+            g.players[s].spells[slot]=h.public_boost
+            g.players[s].boosts[slot]=h.public_evo
+            g.players[s].created[slot]=1
+        }
+        g.players[s].held[slot]=h
+        g.players[s].has_copies=1
+        if !own { refresh_price(mut g.players[s],slot) }
+    }
+    true
+}
+
+priv fn restore_hand_links(mut g:Battle,s:u64,r:LiveSide) ->bool {
+    if r.hand_links.is_empty() { return true }
+    let hidden:u64=0
+    for i in 0..g.players[s].cards { if (g.players[s].shown[i]==0) { hidden+=1 } }
+    let expected_slots:u64=99
+    for row in r.hand_links {
+        let slots:u64=0
+        let in_exits=false
+        let last_step:i64=-1
+        let last_mat:i64=0
+        for item in row {
+            if item is .Str { value: sv } {
+                if in_exits || sv!="plain" { return false }
+                slots+=1
+                continue
+            }
+            let .Object { keys, values } = item else { return false }
+            if keys.len()!=1 { return false }
+            let tag=keys[0]
+            let body=values[0]
+            if tag=="pair" || tag=="shown" {
+                if in_exits { return false }
+                if tag=="shown" {
+                    let .Some(cid)=jval_i64(body) else { return false }
+                    if live_id(cid)==0 { return false }
+                }
+                slots+=1
+            } else if tag=="fused" {
+                in_exits=true
+                let .List { items: pair } = body else { return false }
+                if pair.len()!=2 { return false }
+                let .Some(seq)=jval_i64(pair[0]) else { return false }
+                if seq<=last_mat { return false }
+                last_mat=seq
+                if !(pair[1] is .Null) {
+                    let .Some(cid)=jval_i64(pair[1]) else { return false }
+                    if live_id(cid)==0 { return false }
+                }
+            } else if tag=="returned" {
+                in_exits=true
+                let .List { items: pair } = body else { return false }
+                if pair.len()!=2 { return false }
+                let .Some(step)=jval_i64(pair[0]) else { return false }
+                if step<=last_step || step.to_u64()>=r.deck_changes.len() { return false }
+                last_step=step
+                if !(pair[1] is .Null) {
+                    let .Some(cid)=jval_i64(pair[1]) else { return false }
+                    if live_id(cid)==0 { return false }
+                }
+            } else if tag=="banished" {
+                in_exits=true
+                if !(body is .Null) {
+                    let .Some(cid)=jval_i64(body) else { return false }
+                    if live_id(cid)==0 { return false }
+                }
+            } else {
+                return false
+            }
+        }
+        if slots>hidden { return false }
+        if expected_slots==99 { expected_slots=slots }
+        else if slots!=expected_slots { return false }
+    }
+    g.players[s].history.fusion_links=1
+    true
+}
+
+priv fn live_copies_view(g:Battle,s:u64,viewer:u64,mut r:LiveSide) {
+    let own=s==viewer
+    let p:view Player=g.players[s]
+    for i in 0..p.history.ndiscounts.to_u64() {
+        r.unplaced_copy_discounts.push(p.history.discounts[i].to_i64())
+    }
+    let order=public_order(p)
+    let group_anchor:[u64;10]=[9;10]
+    for k in 0..p.cards {
+        let i=if own { k } else { order[k].to_u64() }
+        if (p.shown[i]!=0) { continue }
+        let h=hand_evidence(p,i)
+        if h.copy_kind==0 && h.known_copy==0 && h.copy_history==0 { continue }
+        let reset=if h.reset_at!=0 { h.reset_at } else if h.public_cost!=h.baseline { p.held[i].reset_at } else { 0 }
+        let row=LiveCopyConstraint {
+            slot:if own || h.anonymous_width==0 { .Some(k) } else { .None },
+            anonymous_slot:own && h.anonymous_width!=0,
+            transformed:h.copy_kind==3,
+            spellboost:h.public_boost.to_i64(),
+            evolutions:h.public_evo.to_i64(),
+            cost_modifiers:wire_prices(h.public_cost,h.baseline,reset,g,viewer),
+            stat_modifiers:wire_stats(h.public_atk,h.public_hp),
+        }
+        if h.anonymous_width!=0 { row.anonymous_width=.Some(h.anonymous_width.to_u64()) }
+        if h.copy_link!=0 {
+            let target=h.copy_link.to_u64()-1
+            let mapped=for m in 0..k {
+                let src=if own { m } else { order[m].to_u64() }
+                if src==target && (p.shown[src]==0) { break m }
+            } else { 9 }
+            if mapped<9 { row.same_as=.Some(mapped) }
+        }
+        if h.folded<0 && h.copy_kind==1 && h.copy_link==0 {
+            row.folded_discount=.Some(-h.folded.to_i64())
+            row.exact_enemy_copy=true
+        }
+        let grp=h.copy_group.to_u64()
+        if row.same_as is .None {
+            if grp==0 && h.known_copy!=0 && h.known_copy.to_u64()<BOOK.len() {
+                row.candidates.push((BOOK[h.known_copy.to_u64()].packed>>32).to_i64())
+            } else if h.copy_history!=0 {
+                for j in 0..std.num.min(h.copy_history.to_u64(),256) {
+                    let tok=p.history.casualties[j].token.to_u64()
+                    if tok!=0 && (h.copy_filter==0 || match_entry(h.copy_filter,BOOK[tok].packed)) {
+                        row.candidates.push((BOOK[tok].packed>>32).to_i64())
+                    }
+                }
+                if grp!=0 && grp<10 {
+                    if group_anchor[grp]==9 { group_anchor[grp]=k }
+                    row.group=.Some(group_anchor[grp])
+                }
+            } else if grp!=0 && grp<10 {
+                if group_anchor[grp]==9 { group_anchor[grp]=k }
+                if h.copy_kind==1 || h.copy_kind==2 {
+                    row.exact_enemy_copy=true
+                }
+                if h.copy_kind==2 {
+                    row.group=.Some(group_anchor[grp])
+                }
+                if own {
+                    row.from_opponent=true
+                } else {
+                    row.from_viewer=true
+                    let at=p.copy_pool.begin[grp].to_u64()
+                    let any_rt=false
+                    for _ in 0..p.copy_pool.count[grp].to_u64() {
+                        let face=unpack_face(p.copy_pool,mut at)
+                        row.candidates.push((BOOK[face.token.to_u64()].packed>>32).to_i64())
+                        let rt=export_copy_face(g,face,viewer)
+                        if !copy_runtime_empty(rt) { any_rt=true }
+                        row.candidate_runtime.push(rt)
+                    }
+                    if !any_rt { row.candidate_runtime=[] }
+                    for j in 0..p.copy_pool.exits.to_u64() {
+                        if p.copy_pool.group[j].to_u64()!=grp { continue }
+                        let ex:Vec<u64>=[]
+                        for b in 0..64 {
+                            if (p.copy_pool.left[j]&(1<<b))!=0 { ex.push(b) }
+                        }
+                        for b in 0..64 {
+                            if (p.copy_pool.right[j]&(1<<b))!=0 { ex.push(64+b) }
+                        }
+                        if !ex.is_empty() { row.candidate_exits.push(ex) }
+                    }
+                }
+            }
+        }
+        r.copy_constraints.push(row)
+    }
+}

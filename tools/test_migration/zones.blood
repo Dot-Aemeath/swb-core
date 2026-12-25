@@ -1,0 +1,28 @@
+namespace swb
+
+test "copy evidence preserves signed deltas and excludes private hand metadata" {
+    let p=Player {cards:2,has_copies:true}
+    let src=CardState {entity:81,cost:-3,atk:4,hp:-2,ability:12,retired_keywords:1,restore_keywords:4,
+        baseline:-1,reset_at:5,fusion:6,fused_at:4,flags:3,gauge:2,last:100,extra_last:123,
+        expires_now:4,expires_later:2,buff_now:-1,buff_later:2,life_now:-2,life_later:1}
+    let card=token(10001110)
+    p.held[0].copy_kind=2
+    p.held[0].copy_group=1
+    p.held[1].copy_kind=2
+    p.held[1].copy_group=1
+    pack_face(mut p.copy_pool,1,CopyFace {token:card.to_u16(),state:src,spells:5,evolutions:2})
+    let at:u64=0
+    let saved=unpack_face(p.copy_pool,mut at)
+    let h=saved.state
+    assert at==p.copy_pool.used.to_u64()
+    assert saved.token.to_u64()==card && saved.spells==5 && saved.evolutions==2
+    assert h.entity==0 && h.cost==src.cost && h.atk==src.atk && h.hp==src.hp && h.ability==src.ability
+    assert h.retired_keywords==1 && h.restore_keywords==4 && h.baseline==-1 && h.reset_at==5
+    assert h.fusion==6 && h.fused_at==4 && h.flags==3 && h.gauge==2 && h.last==100 && h.extra_last==123
+    assert h.expires_now==4 && h.expires_later==2 && h.buff_now==-1 && h.buff_later==2
+    assert h.life_now==-2 && h.life_later==1
+    merge_plain_candidate(mut p,0,card)
+    assert p.copy_pool.count[1]==2
+    record_copy_exit(mut p,0,card,2)
+    assert p.copy_pool.exits==1 && p.copy_pool.left[0]==2
+}

@@ -1,0 +1,497 @@
+namespace swb
+
+priv const PWC_SAVIOR:u64=10802310
+priv const PWC_FUSER:u64=10933110
+priv const PWC_MAT_A:u64=10032120
+priv const PWC_KEEP:u64=10031110
+priv const PWC_MAMMOTH:u64=10002120
+priv const PWC_FOREST:u64=10111110
+
+priv fn pwc_live(raw:str) ->Lane {
+    let .Ok(spec)=try std.json.decode<LiveSpec>(raw) else {
+        assert false
+        return batch_case()
+    }
+    let .Some(lane)=build_live(spec) else {
+        assert false
+        return batch_case()
+    }
+    lane
+}
+
+priv fn pwc_pool_belief(cls:u64,cards:[u64]) ->ParsedBelief {
+    let words:Vec<u64>=[]
+    words.push(BELIEF_POOL)
+    if cards.is_empty() {
+        words.push(0)
+    } else {
+        words.push(1)
+        words.push(cls)
+        words.push(cards.len())
+        for c in cards { words.push(c) }
+    }
+    let empty_f:[f64;1]=[0.0]
+    let .Some(b)=parse_belief(words,empty_f[0..0],false) else {
+        assert false
+        return ParsedBelief {mode:BELIEF_DEFAULT,classes:[]}
+    }
+    b
+}
+
+priv fn pwc_rune_pool() ->ParsedBelief {
+    let cards:Vec<u64>=[]
+    for tok in 1..BOOK.len() {
+        let info=BOOK[tok]
+        if info.leader==3 && info.collectible!=0 {
+            let cid=info.packed>>32
+            for _ in 0..3 { cards.push(cid) }
+        }
+    }
+    pwc_pool_belief(3,cards)
+}
+
+priv fn pwc_sample(g:Battle,viewer:u64,belief:ParsedBelief,seed:u64,priv_ok:bool=false) ->Battle {
+    let rng=SearchRng.new(seed)
+    let out=Battle {players:[Player {},Player {}],first:0,deck:[0;80]}
+    assert determinize_battle(g,viewer,belief,mut rng,priv_ok,mut out)
+    out
+}
+
+priv fn pwc_vis_env(seed:u64) ->Battle {
+    let cards:[u64;80]=[0;80]
+    for i in 0..40 {
+        cards[i]=definition(PWC_KEEP).packed
+        cards[40+i]=definition(PWC_MAMMOTH).packed
+    }
+    let g=port_opened(cards,seed,0,3,1)
+    g.players[0].mana=10
+    g.players[0].maximum=10
+    g
+}
+
+priv fn pwc_find_lethal(g:Battle,me:u64,budget:u64) ->Vec<u64> {
+    let even=make_search_stack(17)
+    let odd=make_search_stack(16)
+    let seen=SeenSet {}
+    let path:[u64;32]=[0;32]
+    let res=find_lethal_battle(g,me,budget,BurstSet {},false,mut even,mut odd,mut seen,mut path)
+    let line:Vec<u64>=[]
+    for i in 0..res.0 { line.push(path[i]) }
+    line
+}
+
+priv fn pwc_can_win_after(world:Battle,action:u64) ->bool {
+    let g=world.clone()
+    assert g.step(action)
+    g.winner==0 || !pwc_find_lethal(g,0,500).is_empty()
+}
+
+priv fn pwc_consensus_pos() ->(Battle,ParsedBelief) {
+    let g=pwc_live("{\"turn\":15,\"first\":0,\"me\":{\"class_id\":2,\"hp\":20,\"pp\":2,\"max_pp\":2,\"turns_started\":8,\"hand\":[10222310,10031310],\"deck\":[10002120,10843310],\"board\":[{\"kind\":\"unit\",\"card\":10001110,\"atk\":1,\"hp\":1}]},\"opp\":{\"class_id\":2,\"hp\":1,\"turns_started\":7,\"deck_count\":5,\"board\":[{\"kind\":\"unit\",\"card\":10001130,\"atk\":4,\"hp\":4},{\"kind\":\"unit\",\"card\":10002120,\"atk\":6,\"hp\":7}]}}").state
+    let pool:[u64;5]=[10001110,10001110,10001110,10001110,10001110]
+    (g,pwc_pool_belief(2,pool))
+}
+
+// =========================================================================
+// 1. visibility_determinize (5 tests)
+// =========================================================================
+
+test "visibility_determinize::bounced_deck_follower_stays_public_in_determinize_and_hash" {
+    let g=pwc_vis_env(31)
+    let obj=summon_via(mut g,0,definition(PWC_MAT_A).packed,0,false,0)
+    assert obj!=0
+    drive(mut g)
+    let i=locate(g,obj)
+    assert i<5
+    bounce(mut g,Frame {seat:0},obj,false)
+    let bi=g.players[0].cards-1
+    assert (g.players[0].hand[bi]>>32)==PWC_MAT_A
+    assert (g.players[0].shown[bi]!=0) && (g.players[0].created[bi]==0)
+    let beid=g.players[0].held[bi].entity
+    let belief=pwc_rune_pool()
+    for s in 0..20 {
+        let w=pwc_sample(g,1,belief,77+s)
+        let found=false
+        for j in 0..w.players[0].cards {
+            if w.players[0].held[j].entity==beid {
+                assert (w.players[0].hand[j]>>32)==PWC_MAT_A
+                found=true
+            }
+        }
+        assert found
+        assert public_key(g,1)==public_key(w,1)
+    }
+    let g2=g.clone()
+    g2.players[0].hand[bi]=definition(PWC_FUSER).packed
+    assert public_key(g,1)!=public_key(g2,1)
+}
+
+priv fn pwc_buff_hand(mut g:Battle,s:u64,slot:u64,atk:i64,hp:i64) {
+    let op=Instruction {kind:OP_BUFF_HAND_CARD,target:T_OWN_HAND,amount:atk.to_i8(),extra:hp.to_i8()}
+    execute_effect(mut g,Frame {seat:byte(s)},op,hand_ref(g.players[s],s,slot))
+}
+
+test "visibility_determinize::private_enemy_copy_hidden_from_hash_and_does_not_pollute_revealed_or_deck" {
+    let g=pwc_vis_env(32)
+    g.players[1].cards=0
+    g.players[1].hand_watch=0
+    let fi=give(mut g,1,PWC_FOREST)
+    pwc_buff_hand(mut g,1,fi,4,4)
+    g.players[0].cards=0
+    g.players[0].hand_watch=0
+    give(mut g,0,PWC_SAVIOR)
+    assert g.step(1)
+    assert (g.players[0].hand[0]>>32)==PWC_FOREST
+    assert (g.players[0].shown[0]==0) && (g.players[0].created[0]!=0)
+    let g_alt=g.clone()
+    g_alt.players[0].hand[0]=definition(PWC_FUSER).packed
+    price_hand(mut g_alt,0,0,Instruction {mode:COST_ADD},2)
+    assert public_key(g,1)==public_key(g_alt,1)
+    let oracle_wire:[u64;1]=[BELIEF_ORACLE]
+    let empty_f:[f64;1]=[0.0]
+    let .Some(oracle)=parse_belief(oracle_wire,empty_f[0..0],true) else {
+        assert false
+        return
+    }
+    for s in 0..20 {
+        let w=pwc_sample(g,1,oracle,88+s,true)
+        assert public_key(g,1)==public_key(w,1)
+        for j in 0..w.players[0].left { assert (deck_at(w,0,j)>>32)==PWC_KEEP }
+    }
+    let belief=pwc_rune_pool()
+    let cost=g.players[0].hand[0]&127
+    let orig_atk=(g.players[1].hand[0]>>14)&127
+    let orig_hp=(g.players[1].hand[0]>>7)&127
+    for s in 0..20 {
+        let w=pwc_sample(g,1,belief,200+s)
+        assert public_key(g,1)==public_key(w,1)
+        let c=w.players[0].hand[0]
+        assert (c>>32)==PWC_FOREST
+        assert (c&127)==cost
+        assert ((c>>14)&127)==orig_atk && ((c>>7)&127)==orig_hp
+    }
+    let g_unk=g.clone()
+    g_unk.players[0].held[0].copy_group=0
+    g_unk.players[0].held[0].copy_kind=0
+    g_unk.players[0].has_copies=0
+    for s in 0..20 {
+        let w=pwc_sample(g_unk,1,belief,300+s)
+        assert definition(w.players[0].hand[0]>>32).leader==3
+    }
+}
+
+test "visibility_determinize::private_copy_world_independent_of_true_source" {
+    let g=pwc_vis_env(35)
+    g.players[1].cards=0
+    g.players[1].hand_watch=0
+    let c1:u64=10111110
+    let c2:u64=10011110
+    let i0=give(mut g,1,c1)
+    pwc_buff_hand(mut g,1,i0,4,4)
+    give(mut g,1,c2)
+    g.players[0].cards=0
+    g.players[0].hand_watch=0
+    give(mut g,0,PWC_SAVIOR)
+    assert g.step(1)
+    assert (g.players[0].shown[0]==0)
+    let g_alt=g.clone()
+    let other:u64=if (g.players[0].hand[0]>>32)==c1 { c2 } else { c1 }
+    g_alt.players[0].hand[0]=definition(other).packed
+    if other==c1 { pwc_buff_hand(mut g_alt,0,0,4,4) }
+    price_hand(mut g_alt,0,0,Instruction {mode:COST_SUBTRACT},1)
+    assert public_key(g,1)==public_key(g_alt,1)
+    let belief=pwc_rune_pool()
+    let seen0=false
+    let seen1=false
+    for seed in 0..20 {
+        let w=pwc_sample(g,1,belief,seed)
+        let wa=pwc_sample(g_alt,1,belief,seed)
+        assert w.players[0].hand[0]==wa.players[0].hand[0]
+        let cid=w.players[0].hand[0]>>32
+        assert cid==c1 || cid==c2
+        if cid==c1 { seen0=true } else { seen1=true }
+        let idx:u64=if cid==c1 { 0 } else { 1 }
+        assert ((w.players[0].hand[0]>>14)&127)==((g.players[1].hand[idx]>>14)&127)
+        assert ((w.players[0].hand[0]>>7)&127)==((g.players[1].hand[idx]>>7)&127)
+    }
+    assert seen0 && seen1
+}
+
+test "visibility_determinize::private_deck_copy_and_transform_redraw_from_viewer_deck" {
+    let g=pwc_vis_env(34)
+    let n_before=g.players[0].cards
+    let op=Instruction {kind:OP_COPY_RANDOM_ENEMY_DECK_TO_HAND,target:T_OWN_LEADER,amount:1}
+    execute_effect(mut g,Frame {seat:0,id:PWC_KEEP.to_u32()},op,object(REF_LEADER,0,0))
+    drive(mut g)
+    assert g.players[0].cards==n_before+1
+    assert (g.players[0].hand[n_before]>>32)==PWC_MAMMOTH
+    assert (g.players[0].shown[n_before]==0) && (g.players[0].created[n_before]!=0)
+    let belief=pwc_rune_pool()
+    for s in 0..10 {
+        let w=pwc_sample(g,1,belief,5+s)
+        assert (w.players[0].hand[n_before]>>32)==PWC_MAMMOTH
+        assert public_key(g,1)==public_key(w,1)
+    }
+}
+
+test "visibility_determinize::transformed_private_hand_card_hidden_from_public_key" {
+    let g=pwc_vis_env(33)
+    replace_hand(mut g.players[0],0,definition(PWC_FUSER).packed,false)
+    g.players[0].held[0].origin=4
+    assert (g.players[0].shown[0]==0)
+    let g_alt=g.clone()
+    g_alt.players[0].hand[0]=definition(PWC_MAT_A).packed
+    assert public_key(g,1)==public_key(g_alt,1)
+}
+
+// =========================================================================
+// 2. determinize_entity_refresh (1 test)
+// =========================================================================
+
+test "determinize_entity_refresh::determinize_forces_refresh_of_rulebook_derived_hand_fields" {
+    let l=batch_case()
+    let m=prepare_decision(mut l)
+    assert m.contains(0)
+    let oracle_wire:[u64;1]=[BELIEF_ORACLE]
+    let empty_f:[f64;1]=[0.0]
+    let .Some(oracle)=parse_belief(oracle_wire,empty_f[0..0],true) else {
+        assert false
+        return
+    }
+    let w=pwc_sample(l.state,0,oracle,1,true)
+    assert public_key(w,0)==public_key(l.state,0)
+    assert w.mask().lo==l.state.mask().lo && w.mask().hi==l.state.mask().hi
+}
+
+// =========================================================================
+// 3. effect_evolution (1 remaining test -> 100% suite parity!)
+// =========================================================================
+
+priv fn pwc_olivia_listeners(g:Battle,who:u64) ->(u64,u64,u64,u64) {
+    let p=g.players[who]
+    assert (p.hand[0]>>32)==10612310
+    (p.evolved_count,p.hp,p.hand[0]&127,p.hand[1]&127)
+}
+
+test "effect_evolution::one_point_on_olivia_and_her_effect_produce_two_evolutions_and_unlock_the_draw_spell" {
+    let board="[{\"kind\":\"unit\",\"card\":10613110,\"atk\":5,\"hp\":5},{\"kind\":\"unit\",\"card\":10001120,\"atk\":0,\"hp\":2},{\"kind\":\"unit\",\"card\":10104110,\"atk\":4,\"hp\":4}]"
+    let raw="{\"first\":0,\"turn\":15,\"me\":{\"class_id\":1,\"turns_started\":8,\"pp\":3,\"max_pp\":8,\"hp\":10,\"evo\":1,\"super_evo\":1,\"hand\":[10612310,10212120],\"hand_info\":[{\"public_known\":true},{\"public_known\":true}],\"deck\":[10001110,10001110,10001110,10001110],\"board\":"
+    raw.push(board)
+    raw.push("},\"opp\":{\"class_id\":1,\"turns_started\":7,\"hp\":10,\"deck_count\":6,\"board\":")
+    raw.push(board)
+    raw.push(",\"hand\":[10612310,10212120]}}")
+    let lane=pwc_live(raw)
+    lane.state.tape.enabled=1
+    assert !lane.state.mask().contains(1)
+    assert lane.state.step(108)
+    assert lane.state.request.count>0
+    assert lane.state.step(46)
+    let p=lane.state.players[0]
+    assert (p.board[1].super!=0) && (p.board[2].super!=0)
+    assert p.sep==0 && p.ep==1 && p.left==4
+    assert pwc_olivia_listeners(lane.state,1)==(0,10,5,2)
+    assert pwc_olivia_listeners(lane.state,0)==(2,12,3,1)
+    assert tape_count(lane.state,21)==1 && tape_count(lane.state,22)==2
+    let spec=project_live(lane,1,6)
+    let .Some(copy)=build_live(spec) else {
+        assert false
+        return
+    }
+    assert pwc_olivia_listeners(copy.state,1)==(2,12,3,1)
+    let empty_pool=pwc_pool_belief(1,[])
+    for seed in 0..3 {
+        let w=pwc_sample(lane.state,1,empty_pool,seed)
+        assert pwc_olivia_listeners(w,0)==(2,12,3,1)
+    }
+    assert lane.state.mask().contains(1)
+    assert lane.state.step(1)
+    assert lane.state.players[0].mana==0 && lane.state.players[0].left==2
+}
+
+// =========================================================================
+// 4. consensus_lethal (8 tests via native find_lethal_battle + lethal_support_battle + winning_paths_battle)
+// =========================================================================
+
+test "consensus_lethal::conflicting_random_removal_and_draw_do_not_certify_a_lethal_line" {
+    let pair=pwc_consensus_pos()
+    let root=pair.0
+    let belief=pair.1
+    let rng=SearchRng.new(9)
+    let worlds:Vec<Battle>=[]
+    let lines:Vec<Vec<u64>>=[]
+    for _ in 0..2 {
+        let s=rng.next()
+        let w=pwc_sample(root,0,belief,s)
+        lines.push(pwc_find_lethal(w,0,500))
+        worlds.push(w)
+    }
+    assert !lines[0].is_empty() && !lines[1].is_empty()
+    let scratch=Battle {players:[Player {},Player {}],first:0,deck:[0;80]}
+    let sup=lethal_support_battle(worlds,0,lines,mut scratch)
+    let max_wins:u64=0
+    for item in sup { if item.wins>max_wins { max_wins=item.wins } }
+    assert max_wins<2
+}
+
+test "consensus_lethal::deterministic_shared_win_remains_proven" {
+    let pair=pwc_consensus_pos()
+    let root=pair.0
+    let belief=pair.1
+    root.players[1].count=0
+    let rng=SearchRng.new(21)
+    let worlds:Vec<Battle>=[]
+    let lines:Vec<Vec<u64>>=[]
+    for _ in 0..4 {
+        let s=rng.next()
+        let w=pwc_sample(root,0,belief,s)
+        let line=pwc_find_lethal(w,0,500)
+        assert !line.is_empty()
+        lines.push(line)
+        worlds.push(w)
+    }
+    let scratch=Battle {players:[Player {},Player {}],first:0,deck:[0;80]}
+    let sup=lethal_support_battle(worlds,0,lines,mut scratch)
+    assert !sup.is_empty() && sup[0].wins==4
+    for step in sup[0].seq { assert root.step(step) }
+    assert root.winner==0
+}
+
+test "consensus_lethal::replay_can_certify_a_common_alternative_when_first_found_lines_differ" {
+    let pair=pwc_consensus_pos()
+    let root=pair.0
+    let belief=pair.1
+    root.players[0].left=2
+    deck_set(mut root,0,0,definition(10843310).packed)
+    deck_set(mut root,0,1,definition(10843310).packed)
+    build_bag(mut root,0)
+    let rng=SearchRng.new(9)
+    let worlds:Vec<Battle>=[]
+    let lines:Vec<Vec<u64>>=[]
+    for _ in 0..2 {
+        let s=rng.next()
+        let w=pwc_sample(root,0,belief,s)
+        let line=pwc_find_lethal(w,0,500)
+        assert !line.is_empty()
+        lines.push(line)
+        worlds.push(w)
+    }
+    let scratch=Battle {players:[Player {},Player {}],first:0,deck:[0;80]}
+    let sup=lethal_support_battle(worlds,0,lines,mut scratch)
+    let shared_idx:u64=999
+    for i in 0..sup.len() {
+        if sup[i].wins==2 { shared_idx=i
+            break }
+    }
+    assert shared_idx<sup.len()
+    assert sup[shared_idx].seq[0]==2
+    for wi in 0..2 {
+        let g=worlds[wi].clone()
+        for step in sup[shared_idx].seq { assert g.step(step) }
+        assert g.winner==0
+    }
+}
+
+test "consensus_lethal::shared_first_draw_does_not_certify_incompatible_tails" {
+    let pair=pwc_consensus_pos()
+    let root=pair.0
+    let belief=pair.1
+    root.players[0].count=0
+    root.players[0].hand[0]=root.players[0].hand[1]
+    root.players[0].held[0]=root.players[0].held[1]
+    root.players[0].cards=1
+    deck_set(mut root,0,0,definition(10021110).packed)
+    build_bag(mut root,0)
+    detach(mut root.players[1],0)
+    let rng=SearchRng.new(9)
+    let worlds:Vec<Battle>=[]
+    let lines:Vec<Vec<u64>>=[]
+    for _ in 0..2 {
+        let s=rng.next()
+        let w=pwc_sample(root,0,belief,s)
+        lines.push(pwc_find_lethal(w,0,500))
+        worlds.push(w)
+    }
+    let scratch=Battle {players:[Player {},Player {}],first:0,deck:[0;80]}
+    let sup=lethal_support_battle(worlds,0,lines,mut scratch)
+    let max_wins:u64=0
+    for item in sup { if item.wins>max_wins { max_wins=item.wins } }
+    assert max_wins<2
+}
+
+test "consensus_lethal::evolution_cannot_select_a_mode_using_hidden_rng_or_an_unseen_draw" {
+    let pair=pwc_consensus_pos()
+    let belief=pair.1
+    let root=pwc_live("{\"turn\":15,\"first\":0,\"me\":{\"class_id\":2,\"pp\":2,\"max_pp\":8,\"evo\":1,\"turns_started\":8,\"hand\":[10623310],\"deck\":[10002120,10721310],\"board\":[{\"kind\":\"unit\",\"card\":10001110,\"atk\":1,\"hp\":1}]},\"opp\":{\"class_id\":2,\"hp\":1,\"turns_started\":7,\"deck_count\":5,\"board\":[{\"kind\":\"unit\",\"card\":10001130,\"atk\":4,\"hp\":3},{\"kind\":\"unit\",\"card\":10002120,\"atk\":6,\"hp\":7}]}}").state
+    let worlds:Vec<Battle>=[]
+    let lines:Vec<Vec<u64>>=[]
+    let got0=false
+    let got1=false
+    for seed in 0..64 {
+        let w=pwc_sample(root,0,belief,seed)
+        let line=pwc_find_lethal(w,0,500)
+        if line.len()>=3 && line[0]==40 && line[1]==1 {
+            if line[2]==45 && !got0 {
+                got0=true
+                worlds.push(w)
+                lines.push(line)
+            } else if line[2]==46 && !got1 {
+                got1=true
+                worlds.push(w)
+                lines.push(line)
+            }
+        }
+        if got0 && got1 { break }
+    }
+    assert got0 && got1
+    let s0=worlds[0].clone()
+    let s1=worlds[1].clone()
+    assert s0.step(40) && s0.step(1)
+    assert s1.step(40) && s1.step(1)
+    assert public_key(s0,0)==public_key(s1,0)
+    assert state_key(s0)!=state_key(s1)
+    let props:Vec<Vec<u64>>=[lines[0].clone(),lines[1].clone()]
+    let routes=winning_paths_battle(worlds,0,props)
+    assert routes.is_empty()
+}
+
+test "consensus_lethal::replanning_remembers_only_the_preceding_branch_of_this_game" {
+    let pair=pwc_consensus_pos()
+    let root=pair.0
+    let before_s=state_key(root)
+    let before_p=public_key(root,0)
+    let branch=root.clone()
+    assert branch.step(2)
+    let sibling=root.clone()
+    assert sibling.step(1)
+    assert public_key(branch,0)!=before_p
+    assert public_key(sibling,0)!=before_p
+    assert public_key(branch,0)!=public_key(sibling,0)
+    assert state_key(root)==before_s && public_key(root,0)==before_p
+}
+
+test "consensus_lethal::a_cached_attack_compares_public_consequences_and_ignores_the_game_rng" {
+    let g=pwc_live("{\"turn\":15,\"first\":0,\"me\":{\"class_id\":2,\"hp\":20,\"turns_started\":8,\"board\":[{\"kind\":\"unit\",\"card\":10001110,\"atk\":1,\"hp\":1,\"can_attack\":true},{\"kind\":\"unit\",\"card\":10001110,\"atk\":1,\"hp\":1,\"can_attack\":true},{\"kind\":\"unit\",\"card\":10001110,\"atk\":1,\"hp\":1,\"can_attack\":true}]},\"opp\":{\"class_id\":2,\"hp\":3,\"turns_started\":7,\"deck_count\":5}}").state
+    assert g.step(10)
+    let private=g.clone()
+    let _=private.random.next()
+    assert public_key(g,0)==public_key(private,0)
+    assert state_key(g)!=state_key(private)
+    assert g.mask().contains(16) && private.mask().contains(16)
+    let diverged=g.clone()
+    diverged.players[1].hp+=1
+    assert diverged.mask().contains(16)
+    assert public_key(g,0)!=public_key(diverged,0)
+}
+
+test "consensus_lethal::a_draw_or_random_choice_ends_the_deterministic_cache_prefix" {
+    let pair=pwc_consensus_pos()
+    let g=pair.0
+    let acts:[u64;2]=[1,2]
+    for a in acts {
+        let fork=g.clone()
+        assert fork.step(a)
+        assert fork.mask().contains(0)
+        assert public_key(fork,0)!=public_key(g,0)
+    }
+    assert g.mask().contains(0)
+}

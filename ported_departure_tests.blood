@@ -1,0 +1,192 @@
+namespace swb
+
+priv fn port_opened(cards:[u64;80],seed:u64,owner:u64,left:u64,right:u64) ->Battle {
+    let .Some(o)=deal_first(SeedTable.new(),cards,seed,owner) else {
+        assert false
+        return scenario(0,0)
+    }
+    let g=from_exchange(o)
+    g.players[0].class_id=left
+    g.players[1].class_id=right
+    for i in 0..2 { build_bag(mut g,i) }
+    g.tape.enabled=1
+    g
+}
+
+priv fn port_departure(s:u64,cls:u64) ->Battle {
+    let cards:[u64;80]=[definition(10001110).packed;80]
+    if cls==6 { cards[0]=definition(10664120).packed
+        cards[40]=cards[0] }
+    let g=port_opened(cards,19,s,cls,cls)
+    g.players[s].turns=7
+    g.players[s].hp=10
+    g.players[s].ep=1
+    g
+}
+
+priv fn port_install_amulet(mut g:Battle,s:u64,id:u64,countdown:u64) {
+    let j=g.players[s].count
+    let info=definition(id)
+    let mode:u64=0
+    if info.category!=CARD_AMULET {
+        mode=info.modes.to_u64()
+        loop {
+            assert mode!=0
+            if FORMS[mode].kind==MODE_CRYSTALLIZE { break }
+            assert FORMS[mode].more!=0
+            mode+=1
+        }
+    }
+    assert enter_card(mut g,s,info.packed,mode,false,false,0)!=0
+    assert (g.players[s].perm[j].amulet!=0)
+    g.players[s].perm[j].countdown=byte(countdown)
+    if id==90001210 { g.players[s].perm[j].clues=1 }
+}
+
+priv fn port_board_order(p:Player,ids:[u64]) {
+    assert p.count==ids.len()
+    for j in 0..p.count { assert p.board[j].id==ids[j] }
+}
+
+// Compare the exact subsequence for the selected event kinds, including
+// duplicates. An unexpected second copy must fail even when the first fits.
+priv fn port_public_events(g:Battle,kinds:[u64],cards:[u64]) {
+    let n:u64=0
+    for i in 0..g.tape.size/2 {
+        let kind=g.tape.words[2*i]&255
+        let include=false
+        for k in kinds { if k==kind { include=true } }
+        if !include { continue }
+        assert n<kinds.len() && kind==kinds[n]
+        if cards.len()>0 { assert (g.tape.words[2*i+1]&4294967295)==cards[n] }
+        n+=1
+    }
+    assert n==kinds.len()
+}
+
+priv fn port_colonel(full:bool) {
+    for s in 0..2 {
+        let g=port_departure(s,5)
+        port_install_amulet(mut g,s,10952110,3)
+        port_summon(mut g,s,11054110)
+        port_summon(mut g,s,90051130)
+        port_install_amulet(mut g,s,90001210,0)
+        if full { port_summon(mut g,s,11054110) }
+        port_summon(mut g,1-s,10804110)
+        port_crest(mut g,s,10954110)
+        drive(mut g)
+        g.tape.size=0
+        assert g.step(0)
+        let p=g.players[s]
+        if full { port_board_order(p,[11054110,90001210,11054110,10952110,90051110]) }
+        else { port_board_order(p,[11054110,90001210,10952110,90051110]) }
+        port_public_events(g,[32,33,9,9],[10952110,90051130,10952110,90051110])
+        assert p.board[p.count-1].hp==5
+    }
+}
+
+test "departure_order::the_ghost_leaves_before_the_colonel_arrives_but_nocturne_reacts_later" {
+    port_colonel(false)
+}
+
+test "departure_order::an_earlier_last_word_has_priority_over_a_second_skeleton_on_a_full_board" {
+    port_colonel(true)
+}
+
+priv fn port_delay_amulets(s:u64,n:u64) ->Battle {
+    let g=port_departure(s,6)
+    for _ in 0..n { port_install_amulet(mut g,s,10663110,2) }
+    port_summon(mut g,s,10964120)
+    port_summon(mut g,1-s,10002120)
+    g.flow.turn_deferral=1
+    for j in 0..n { mark_dead(mut g,s,j,4) }
+    finish_damage(mut g)
+    let releases:u64=0
+    for j in 0..g.deferred.size { if g.deferred.records[j].tag==JOB_RELEASE { releases+=1 } }
+    assert releases==n
+    g
+}
+
+test "departure_order::resume_each_branch_once_before_releasing_the_first_and_second_reactions" {
+    for s in 0..2 {
+        let g=port_delay_amulets(s,2)
+        let hp=g.players[1-s].board[0].hp
+        let hand=g.players[s].cards
+        let entity=g.players[s].board[0].entity
+        // The synthetic grant joins the first amulet's Last Words, before
+        // either retained departure notification has been released.
+        assert g.deferred.records[0].trigger==TR_LAST_WORDS && g.deferred.records[1].tag==JOB_RELEASE
+        let grant=g.deferred.records[0]
+        grant.pc=port_draw_or_heal()
+        let pos=g.deferred.size
+        while pos>1 {
+            g.deferred.records[pos]=g.deferred.records[pos-1]
+            pos-=1
+        }
+        g.deferred.records[1]=grant
+        g.deferred.size+=1
+        g.flow.turn_deferral=0
+        drive(mut g)
+        assert g.request.count==2 && decide(g)==s
+        port_board_order(g.players[s],[10964120,10663110])
+        assert g.players[s].leader[0].progress==0 && g.players[1-s].board[0].hp==hp
+        for action in 0..2 {
+            let branch=g.clone()
+            assert branch.step(45+action)
+            let p=branch.players[s]
+            assert branch.players[1-s].board[0].hp==hp-3
+            port_board_order(p,[10964120,10663110,10663110])
+            assert p.hp==12+action && p.cards==hand+1-action
+            assert p.leader[0].progress==2 && p.board[0].entity==entity && p.perm[0].progress==2
+            assert branch.flow.suspended==0
+            port_boundary(branch)
+        }
+    }
+}
+
+test "departure_order::the_set_of_eligible_listeners_is_captured_at_removal" {
+    for s in 0..2 {
+        let g=port_delay_amulets(s,1)
+        let hp=g.players[1-s].board[0].hp
+        let old=g.players[s].board[0].entity
+        remove_board(mut g,s,0,0)
+        assert summon_via(mut g,s,definition(10964120).packed,0,false,0)!=0
+        assert g.players[s].board[0].entity!=old
+        g.flow.turn_deferral=0
+        drive(mut g)
+        port_board_order(g.players[s],[10964120,10663110])
+        assert g.players[1-s].board[0].hp==hp && g.players[s].leader[0].progress==1
+        assert g.deferred.size==0
+    }
+}
+
+test "departure_order::an_earlier_follower_last_word_also_reserves_the_slot_before_nocturne_reacts" {
+    let ids:[u64;5]=[11054110,10951120,90051130,11054110,10001110]
+    for s in 0..2 {
+        let g=port_departure(s,5)
+        for id in ids { port_summon(mut g,s,id) }
+        port_crest(mut g,s,10954110)
+        drive(mut g)
+        assert g.step(0)
+        port_board_order(g.players[s],[11054110,11054110,10001110,10951120,90051110])
+        assert (g.players[s].perm[3].no_last!=0) && g.deferred.size==0
+    }
+}
+
+test "departure_order::omerio_reacts_after_each_amulets_own_last_words" {
+    for s in 0..2 {
+        let g=port_departure(s,6)
+        for _ in 0..2 { port_install_amulet(mut g,s,10663110,2) }
+        port_install_amulet(mut g,s,10662210,5)
+        port_summon(mut g,s,10964120)
+        port_summon(mut g,1-s,10002120)
+        assert g.mask().contains(43)
+        g.tape.size=0
+        assert g.step(43)
+        port_board_order(g.players[s],[10964120,10663110,10663110,90061110])
+        let none:[u64;0]=[]
+        port_public_events(g,[9,18,9,16,3,3,18,16,9],none)
+        assert g.players[s].leader[0].progress==3 && g.players[1-s].leader[0].progress==0
+        assert g.players[s].hp==14
+    }
+}

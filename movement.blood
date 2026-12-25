@@ -1,0 +1,594 @@
+namespace swb
+
+// The low seven bits hold the playable cost. Preserve a negative balance
+// and any shorter-lived discount while the card is in the deck.
+@repr(C) @derive(Copy)
+priv struct DeckPrice {
+    below_zero:u8=0
+    reset_at:u8=0
+    baseline:i16=0
+    modified:u8=0
+}
+
+@inline
+@overflow(wrap)
+priv fn deck_at(g:Battle,s:u64,index:u64) ->u64 {
+    if index<40 { g.deck[s*40+index] }
+    else { g.players[s].spill[index-40] }
+}
+
+@inline
+@overflow(wrap)
+priv fn deck_set(mut g:Battle,s:u64,index:u64,card:u64) {
+    if index<40 { g.deck[s*40+index]=card }
+    else { g.players[s].spill[index-40]=card }
+}
+
+@overflow(wrap)
+priv fn deck_take(mut g:Battle,s:u64,index:u64) ->u64 {
+    let word=deck_at(g,s,index)
+    g.players[s].left-=1
+    for j in index..g.players[s].left {
+        let c=deck_at(g,s,j+1)
+        deck_set(mut g,s,j,c)
+        g.players[s].boosts_deck[j]=g.players[s].boosts_deck[j+1]
+        g.players[s].deck_prices[j]=g.players[s].deck_prices[j+1]
+    }
+    pop_bag(mut g.players[s],word>>32)
+    word
+}
+
+@overflow(wrap)
+priv fn insert_card(mut g:Battle,s:u64,card:u64,boosts:u8) ->u64 {
+    let n=g.players[s].left
+    assert n<128
+    let pos=if (g.seeded!=0) { g.random.below(n+1) } else { 0 }
+    if (g.seeded==0) && n!=0 { g.chance=1 }
+    let j=n
+    while j>pos {
+        let c=deck_at(g,s,j-1)
+        deck_set(mut g,s,j,c)
+        g.players[s].boosts_deck[j]=g.players[s].boosts_deck[j-1]
+        g.players[s].deck_prices[j]=g.players[s].deck_prices[j-1]
+        j-=1
+    }
+    deck_set(mut g,s,pos,card)
+    g.players[s].boosts_deck[pos]=boosts
+    g.players[s].deck_prices[pos]=DeckPrice {}
+    let tok=book_index(card>>32).to_u16()
+    j=n
+    while j>0 && g.players[s].bag[j-1]>tok {
+        g.players[s].bag[j]=g.players[s].bag[j-1]
+        j-=1
+    }
+    g.players[s].bag[j]=tok
+    g.players[s].left+=1
+    pos
+}
+
+// Cost deltas, spellboost and stat modifiers belong to a particular deck
+// entry. A draw, a private transform and a copy all inherit those values.
+priv fn inherit_deck_entry(mut p:Player,j:u64,card:u64,carry:DeckPrice,boosts:u8) {
+    p.spells[j]=boosts
+    inherit_deck_modifiers(mut p.held[j],card,carry,boosts)
+}
+
+priv fn inherit_deck_modifiers(mut h:CardState,card:u64,carry:DeckPrice,boosts:u8) {
+    let c=definition(card>>32)
+    let adjustment=if (c.traits&PASS_SPELLBOOST_COST_REDUCTION)!=0 { boosts.to_i64() } else { 0 }
+    h.cost=((card&127).to_i64()-(c.packed&127).to_i64()+adjustment-carry.below_zero.to_i64()).to_i16()
+    h.baseline=carry.baseline
+    h.reset_at=carry.reset_at
+    h.flags=carry.modified
+    h.atk=(((card>>14)&127).to_i64()-((c.packed>>14)&127).to_i64()).to_i16()
+    h.hp=(((card>>7)&127).to_i64()-((c.packed>>7)&127).to_i64()).to_i16()
+}
+
+priv fn draw_at(mut g:Battle,s:u64,index:u64) {
+    let n=g.players[s].cards
+    let carry=g.players[s].deck_prices[index]
+    let boosts=g.players[s].boosts_deck[index]
+    let card=deck_take(mut g,s,index)
+    receive(mut g,s,card,false)
+    if n<9 {
+        inherit_deck_entry(mut g.players[s],n,card,carry,boosts)
+        g.players[s].held[n].deck_step=g.players[s].history.deck_step
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn filtered_draw(mut g:Battle,f:Frame,op:Instruction,s:u64,n:u64) {
+    let summon=op.kind==OP_SUMMON_FROM_DECK
+    let distinct=summon || (op.flags&F_DISTINCT_CARD_NAMES)!=0
+    let first=g.players[s].history.tutor_count
+    let group:u8=0
+    if distinct && !summon {
+        group=byte((g.players[s].history.draw_group.to_u64()%254)+1)
+        g.players[s].history.draw_group=group
+    }
+    let seen:[u64;64]=[0;64]
+    let matches:[u8;128]=[0;128]
+    let names:[u16;5]=[0;5]
+    let price=if op.cost_expr==0 { 0 } else { natural(evaluate_node(g,f,op.cost_expr,0)) }
+    if (g.seeded==0) && g.players[s].left>0 { g.chance=1
+        return }
+    for drawn in 0..n {
+        if summon && g.players[s].count==5 { break }
+        let k:u64=0
+        let top:u64=0
+        for i in 0..g.players[s].left {
+            let word=deck_at(g,s,i)
+            if !match_entry(op.filter,word) || (op.cost_expr!=0 && (word&127)!=price) { continue }
+            if distinct {
+                let name=definition(word>>32).name.to_u64()
+                if (seen[name>>6]&(1<<(name&63)))!=0 { continue }
+            }
+            if op.pick==PICK_HIGHEST_COST {
+                let value=word&127
+                if value<top { continue }
+                if value>top { top=value
+                    k=0 }
+            }
+            matches[k]=byte(i)
+            k+=1
+        }
+        if k==0 {
+            if (summon || !distinct || drawn==0) && (op.filter!=0 || op.cost_expr!=0) {
+                let from=g.players[s].history.nreturns.to_u64()
+                let qty=if summon { drawn } else { 0 }
+                if from+qty<=64 {
+                    let cost=if op.cost_expr==0 { 255 } else { byte(std.num.min(price,254)) }
+                    let before=g.players[s].history.nchanges
+                    public_deck_miss(mut g.players[s],DeckChange {kind:DECK_EXHAUSTED,filter:op.filter,
+                        first:from.to_u16(),count:byte(qty),price:cost})
+                    if before!=g.players[s].history.nchanges && qty!=0 {
+                        for j in 0..qty { g.players[s].history.return_names[from+j]=names[j] }
+                        g.players[s].history.nreturns=byte(from+qty)
+                    }
+                }
+            }
+            break
+        }
+        let ix=matches[g.random.below(k)].to_u64()
+        let card=deck_at(g,s,ix)
+        let info=definition(card>>32)
+        if distinct {
+            let name=info.name.to_u64()
+            seen[name>>6]=seen[name>>6]|(1<<(name&63))
+        }
+        if summon {
+            names[drawn]=token(card>>32).to_u16()
+            deck_take(mut g,s,ix)
+            let obj=summon_via(mut g,s,card,0,false,3)
+            bind_one(mut g,f,op,obj)
+        } else {
+            let hand=g.players[s].cards
+            draw_at(mut g,s,ix)
+            if hand<9 {
+                add_tutor(mut g.players[s].history,f,op,price,group)
+                if g.players[s].history.deck_step!=0 {
+                    g.players[s].held[hand].tutor_source=(token(f.id.to_u64())+1).to_u16()
+                }
+                bind_one(mut g,f,op,hand_ref(g.players[s],s,hand))
+            }
+        }
+    }
+    if group!=0 && g.players[s].history.tutor_count==first+1 { g.players[s].history.tutors[first].group=0 }
+}
+
+priv fn summon_via(mut g:Battle,s:u64,word:u64,mode:u64,created:bool,via:u64) ->u32 {
+    summon_entity(mut g,s,word,mode,created,via,0)
+}
+
+@overflow(wrap)
+priv fn summon_entity(mut g:Battle,s:u64,word:u64,mode:u64,created:bool,via:u64,entity:u32) ->u32 {
+    let obj=enter_card(mut g,s,word,mode,created,false,entity)
+    if obj==0 { return 0 }
+    let j=locate(g,obj)
+    if via==7 { g.players[s].perm[j].reanimated=1 }
+    if via==6 || via==20 || via==22 { g.players[s].perm[j].copied=1 }
+    let amulet=g.players[s].perm[j].amulet
+    let id=word>>32
+    if (amulet==0) {
+        let h=(g.players[s].history.entered-1)&7
+        let shown=packed(id,via&15,g.turn)
+        g.players[s].history.entries[h]=shown
+        g.players[s].history.arrival_details[(g.players[s].history.entered-1)&255]=(shown>>16).to_u16()
+    }
+    note(mut g,if (amulet!=0) { 30 } else { 9 },s,id,0,0,via)
+    if via==3 || via==8 { public_deck_reveal(mut g.players[s],token(id),g.players[s].history.deck_step) }
+    if (amulet!=0) { initialize_stack(mut g,s,obj,1) }
+    announce(mut g,if (amulet!=0) { EV_AMULET_ENTERED } else { EV_FOLLOWER_SUMMONED },s,obj,id)
+    obj
+}
+
+priv fn apply_price(price:i64,delta:i64,mode:u8) ->i64 {
+    if mode==COST_SET { delta }
+    else if mode==COST_ADD { price+delta }
+    else if mode==COST_SUBTRACT { price-delta }
+    else if mode==COST_HALVE_ROUND_UP { if price>=0 { (price+1)/2 } else { price/2 } }
+    else { price }
+}
+
+@overflow(wrap)
+priv fn refresh_price(mut p:Player,i:u64) {
+    let card=p.hand[i]
+    let info=definition(card>>32)
+    let price=(info.packed&127).to_i64()+p.held[i].cost.to_i64()
+    if (info.traits&PASS_SPELLBOOST_COST_REDUCTION)!=0 { price-=p.spells[i].to_i64() }
+    p.hand[i]=(card-(card&127))|std.num.min(natural(price),127)
+}
+
+priv fn price_hand(mut g:Battle,s:u64,j:u64,op:Instruction,a:i64) {
+    let c=definition(g.players[s].hand[j]>>32)
+    let price=(c.packed&127).to_i64()
+    let h=g.players[s].held[j]
+    if op.kind==OP_ADD_CARD || op.kind==OP_COPY_TO_HAND { note_price(mut h,op,a,c.packed&127) }
+    alter_price(mut h,price,op,a,g.turn)
+    g.players[s].held[j]=h
+    refresh_price(mut g.players[s],j)
+}
+
+priv fn alter_price(mut h:CardState,price:i64,op:Instruction,a:i64,turn:u64) {
+    h.flags=h.flags | byte(if op.duration==0 { 4 } else { 8 })
+    if op.duration!=0 && h.reset_at==0 {
+        h.baseline=h.cost
+        h.reset_at=byte(turn+bit_if(op.duration==DUR_UNTIL_END_OF_OPPONENT_TURN,1))
+    }
+    h.cost=(apply_price(price+h.cost.to_i64(),a,op.mode)-price).to_i16()
+    if h.reset_at!=0 && op.duration==0 {
+        h.baseline=(apply_price(price+h.baseline.to_i64(),a,op.mode)-price).to_i16()
+    }
+}
+
+priv fn add_stats_to_card(card:u64,a:i64,b:i64) ->u64 {
+    let attack=std.num.min(natural(((card>>14)&127).to_i64()+a),127)
+    let life=std.num.min(natural(((card>>7)&127).to_i64()+b),127)
+    ((card>>21)<<21)|(attack<<14)|(life<<7)|(card&127)
+}
+
+priv fn discard_card(mut g:Battle,f:Frame,s:u64,j:u64) {
+    let id=g.players[s].hand[j]>>32
+    let source=hand_ref(g.players[s],s,j)
+    let r=frame_for(g,s,source,id,TR_DISCARDED)
+    r.spells=g.players[s].spells[j]
+    r.price=byte(g.players[s].hand[j]&127)
+    r.index=f.scope
+    let created=g.players[s].created[j]
+    let concealed=private_origin(g.players[s],j)
+    let transformed=g.players[s].held[j].origin>=4
+    let inherited=g.players[s].held[j].source_token
+    exit_hand(mut g.players[s],j)
+    grave_arrival(mut g,s,id,7,(created!=0),source>>4)
+    flag_arrival(mut g.players[s].history,concealed,transformed,(inherited!=0))
+    log_card(mut g.players[s].history,id,2,g.turn)
+    mark(mut g,34,s,id)
+    let ev=captured(g,EV_CARD_DISCARDED,s,source,id)
+    ev.cost=r.price
+    if observing(g) { deliver(mut g,ev) }
+    if r.pc!=0 {
+        assert g.flow.discard_count<16
+        g.flow.discarded[g.flow.discard_count]=r
+        g.flow.discard_count+=1
+    }
+}
+
+priv fn run_discard(mut g:Battle,f:Frame) ->bool {
+    for i in 0..g.flow.discard_count {
+        let job=g.flow.discarded[i]
+        if job.index!=f.scope { continue }
+        g.flow.discard_count-=1
+        for j in i..g.flow.discard_count { g.flow.discarded[j]=g.flow.discarded[j+1] }
+        stage(mut g,f)
+        submit(mut g,job)
+        return true
+    }
+    false
+}
+
+priv fn bounce(mut g:Battle,f:Frame,obj:u32,deck:bool,all_hand:bool=false) {
+    let s=owner_of(obj)
+    let i=hand_slot(g,obj)
+    if i<9 && deck && s==f.seat.to_u64() {
+        let card=g.players[s].hand[i]
+        let boosts=g.players[s].spells[i]
+        let held=g.players[s].held[i]
+        let info=definition(card>>32)
+        let adjustment=if (info.traits&PASS_SPELLBOOST_COST_REDUCTION)!=0 { boosts.to_i64() } else { 0 }
+        let raw=(info.packed&127).to_i64()+held.cost.to_i64()-adjustment
+        public_hand_return(mut g.players[s],i,all_hand)
+        if all_hand {
+            if (g.players[s].shown[i]==0) {
+                forget_ambiguous(mut g.players[s],0)
+                retire_tutors(mut g.players[s].history,0,255,0)
+            }
+            compact_hand(mut g.players[s],i)
+        } else { private_exit(mut g.players[s],i,0) }
+        let index=insert_card(mut g,s,card,boosts)
+        g.players[s].deck_prices[index]=DeckPrice {below_zero:byte(natural(-raw)),reset_at:held.reset_at,baseline:held.baseline,modified:held.flags&12}
+        if held.reset_at!=0 { g.players[s].temporary_deck=1 }
+        note(mut g,35,s,card>>32,0,0,0)
+        announce(mut g,EV_CARD_RETURNED_TO_DECK,s,obj,card>>32)
+        return
+    }
+    let j=locate(g,obj)
+    if j==5 { return }
+    let u=g.players[s].board[j]
+    let a=g.players[s].perm[j]
+    let c=definition(u.id)
+    if (!deck && g.players[s].cards>=9) || ((a.silenced==0) && (c.traits&PASS_BANISH_ON_LEAVE)!=0) {
+        remove_board(mut g,s,j,if deck { 6 } else { 5 })
+        return
+    }
+    let ev=captured(g,EV_ENTITY_LEFT_PLAY,s,obj,u.id)
+    detach(mut g.players[s],j)
+    if deck {
+        public_deck_note(mut g.players[s].history,DeckChange {kind:OP_ADD_CARD_TO_DECK,first:token(u.id).to_u16(),count:byte(g.players[s].left)})
+        insert_card(mut g,s,c.packed,0)
+        note(mut g,35,s,u.id,0,0,1)
+        announce(mut g,EV_CARD_RETURNED_TO_DECK,s,obj,u.id)
+    } else {
+        let k=g.players[s].cards
+        g.entities+=1
+        g.players[s].hand[k]=c.packed
+        g.players[s].shown[k]=1
+        g.players[s].created[k]=u.generated
+        let origin=if (a.transformed!=0) { 4+byte(bit_if((u.concealed!=0),1)) }
+            else if (u.concealed!=0) { 2 }
+            else if (a.reanimated!=0) { 1 }
+            else if (a.copied!=0) { 3 }
+            else { 0 }
+        g.players[s].held[k]=CardState {entity:g.entities.to_u32(),fusion:a.fusion,origin,source_token:u.source_token}
+        g.players[s].spells[k]=0
+        g.players[s].boosts[k]=0
+        g.players[s].cards+=1
+        if hand_listener(u.id) { g.players[s].hand_watch+=1 }
+        mark(mut g,36,s,u.id)
+        log_card(mut g.players[s].history,u.id,4,g.turn)
+        announce(mut g,EV_CARD_RETURNED_TO_HAND,s,obj,u.id)
+    }
+    if observing(g) {
+        ev.stamp=g.entities.to_u16()
+        deliver(mut g,ev)
+    }
+}
+
+priv fn hand_effect(mut g:Battle,f:Frame,op:Instruction,obj:u32,a:i64,b:i64) ->bool {
+    let s=owner_of(obj)
+    let j=hand_slot(g,obj)
+    let k=op.kind
+    let card=g.players[s].hand[j]
+    let info=definition(card>>32)
+    note_hand_effect(mut g,f,op,s,j,a,b)
+    if (g.trace.enabled!=0) { record_grant(mut g,f,k,obj,card>>32,natural(a)) }
+    let held=g.players[s].held[j]
+    if k==OP_DISCARD { discard_card(mut g,f,s,j) }
+    else if k==OP_CHANGE_COST {
+        if op.target==T_OWN_HAND && a>0 && (g.players[s].has_copies!=0) {
+            mark_copy_price_unknown(mut g.players[s],op.filter)
+        }
+        price_hand(mut g,s,j,op,a)
+    }
+    else if k==OP_SWAP_STATS && info.category==CARD_FOLLOWER {
+        let atk=((info.packed>>14)&127).to_i64()+held.atk.to_i64()
+        let life=((info.packed>>7)&127).to_i64()+held.hp.to_i64()
+        let da=std.num.max(life,1)-atk
+        let dh=std.num.max(atk,0)-life
+        g.players[s].held[j].atk+=da.to_i16()
+        g.players[s].held[j].hp+=dh.to_i16()
+        g.players[s].hand[j]=add_stats_to_card(card,da,dh)
+    } else if k==OP_BUFF_HAND_CARD {
+        if info.category==CARD_FOLLOWER {
+            g.players[s].hand[j]=add_stats_to_card(card,a,b)
+            alter_hand_stats(mut g.players[s].held[j],a,b,op.duration)
+            announce(mut g,EV_HAND_FOLLOWER_STATS_INCREASED,s,obj,card>>32)
+        }
+    } else if k==OP_ADD_UNION_BURST_GAUGE {
+        if info.burst!=0 {
+            g.players[s].held[j].gauge+=byte(natural(a))
+            signal(mut g,EV_UNION_BURST_GAUGE_CHANGED,s,obj,card>>32,natural(a))
+        }
+    }
+    else if k==OP_ADD_KEYWORD || k==OP_REMOVE_KEYWORD {
+        alter_hand_keyword(mut g.players[s].held[j],info,op)
+    } else if k==OP_GRANT_LAST_WORDS {
+        if held.last!=0 {
+            let link=append_grant(mut g.grants,held.extra_last,op.body,0)
+            g.players[s].held[j].extra_last=link
+        } else { g.players[s].held[j].last=op.body }
+    }
+    else if k==OP_GRANT_EFFECT_DESTROY_IMMUNITY { g.players[s].held[j].flags=held.flags|1 }
+    else if k==OP_REMOVE_LAST_WORDS {
+        g.players[s].held[j].flags=held.flags|2
+        g.players[s].held[j].last=0
+        g.players[s].held[j].extra_last=0
+    } else if k==OP_BANISH_HAND {
+        private_exit(mut g.players[s],j,0)
+        exile_private(mut g,s,card>>32,1)
+    } else if k==OP_SUMMON_FROM_HAND {
+        if g.players[s].count<5 && info.category==CARD_FOLLOWER && match_entry(op.filter,card) {
+            let created=g.players[s].created[j]
+            let concealed=private_origin(g.players[s],j)
+            exit_hand(mut g.players[s],j)
+            let subject=summon_entity(mut g,s,card,0,(created!=0),4,held.entity)
+            signal(mut g,EV_HAND_CARD_SUMMONED,s,subject,card>>32,1)
+            inherit_hand(mut g,subject,held)
+            set_origin(mut g,subject,held.origin,concealed)
+        }
+    } else if k==OP_TRANSFORM && op.card!=0 {
+        let pub_visible=true
+        if op.target==T_OWN_HAND || op.target==T_RANDOM_OWN_HAND {
+            if op.target==T_RANDOM_OWN_HAND {
+                pub_visible=for x in 0..g.players[s].cards {
+                    if (g.players[s].shown[x]!=0) && match_entry(op.filter,definition(g.players[s].hand[x]>>32).packed) { break true }
+                } else { false }
+            }
+            private_transform(mut g.players[s],j,op)
+        }
+        let visible=g.players[s].shown[j]
+        let width=anonymous_width(g.players[s],j)
+        replace_hand(mut g.players[s],j,BOOK[op.card.to_u64()].packed,false)
+        if (visible!=0) && (op.target==T_ALL_OWN_HAND || op.target==T_EVENT_SOURCE) { g.players[s].shown[j]=1 }
+        else if pub_visible && (op.target==T_OWN_HAND || op.target==T_RANDOM_OWN_HAND) {
+            g.players[s].held[j].copy_kind=3
+            g.players[s].held[j].known_copy=op.card
+            g.players[s].held[j].anonymous_width=width
+            g.players[s].has_copies=1
+        }
+        if op.mode!=0 { price_hand(mut g,s,j,op,a) }
+        announce(mut g,EV_HAND_CARD_TRANSFORMED,s,obj,g.players[s].hand[j]>>32)
+    } else { return false }
+    true
+}
+
+priv fn inherit_hand(mut g:Battle,obj:u32,h:CardState) {
+    let i=locate(g,obj)
+    if i>=5 { return }
+    let s=owner_of(obj)
+    g.players[s].perm[i].last=h.last
+    g.players[s].perm[i].extra_last=h.extra_last
+    g.players[s].perm[i].fusion=h.fusion
+    g.players[s].board[i].source_token=h.source_token
+    g.players[s].perm[i].immune=bit8((h.flags&1)!=0)
+    g.players[s].perm[i].no_last=bit8((h.flags&2)!=0)
+    if h.retired_keywords!=0 || h.restore_keywords!=0 || has_held_duration(h) {
+        let a=g.players[s].perm[i]
+        a.retired_keywords=h.retired_keywords
+        a.restore_keywords=h.restore_keywords
+        a.expires_now=h.expires_now
+        a.expires_later=h.expires_later
+        a.buff_now=h.buff_now
+        a.buff_later=h.buff_later
+        a.life_now=h.life_now
+        a.life_later=h.life_later
+        g.players[s].perm[i]=a
+        let removed=h.retired_keywords|h.restore_keywords
+        if removed!=0 {
+            let u=g.players[s].board[i]
+            u.kw=u.kw&(65535^removed.to_u64())
+            if (removed&3)!=0 { synchronize_mobility(mut u) }
+            g.players[s].board[i]=u
+        }
+    }
+    if h.ability!=0 {
+        for k in 0..9 {
+            let bit:u64=1<<k
+            if (h.ability.to_u64()&bit)!=0 { keyword(mut g.players[s].board[i],bit) }
+        }
+    }
+}
+
+priv fn exile_private(mut g:Battle,s:u64,id:u64,reason:u64) {
+    let n=g.players[s].history.banished
+    g.players[s].history.exile[n&15]=book_index(id).to_u16()
+    g.players[s].history.banished+=1
+    note(mut g,39,s,id,0,0,reason)
+    announce(mut g,EV_CARD_BANISHED,s,0,id)
+}
+
+priv fn change_pile(mut g:Battle,f:Frame,op:Instruction,s:u64,a:i64,b:i64) {
+    let k=op.kind
+    if k==OP_ADD_CARD_TO_DECK {
+        let card=BOOK[op.card.to_u64()].packed
+        public_deck_note(mut g.players[s].history,DeckChange {kind:k,first:op.card,count:byte(g.players[s].left)})
+        insert_card(mut g,s,card,0)
+        note(mut g,37,s,card>>32,0,0,1)
+        announce(mut g,EV_CARD_ADDED_TO_DECK,s,f.source,card>>32)
+        return
+    }
+    if k==OP_REDRAW_HAND {
+        g.players[s].history.tutor_count=0
+        let n=g.players[s].cards
+        for _ in 0..n {
+            let obj=hand_ref(g.players[s],s,0)
+            bounce(mut g,f,obj,true,true)
+        }
+        draw_many(mut g,s,n)
+        return
+    }
+    if k==OP_REPLACE_DECK {
+        public_deck_note(mut g.players[s].history,DeckChange {kind:k,first:op.first,count:op.size})
+        let n=op.size.to_u64()
+        let stack:[u64;128]=[0;128]
+        for j in 0..n { stack[j]=BOOK[VALUES[op.first.to_u64()+j].to_u64()].packed }
+        if (g.seeded!=0) { g.random.shuffle(mut stack[0..n]) } else { g.chance=1 }
+        for j in 0..n {
+            deck_set(mut g,s,j,stack[j])
+            g.players[s].boosts_deck[j]=0
+            g.players[s].deck_prices[j]=DeckPrice {}
+        }
+        g.players[s].left=n
+        build_bag(mut g,s)
+        note(mut g,38,s,0,0,n,0)
+        announce(mut g,EV_DECK_REPLACED,s,f.source,f.id.to_u64())
+        return
+    }
+    let seen:[u64;64]=[0;64]
+    let kept:u64=0
+    let removed:u64=0
+    let affected:u64=0
+    let n=g.players[s].left
+    let needed=if op.cost_expr!=0 { natural(evaluate_node(g,f,op.cost_expr,0)) } else { 0 }
+    for j in 0..n {
+        let card=deck_at(g,s,j)
+        let boost=g.players[s].boosts_deck[j]
+        let d=g.players[s].deck_prices[j]
+        let identity=if k==OP_CHANGE_DECK_COST || k==OP_BUFF_DECK_CARDS { definition(card>>32).packed } else { card }
+        let candidate=match_entry(op.filter,identity) && (op.cost_expr==0 || (identity&127)==needed)
+        if k==OP_BANISH_DECK_DUPLICATES {
+            let name=definition(card>>32).name.to_u64()
+            let bit:u64=1<<(name&63)
+            candidate=(seen[name>>6]&bit)!=0
+            seen[name>>6]=seen[name>>6]|bit
+        }
+        if candidate {
+            affected+=1
+            if k==OP_BANISH_DECK_DUPLICATES || k==OP_BANISH_DECK_FILTERED {
+                exile_private(mut g,s,card>>32,2)
+                removed+=1
+                continue
+            }
+            if k==OP_CHANGE_DECK_COST {
+                let info=definition(card>>32)
+                let adjustment=if (info.traits&PASS_SPELLBOOST_COST_REDUCTION)!=0 { boost.to_i64() } else { 0 }
+                let price=apply_price((card&127).to_i64()-d.below_zero.to_i64()+adjustment,a,op.mode)-adjustment
+                if d.reset_at!=0 {
+                    let base=(info.packed&127).to_i64()
+                    d.baseline=(apply_price(base+d.baseline.to_i64(),a,op.mode)-base).to_i16()
+                }
+                d.below_zero=byte(natural(-price))
+                d.modified=d.modified|4
+                card=card-(card&127)+std.num.min(127,natural(price))
+            } else if k==OP_BUFF_DECK_CARDS {
+                d.modified=d.modified|4
+                card=add_stats_to_card(card,a,b)
+            } else if k==OP_TRANSFORM_DECK_CARDS && op.card!=0 {
+                card=BOOK[op.card.to_u64()].packed
+                boost=0
+                d=DeckPrice {}
+            }
+        }
+        if kept!=j || candidate {
+            deck_set(mut g,s,kept,card)
+            g.players[s].boosts_deck[kept]=boost
+            g.players[s].deck_prices[kept]=d
+        }
+        kept+=1
+    }
+    let price=if op.cost_expr==0 { 255 } else { byte(std.num.min(needed,254)) }
+    public_deck_note(mut g.players[s].history,DeckChange {kind:k,mode:op.mode,filter:op.filter,first:op.card,
+        price,amount:a.to_i8(),extra:b.to_i8(),count:byte(removed)})
+    if k==OP_CHANGE_DECK_COST { signal(mut g,EV_DECK_CARD_COST_CHANGED,s,f.source,f.id.to_u64(),affected) }
+    if k==OP_TRANSFORM_DECK_CARDS { signal(mut g,EV_DECK_CARD_TRANSFORMED,s,f.source,f.id.to_u64(),affected) }
+    if k==OP_BUFF_DECK_CARDS { signal(mut g,EV_DECK_FOLLOWERS_BUFFED,s,f.source,f.id.to_u64(),affected) }
+    if k==OP_BANISH_DECK_DUPLICATES { signal(mut g,EV_DECK_DUPLICATES_BANISHED,s,f.source,f.id.to_u64(),removed) }
+    g.players[s].left=kept
+    if kept!=n || k==OP_TRANSFORM_DECK_CARDS { build_bag(mut g,s) }
+    if k==OP_BANISH_DECK_FILTERED && op.body!=0 {
+        let child=f
+        child.counter=removed.to_u16()
+        delegate(mut g,child,op.body)
+    }
+}
+
