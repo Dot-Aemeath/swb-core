@@ -185,7 +185,7 @@ pub(crate) fn encode_sorted_deck_bag_v4(deck: &DrawPile, out: &mut [u8]) -> Rule
         }
     }
     let off = V4_VOCAB_CARD_OFFSET as u16;
-    for (dst, &index) in out.chunks_exact_mut(2).take(V4_DECK_SLOTS).zip(sorted.iter()) {
+    for (dst, &index) in out.as_chunks_mut::<2>().0.iter_mut().take(V4_DECK_SLOTS).zip(sorted.iter()) {
         dst.copy_from_slice(&(index + off).to_le_bytes());
     }
     Ok(())

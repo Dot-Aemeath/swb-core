@@ -206,7 +206,7 @@ fn encode_hand_slot(c: &HandCard, out: &mut [u8], b: usize, turns_started: i64) 
 #[inline]
 fn encode_sorted_deck_bag(deck: &DrawPile, out: &mut [u8]) {
     let sorted = deck.sorted_indices();
-    for (dst, &index) in out.chunks_exact_mut(2).take(V3_DECK_SLOTS).zip(sorted.iter()) {
+    for (dst, &index) in out.as_chunks_mut::<2>().0.iter_mut().take(V3_DECK_SLOTS).zip(sorted.iter()) {
         dst.copy_from_slice(&index.saturating_add(1).to_le_bytes());
     }
 }
