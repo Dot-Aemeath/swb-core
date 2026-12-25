@@ -71,7 +71,7 @@ pub fn hand_filter_matches_hand(f: &HandFilter, card: &HandCard) -> bool {
 }
 
 fn tribe_matches(card: Card, unit: Option<&Unit>, id: Option<i64>, name: Option<&Str>) -> bool {
-    id.is_none_or(|t| unit.map_or_else(|| t == card.tribe_id, |u| u.has_tribe_id(t)))
+    id.is_none_or(|t| unit.map_or(t == card.tribe_id, |u| u.has_tribe_id(t)))
         && name.is_none_or(|t| unit.map_or_else(|| **t == *card.tribe_name, |u| u.has_tribe_name(t)))
 }
 
