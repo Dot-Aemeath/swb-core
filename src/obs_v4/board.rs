@@ -2,6 +2,7 @@
 use super::*;
 impl View<'_> {
     pub(super) fn board(&self, out: &mut [u8]) -> RuleResult {
+        let out: &mut [u8; OBS_V4_SIZE] = (&mut out[..OBS_V4_SIZE]).try_into().unwrap();
         let Self { st, me, op, perspective, unknown, .. } = *self;
         // --------------------------------------------------------- 5. board (10 x 16 B)
         for (side, p) in [me, op].iter().enumerate() {
@@ -13,7 +14,7 @@ impl View<'_> {
                     BoardCard::Unit(u) => {
                         out[b + 2] = c8(u.attack);
                         out[V4_ATTACK_DEFICIT_OFF + slot] = c8(u.attack_deficit());
-                        out[V4_ATTACK_BANS_OFF + slot] = crate::obs::attack_bans(u, st.active_player());
+                        out[V4_ATTACK_BANS_OFF + slot] = crate::obs::attack_bans(u, st.active_player(), p.max_mana);
                         out[V4_USED_OPTIONS_OFF + slot] = crate::obs::used_options(&u.random_choice_history);
                         out[V4_FUSION_PROGRESS_OFF + V4_HAND_SLOTS + slot] =
                             crate::obs::fusion::progress(st, perspective, u.definition.card_id, &u.fused_material_ids);
@@ -28,7 +29,7 @@ impl View<'_> {
                             | (((u.barrier_charges > 0) as u8) << 4)
                             | ((u.ambush_active as u8) << 5)
                             | ((u.summoned_this_turn as u8) << 6)
-                            | ((u.can_attack_leader() as u8) << 7);
+                            | ((u.can_attack_leader_with_mana(p.max_mana) as u8) << 7);
                         let mut no_target = false;
                         let mut force_target = false;
                         for m in &u.targeting_restrictions {
@@ -37,8 +38,10 @@ impl View<'_> {
                                 TargetingRestriction::ForcesEnemyAbilityTarget => force_target = true,
                             }
                         }
-                        let cannot_attack =
-                            u.attack_restrictions.iter().any(|m| m.restriction == AttackRestriction::CannotAttack);
+                        let cannot_attack = u.attack_restrictions.iter().any(|m| {
+                            m.restriction == AttackRestriction::CannotAttack
+                                || (m.restriction == AttackRestriction::CannotAttackUnlessOverflow && p.max_mana < 7)
+                        });
                         let turn_end_leave = u.turn_end_destroy_timings != 0 || u.turn_end_banish_timings != 0;
                         out[b + 8] = (u.printed_abilities_removed as u8)
                             | (((!u.granted_last_words.is_empty()) as u8) << 1)
@@ -84,12 +87,14 @@ impl View<'_> {
                     }
                 }
                 out[b + 15] = unknown.board_unknown[slot];
-                out[V4_BOARD_PROGRESS_OFF + slot] = crate::obs::listener_progress(
-                    st,
-                    ent.entity_id(),
-                    ent.definition().card_id,
-                    crate::types::ListenerZone::Board,
-                );
+                if ent.definition().flags.has_board_listener_progress {
+                    out[V4_BOARD_PROGRESS_OFF + slot] = crate::obs::listener_progress(
+                        st,
+                        ent.entity_id(),
+                        ent.definition().card_id,
+                        crate::types::ListenerZone::Board,
+                    );
+                }
             }
         }
 

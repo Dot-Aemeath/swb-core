@@ -171,6 +171,8 @@ impl Engine {
         p.follower_leader_attacks_this_turn = 0;
         p.mana = p.mana.min(p.max_mana);
         p.extra_pp_active_turn = None;
+        self.state.players[0].leader_damaged_this_turn = false;
+        self.state.players[1].leader_damaged_this_turn = false;
         self.state.advance_turn(pi)?;
         Ok(())
     }

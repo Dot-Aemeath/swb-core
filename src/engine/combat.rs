@@ -510,6 +510,9 @@ impl Engine {
         }
         let actual = modified.min(health_before);
         self.pm(pi).health -= actual;
+        if actual > 0 {
+            self.pm(pi).leader_damaged_this_turn = true;
+        }
         let mut ev = GameEvent::new(EventType::DamageApplied, controller);
         ev.amount = actual;
         ev.metadata = dict! {
@@ -521,6 +524,17 @@ impl Engine {
             "barrier_consumed" => barrier_consumed,
         };
         source.emit(self, ev);
+        if actual > 0
+            && (rb().has_listener_event(EventType::LeaderDamaged)
+                || self.state.players.iter().any(|p| {
+                    p.emblems.iter().any(|e| e.definition.triggers.iter().any(|t| &*t.trigger == "leader_damaged"))
+                }))
+        {
+            let mut ldev = GameEvent::new(EventType::LeaderDamaged, pi);
+            ldev.source_id = Some(leader_target_id(pi));
+            ldev.amount = actual;
+            self.emit(ldev);
+        }
         if let Some(drain) = self.combat_drain(dt, source.entity_id, modified)? {
             self.resolve_drain(drain);
         }

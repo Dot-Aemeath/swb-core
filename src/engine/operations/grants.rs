@@ -190,4 +190,49 @@ impl Engine {
         self.emit(ev);
         Ok(())
     }
+
+    pub(super) fn execute_grant_attack_ability(&mut self, effect: &OpRef, fid: u64, target_id: Option<i64>) -> RuleResult {
+        if effect.granted_operations.is_empty() {
+            return Err(EngineError::invariant("GRANT_ATTACK_ABILITY requires operations"));
+        }
+        let tid = self.find_board_entity(target_id)?.entity_id();
+        let u = match self.find_board_entity_mut(tid)? {
+            BoardCard::Unit(u) => u,
+            _ => return Err(EngineError::invariant("grant_attack_ability target must be a follower")),
+        };
+        u.granted_attack_abilities.push(effect.granted_operations.clone());
+        let cid = u.definition.card_id;
+        self.ability_granted(fid, tid, cid, "attack", "board")?;
+        Ok(())
+    }
+
+    pub(super) fn execute_grant_ignores_ward(&mut self, fid: u64, target_id: Option<i64>) -> RuleResult {
+        let tid = self.find_board_entity(target_id)?.entity_id();
+        let u = match self.find_board_entity_mut(tid)? {
+            BoardCard::Unit(u) => u,
+            _ => return Err(EngineError::invariant("grant_ignores_ward target must be a follower")),
+        };
+        u.ignores_ward = true;
+        let cid = u.definition.card_id;
+        self.ability_granted(fid, tid, cid, "ignores_ward", "board")?;
+        Ok(())
+    }
+
+    pub(super) fn execute_add_tribe(&mut self, effect: &OpRef, fid: u64, target_id: Option<i64>) -> RuleResult {
+        let tid = self.find_board_entity(target_id)?.entity_id();
+        let tribe_id = if effect.amount_expr.is_some() {
+            let f = self.fr(fid)?;
+            evaluate_expression(effect.amount_expr.as_ref(), Some(&self.bctx(f, target_id)))
+        } else {
+            effect.amount
+        };
+        let u = match self.find_board_entity_mut(tid)? {
+            BoardCard::Unit(u) => u,
+            _ => return Err(EngineError::invariant("add_tribe target must be a follower")),
+        };
+        if (1..32).contains(&tribe_id) {
+            u.extra_tribes |= 1u32 << (tribe_id as u32);
+        }
+        Ok(())
+    }
 }

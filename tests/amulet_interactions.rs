@@ -133,7 +133,7 @@ fn interrogation_advances_even_if_the_first_random_hit_has_no_target() {
     load_bundle(concat!(env!("CARGO_MANIFEST_DIR"), "/data/bundle.json")).unwrap();
     let card = |id| bundle().card(id).unwrap();
     let deck = vec![card(10001110); 40];
-    // Replay 831a4204, steps 55/66/68. Keep the healing visible here
+    // Reduced from a recorded match. Keep the healing visible here
     // and use one repeatable activation across three turns.
     for pi in [0, 1] {
         for with_target in [false, true] {

@@ -59,15 +59,18 @@ impl Engine {
         if let Some(b) = frame.emblem_expiration_batch_id {
             self.complete_emblem_expiration(b, frame.expiring_emblem_owner, frame.expiring_emblem_entity_id)?;
         }
-        if !frame.deferred_events.is_empty() || ran_deferred_merge {
-            if !frame.deferred_events.is_empty() {
+        // Merging stacks kills nothing. It must not bring waiting Last Words
+        // forward, ahead of the event which is still open.
+        let played = !frame.deferred_events.is_empty();
+        if played || ran_deferred_merge {
+            if played {
                 let at = deferred_at.min(self.state.event_queue.len());
                 for (k, ev) in frame.deferred_events.into_iter().enumerate() {
                     self.state.event_queue.insert(at + k, ev);
                 }
             }
             self.resolve_event_queue()?;
-            if self.state.pending_choice().is_none() {
+            if played && self.state.pending_choice().is_none() {
                 self.stabilize()?;
             }
         }

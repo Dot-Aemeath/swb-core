@@ -49,35 +49,58 @@ impl Engine {
         owner: i64,
     ) -> RuleResult {
         let Some(unit) = self.live_board(source).and_then(BoardCard::as_unit) else { return Ok(()) };
-        if unit.printed_abilities_removed {
+        let (card, entity, silenced) = (unit.definition, unit.entity_id, unit.printed_abilities_removed);
+        let granted_attacks: Vec<Ops> = if event == AbilityEvent::BeforeAttack && !unit.granted_attack_abilities.is_empty()
+        {
+            unit.granted_attack_abilities.clone()
+        } else {
+            vec![]
+        };
+        if silenced && granted_attacks.is_empty() {
             return Ok(());
         }
-        let (card, entity) = (unit.definition, unit.entity_id);
-        let triggers = match event {
-            AbilityEvent::BeforeAttack => [Some(Trigger::Attack), None, None],
-            AbilityEvent::BeforeCombat => [Some(Trigger::Clash), None, None],
-            AbilityEvent::FollowerEvolved | AbilityEvent::FollowerSuperEvolved => {
-                let sup = event == AbilityEvent::FollowerSuperEvolved;
-                let use_keyword = ev.metadata.get("trigger_abilities") != Some(&Val::Bool(false));
-                [
-                    Self::event_counts_as_evolution(ev).then_some(Trigger::SelfEvolved),
-                    sup.then_some(Trigger::SelfSuperEvolved),
-                    use_keyword.then_some(if sup { Trigger::SuperEvolve } else { Trigger::Evolve }),
-                ]
+        let triggers = if silenced {
+            [None, None, None]
+        } else {
+            match event {
+                AbilityEvent::BeforeAttack => [Some(Trigger::Attack), None, None],
+                AbilityEvent::BeforeCombat => [Some(Trigger::Clash), None, None],
+                AbilityEvent::FollowerEvolved | AbilityEvent::FollowerSuperEvolved => {
+                    let sup = event == AbilityEvent::FollowerSuperEvolved;
+                    let use_keyword = ev.metadata.get("trigger_abilities") != Some(&Val::Bool(false));
+                    [
+                        Self::event_counts_as_evolution(ev).then_some(Trigger::SelfEvolved),
+                        sup.then_some(Trigger::SelfSuperEvolved),
+                        use_keyword.then_some(if sup { Trigger::SuperEvolve } else { Trigger::Evolve }),
+                    ]
+                }
+                _ => return Ok(()),
             }
-            _ => return Ok(()),
         };
         let depth = self.state.effect_stack.len();
+        let at = if matches!(event, AbilityEvent::BeforeAttack | AbilityEvent::BeforeCombat) {
+            self.live_board(target).and_then(BoardCard::as_unit).map(|u| u.entity_id)
+        } else {
+            None
+        };
+        for ops in granted_attacks.into_iter().rev() {
+            if ops.is_empty() {
+                continue;
+            }
+            self.queue_effects(
+                card,
+                Some(entity),
+                ops,
+                owner,
+                Trigger::Attack.as_str(),
+                StartOpts { attack_target_entity_id: at, ..Default::default() },
+            )?;
+        }
         for trigger in triggers.into_iter().rev().flatten() {
             let ops = card.operations(trigger);
             if ops.is_empty() {
                 continue;
             }
-            let at = if matches!(trigger, Trigger::Attack | Trigger::Clash) {
-                self.live_board(target).and_then(BoardCard::as_unit).map(|u| u.entity_id)
-            } else {
-                None
-            };
             self.queue_effects(
                 card,
                 Some(entity),

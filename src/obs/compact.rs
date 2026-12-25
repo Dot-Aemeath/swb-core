@@ -1,18 +1,6 @@
 //! The 896-byte prefix is common to the compact public observations.
 //! Write the later bit-packed progress values only after base flags.
 use super::*;
-fn gy_cause(c: &str) -> u8 {
-    match c {
-        "spell_resolved" => 1,
-        "combat" => 2,
-        "zero_health" => 3,
-        "effect_destroy" => 4,
-        "countdown_expired" | "earth_sigil_depleted" => 5,
-        "discard" => 6,
-        "overdraw" | "hand_full" => 7,
-        _ => 0,
-    }
-}
 
 pub fn encode(e: &Engine, perspective: i64, out: &mut [u8]) -> Result<(), EngineError> {
     encode_with_page(e, perspective, 0, out)
@@ -42,8 +30,8 @@ impl<'a> View<'a> {
     }
 
     fn base(&self, graveyard_page: usize, out: &mut [u8]) {
-        debug_assert!(out.len() >= OBS_SIZE);
-        out[..OBS_SIZE].fill(0);
+        let out: &mut [u8; OBS_SIZE] = (&mut out[..OBS_SIZE]).try_into().unwrap();
+        out.fill(0);
 
         self.resources(out);
         self.cards(out);
@@ -52,7 +40,7 @@ impl<'a> View<'a> {
         self.history(out);
         self.progress(out);
     }
-    fn resources(&self, out: &mut [u8]) {
+    fn resources(&self, out: &mut [u8; OBS_SIZE]) {
         let Self { st, me, op, perspective, summary, .. } = *self;
         let g = &mut out[..32];
         g[0] = c8(st.turn());
@@ -100,7 +88,7 @@ impl<'a> View<'a> {
         g[31] = c8(me.follower_attacks_this_turn);
         out[EXTRA_PP_OFF] = extra_pp_flags(me, op, st.turn());
     }
-    fn cards(&self, out: &mut [u8]) {
+    fn cards(&self, out: &mut [u8; OBS_SIZE]) {
         let Self { st, me, op, perspective, .. } = *self;
         let fusion = fusion::hand(st, perspective);
         for (i, c) in me.hand.iter().take(9).enumerate() {
@@ -123,7 +111,7 @@ impl<'a> View<'a> {
                         out[b + 4] = c8(u.max_health);
                         let rt = u.effective_rt();
                         put_u16(out, b + 5, rt as u32);
-                        out[b + 6] |= attack_bans(u, st.active_player()) << 1;
+                        out[b + 6] |= attack_bans(u, st.active_player(), p.max_mana) << 1;
                         let mark = if u.random_choice_history.is_empty() {
                             fusion::progress(st, perspective, u.definition.card_id, &u.fused_material_ids)
                         } else {
@@ -137,7 +125,7 @@ impl<'a> View<'a> {
                             | (((u.barrier_charges > 0) as u8) << 4)
                             | ((u.ambush_active as u8) << 5)
                             | ((u.summoned_this_turn as u8) << 6)
-                            | ((u.can_attack_leader() as u8) << 7);
+                            | ((u.can_attack_leader_with_mana(p.max_mana) as u8) << 7);
                         out[b + 8] = c8(u.attacks_remaining);
                         out[b + 11] = c8(u.barrier_charges.saturating_sub(1));
                         out[b + 9] = (u.printed_abilities_removed as u8)
@@ -151,14 +139,16 @@ impl<'a> View<'a> {
                         out[b + 11] = c8(a.earth_sigil_count);
                     }
                 }
-                out[b + 9] |=
-                    listener_progress(st, ent.entity_id(), ent.definition().card_id, crate::types::ListenerZone::Board)
-                        << 6;
+                if ent.definition().flags.has_board_listener_progress {
+                    out[b + 9] |=
+                        listener_progress(st, ent.entity_id(), ent.definition().card_id, crate::types::ListenerZone::Board)
+                            << 6;
+                }
             }
         }
     }
 
-    fn choices(&self, page: usize, out: &mut [u8]) {
+    fn choices(&self, page: usize, out: &mut [u8; OBS_SIZE]) {
         let st = self.st;
         if let Some(r) = self.summary.request {
             for (i, button) in choice::buttons(st, r, page).enumerate() {
@@ -177,7 +167,7 @@ impl<'a> View<'a> {
         }
     }
 
-    fn leaders(&self, out: &mut [u8]) {
+    fn leaders(&self, out: &mut [u8; OBS_SIZE]) {
         let Self { me, op, .. } = *self;
         let l = &mut out[LEADER_OFF..LEADER_OFF + 8];
         for (side, p) in [me, op].into_iter().enumerate() {
@@ -194,7 +184,7 @@ impl<'a> View<'a> {
         l[6] = c8(me.leader_barrier_charges);
         l[7] = c8(op.leader_barrier_charges);
     }
-    fn history(&self, out: &mut [u8]) {
+    fn history(&self, out: &mut [u8; OBS_SIZE]) {
         let Self { e, st, me, op, perspective, .. } = *self;
         let pi = perspective as u8;
         out[V1_OFF] = OBS_VERSION;
@@ -202,7 +192,8 @@ impl<'a> View<'a> {
         out[V1_OFF + 2] = c8(op.graveyard.len() as i64);
         let mut log_totals = [0i64; 2];
         let mut log_written = [0usize; 2];
-        for x in e.public_log.iter().rev() {
+        let mut iter = e.public_log.iter().rev();
+        for x in iter.by_ref() {
             let side = usize::from(x.owner != pi);
             log_totals[side] += 1;
             let i = log_written[side];
@@ -211,8 +202,14 @@ impl<'a> View<'a> {
                 put_u16(out, b, x.card as u32);
                 out[b + 2] = x.kind;
                 out[b + 3] = x.turn;
-                log_written[side] += 1;
+                log_written[side] = i + 1;
+                if log_written[0] >= LOG_SLOTS && log_written[1] >= LOG_SLOTS {
+                    break;
+                }
             }
+        }
+        for x in iter {
+            log_totals[usize::from(x.owner != pi)] += 1;
         }
         for (side, progress) in entries::both(st, perspective).iter().enumerate() {
             // Preserve every event ID, kind and turn, including the oldest
@@ -235,12 +232,12 @@ impl<'a> View<'a> {
             for (i, g) in p.graveyard.iter().rev().take(GY_SLOTS).enumerate() {
                 let b = GY_OFF + (side * GY_SLOTS + i) * GY_W;
                 if side == 1 && !g.identity_public() {
-                    out[b + 2] = gy_cause(g.entry_cause);
+                    out[b + 2] = g.cause_v3;
                     continue;
                 }
                 let d = g.definition;
                 put_u16(out, b, d.index + 1);
-                out[b + 2] = gy_cause(g.entry_cause)
+                out[b + 2] = g.cause_v3
                     | (((g.token && (side == 0 || d.is_token())) as u8) << 3)
                     | ((g.origin.derived_for(d, g.source_origin, g.derived, side == 0) as u8) << 4)
                     | ((d.is_follower as u8) << 5)
@@ -249,7 +246,7 @@ impl<'a> View<'a> {
             }
         }
     }
-    fn progress(&self, out: &mut [u8]) {
+    fn progress(&self, out: &mut [u8; OBS_SIZE]) {
         let Self { st, me, op, .. } = *self;
         let g = &mut out[V2_OFF..V2_OFF + 16];
         for (k, p) in [me, op].iter().enumerate() {

@@ -867,6 +867,46 @@ fn branching_selections_agree_with_a_fresh_step_and_leave_the_parent_intact() {
 }
 
 #[test]
+fn every_action_can_be_the_consuming_beam_branch() {
+    use swb_core::fingerprint::replay_fingerprint;
+    use swb_core::search::eval::Heuristic;
+    use swb_core::search::plan::{legal, plan, PlanCfg, Stats};
+
+    let ev = Heuristic { w: Default::default() };
+    for seat in [0, 1] {
+        let mut middle = graveyard_prompt(seat);
+        middle.step(GRAVEYARD_NEXT_PAGE).unwrap();
+        for mut root in [game(seat), mode_choice(seat, 10353310), graveyard_prompt(seat), middle] {
+            // Force every child to become a leaf, including a page turn.
+            root.max_agent_steps = Some(root.agent_steps + 1);
+            let actions = legal(&mut root);
+            let before = replay_fingerprint(&root);
+            for count in 0..=actions.len() {
+                let keep = &actions[..count];
+                let cfg = PlanCfg {
+                    root_only: Some(std::sync::Arc::new(keep.iter().copied().collect())),
+                    max_depth: 1,
+                    ..Default::default()
+                };
+                let mut stats = Stats::default();
+                let leaves = plan(&root, seat, &ev, &cfg, &mut stats);
+                assert_eq!((stats.errors, stats.expanded, leaves.len()), (0, count as u64, count));
+                for (leaf, &a) in leaves.iter().zip(keep) {
+                    let (expected, _) = root.fork_step(a as usize).unwrap();
+                    assert_eq!((leaf.first, leaf.seq.as_slice()), (a, &[a][..]));
+                    assert_eq!(replay_fingerprint(&leaf.env), replay_fingerprint(&expected));
+                    assert_eq!(state_key(&leaf.env), state_key(&expected));
+                    for viewer in [0, 1] {
+                        assert_eq!(public_key(&leaf.env, viewer), public_key(&expected, viewer));
+                    }
+                }
+                assert_eq!(before, replay_fingerprint(&root));
+            }
+        }
+    }
+}
+
+#[test]
 fn stale_effect_answers_do_not_consume_the_real_request() {
     use swb_core::engine::EngineError;
     for mut env in [mode_choice(0, 10353310), graveyard_prompt(1)] {

@@ -65,11 +65,11 @@ pub(super) fn card_token_v4_from_index_rule(card_id: i64, index: u32) -> RuleRes
             "card {card_id} token {tok} exceeds obs_v4 vocab limit {V4_VOCAB_MAX_TOKEN} (max rows {V4_VOCAB_MAX_ROWS})",
         ))
     }
-    let tok = index.checked_add(V4_VOCAB_CARD_OFFSET).ok_or_else(|| overflow_err(card_id, index))?;
-    if tok as usize >= V4_VOCAB_MAX_ROWS {
-        return Err(limit_err(card_id, tok));
+    if index < (V4_VOCAB_MAX_ROWS as u32 - V4_VOCAB_CARD_OFFSET) {
+        return Ok((index + V4_VOCAB_CARD_OFFSET) as u16);
     }
-    Ok(tok as u16)
+    let tok = index.checked_add(V4_VOCAB_CARD_OFFSET).ok_or_else(|| overflow_err(card_id, index))?;
+    Err(limit_err(card_id, tok))
 }
 
 #[inline]
@@ -110,23 +110,25 @@ fn cached_source_token_v4_rule(card_id: i64, index: Option<u32>) -> RuleResult<u
 }
 
 /// Complete 4-bit graveyard entry cause (`0..=15`).
+#[inline]
 pub fn encode_gy_cause_v4(c: &str) -> u8 {
-    match c {
-        "spell_resolved" => 1,
-        "combat" => 2,
-        "zero_health" => 3,
-        "effect_destroy" => 4,
-        "countdown_expired" => 5,
-        "earth_sigil_depleted" => 6,
-        "discard" => 7,
-        "overdraw" => 8,
-        "hand_full" => 9,
-        "clue_depleted" => 10,
+    match c.as_bytes().first().copied().unwrap_or(0) {
+        b's' if c == "spell_resolved" => 1,
+        b'c' if c == "combat" => 2,
+        b'c' if c == "countdown_expired" => 5,
+        b'c' if c == "clue_depleted" => 10,
+        b'z' if c == "zero_health" => 3,
+        b'e' if c == "effect_destroy" => 4,
+        b'e' if c == "earth_sigil_depleted" => 6,
+        b'd' if c == "discard" => 7,
+        b'o' if c == "overdraw" => 8,
+        b'h' if c == "hand_full" => 9,
         _ => 0,
     }
 }
 
 /// Complete 4-bit `DeathCause` encoding (`0..=15`).
+#[inline]
 pub fn encode_death_cause(c: DeathCause) -> u8 {
     match c {
         DeathCause::Combat => 1,
@@ -142,17 +144,21 @@ pub fn encode_death_cause(c: DeathCause) -> u8 {
 }
 
 /// Complete 4-bit `FollowerEntryRecord.entry_cause` encoding (`0..=15`).
+#[inline]
 pub fn encode_entry_cause(c: &str) -> u8 {
-    match c {
-        "play" => 1,
-        "effect_summon" => 2,
-        "deck_summon" => 3,
-        "summon_from_hand" | "hand_copy_summon" | "hand_summon" => 4,
-        "summon_from_graveyard" | "graveyard_summon" => 5,
-        "copy_summon" | "exact_copy_summon" => 6,
-        "reanimate" => 7,
-        "invocation" => 8,
-        "transform" => 9,
+    match c.as_bytes().first().copied().unwrap_or(0) {
+        b'p' if c == "play" => 1,
+        b'e' if c == "effect_summon" => 2,
+        b'e' if c == "exact_copy_summon" => 6,
+        b'd' if c == "deck_summon" => 3,
+        b's' if c == "summon_from_hand" => 4,
+        b's' if c == "summon_from_graveyard" => 5,
+        b'h' if c == "hand_copy_summon" || c == "hand_summon" => 4,
+        b'g' if c == "graveyard_summon" => 5,
+        b'c' if c == "copy_summon" => 6,
+        b'r' if c == "reanimate" => 7,
+        b'i' if c == "invocation" => 8,
+        b't' if c == "transform" => 9,
         _ => 0,
     }
 }
@@ -169,6 +175,7 @@ fn encode_choice_kind(k: ChoiceKind) -> u8 {
     }
 }
 
+#[inline]
 pub(crate) fn encode_sorted_deck_bag_v4(deck: &DrawPile, out: &mut [u8]) -> RuleResult {
     let sorted = deck.sorted_indices();
     // Validate the full multiset, including entries beyond the 40 slots.
@@ -177,8 +184,9 @@ pub(crate) fn encode_sorted_deck_bag_v4(deck: &DrawPile, out: &mut [u8]) -> Rule
             card_token_v4_rule(item.card)?;
         }
     }
-    for (i, &index) in sorted.iter().take(V4_DECK_SLOTS).enumerate() {
-        put_u16(out, i * 2, u32::from(index) + V4_VOCAB_CARD_OFFSET);
+    let off = V4_VOCAB_CARD_OFFSET as u16;
+    for (dst, &index) in out.chunks_exact_mut(2).take(V4_DECK_SLOTS).zip(sorted.iter()) {
+        dst.copy_from_slice(&(index + off).to_le_bytes());
     }
     Ok(())
 }
@@ -252,7 +260,8 @@ fn encode_v4_core(
 ) -> RuleResult {
     crate::obs::validate_output(perspective, out.len(), OBS_V4_SIZE, "obs_v4").map_err(Box::new)?;
     Env::validate_action_space(e)?;
-    out[..OBS_V4_SIZE].fill(0);
+    let out = &mut out[..OBS_V4_SIZE];
+    out.fill(0);
 
     let st = &e.state;
     let me = &st.players[perspective as usize];

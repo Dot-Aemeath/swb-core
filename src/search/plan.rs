@@ -16,6 +16,7 @@ mod beam;
 mod lethal;
 mod scoring;
 use crate::env::*;
+pub(super) use beam::reply_scores;
 pub use beam::{plan_many, try_plan_many};
 pub use lethal::{find_lethal, lethal_bound};
 pub(super) use lethal::{lethal_support, paid_evolution};

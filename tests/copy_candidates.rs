@@ -711,7 +711,8 @@ fn every_public_hand_listener_can_be_reconstructed_from_a_forced_copy() {
                 };
                 // Only exercise the listener stage. A bare summon or play
                 // signal cannot create a valid battlefield history.
-                event.copy_slots.push((0, x.core.p(0).hand[0].entity_id));
+                let held = &x.core.p(0).hand[0];
+                event.copy_slots.push((0, held.entity_id, held.form));
                 x.core.dispatch_card_listeners(&event).unwrap();
                 x.core.resolve_event_queue().unwrap();
                 x.core.stabilize().unwrap();

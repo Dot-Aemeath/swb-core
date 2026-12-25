@@ -22,19 +22,27 @@ impl Entries {
     }
 }
 
+#[inline]
 pub(crate) fn both(st: &GameState, perspective: i64) -> [Entries; 2] {
+    if st.entry_cached_len == st.follower_entries.len() {
+        let me = usize::from(perspective != 0);
+        let op = 1 - me;
+        return [
+            Entries { artifacts: st.entry_artifacts[me], subjects: st.entry_subjects[me], drache: st.entry_drache[me] },
+            Entries { artifacts: st.entry_artifacts[op], subjects: st.entry_subjects[op], drache: st.entry_drache[op] },
+        ];
+    }
     let mut out = [Entries::default(), Entries::default()];
     for entry in st.follower_entries.iter() {
+        let tag = entry.definition.flags.entry_tag;
+        if tag == 0 {
+            continue;
+        }
         let side = &mut out[usize::from(entry.owner != perspective)];
-        match entry.definition.card_id {
-            // Five *previous* Test Subjects suffice to buff every later one.
-            10931110 => side.subjects = (side.subjects + 1).min(5),
-            10844110 => side.drache = side.drache.saturating_add(1),
-            id if entry.definition.tribe_id == 14 => {
-                if let Some(bit) = ARTIFACTS.iter().position(|&c| c == id) {
-                    side.artifacts |= 1 << bit;
-                }
-            }
+        match tag {
+            1..=11 if entry.definition.tribe_id == 14 => side.artifacts |= 1 << (tag - 1),
+            12 => side.subjects = (side.subjects + 1).min(5),
+            13 => side.drache = side.drache.saturating_add(1),
             _ => {}
         }
     }

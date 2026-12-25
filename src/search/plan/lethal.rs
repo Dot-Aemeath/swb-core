@@ -2,6 +2,28 @@
 use super::*;
 use crate::kw::Rt;
 use crate::state::BoardCard;
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct U64IdentityHasher(u64);
+
+impl Hasher for U64IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ b as u64;
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+type SeenSet = HashSet<u64, BuildHasherDefault<U64IdentityHasher>>;
 
 /// Move ordering for the lethal search: face attacks, evolutions, plays,
 /// then follower attacks (ward clearing) and finally turn-end resolution.
@@ -38,8 +60,7 @@ fn lethal_priority(env: &Env, me: i64, a: u16) -> u8 {
 /// card during the attacker's turn. Include printed reactions even if
 /// the caller supplied an offensive burst list for the attacker only.
 fn defender_can_lose_to_reactions(env: &Env, defender: i64) -> bool {
-    use crate::types::{EffectKind, Ops, TargetKind, Trigger};
-    use std::sync::OnceLock;
+    use crate::types::{EffectKind, Ops, TargetKind};
 
     fn risky(ops: &Ops) -> bool {
         ops.iter().any(|op| {
@@ -57,23 +78,9 @@ fn defender_can_lose_to_reactions(env: &Env, defender: i64) -> bool {
         })
     }
 
-    static CARDS: OnceLock<HashSet<i64>> = OnceLock::new();
-    let watch = CARDS.get_or_init(|| {
-        let rules = crate::bundle::bundle();
-        rules
-            .cards
-            .iter()
-            .map(|c| c.card_id)
-            .filter(|&cid| {
-                [Trigger::LastWords, Trigger::Clash, Trigger::Banished, Trigger::CountdownExpired]
-                    .into_iter()
-                    .any(|t| risky(rules.operations_for(cid, t)))
-                    || rules.listeners_for(cid).iter().any(|l| risky(&l.operations))
-            })
-            .collect()
-    });
     env.core.p(defender).board.iter().any(|b| {
-        watch.contains(&b.definition().card_id) || b.as_unit().is_some_and(|u| u.granted_last_words.iter().any(risky))
+        b.definition().flags.defender_reaction_risk
+            || b.as_unit().is_some_and(|u| !u.granted_last_words.is_empty() && u.granted_last_words.iter().any(risky))
     })
 }
 
@@ -90,19 +97,21 @@ pub fn lethal_bound(env: &Env, me: i64, burst: &HashSet<i64>) -> i64 {
     }
     let p = e.p(me);
     let opp = e.p(1 - me);
+    let has_burst = !burst.is_empty();
     if boundary_has_effects(env, me)
         || defender_can_lose_to_reactions(env, 1 - me)
         || p.empty_deck_outcome == crate::types::EmptyDeckOutcome::Victory
         || opp.leader_damage_modifiers.iter().any(|m| m.amount > 0)
-        || p.emblems.iter().chain(&opp.emblems).any(|c| burst.contains(&c.source_card_id()))
-        || p.faiths.iter().any(|f| burst.contains(&f.source_card_id()) || !f.granted_abilities.is_empty())
+        || (has_burst && p.emblems.iter().chain(&opp.emblems).any(|c| burst.contains(&c.source_card_id())))
+        || p.faiths.iter().any(|f| !f.granted_abilities.is_empty() || (has_burst && burst.contains(&f.source_card_id())))
         || opp.board.iter().filter_map(BoardCard::as_unit).any(|u| !u.granted_turn_end_abilities.is_empty())
     {
         return i64::MAX;
     }
-    let mana_card = p.hand.iter().any(|c| burst.contains(&-c.definition.card_id))
-        || p.board.iter().any(|b| burst.contains(&-b.definition().card_id))
-        || p.emblems.iter().any(|c| burst.contains(&-c.source_card_id()));
+    let mana_card = has_burst
+        && (p.hand.iter().any(|c| burst.contains(&-c.definition.card_id))
+            || p.board.iter().any(|b| burst.contains(&-b.definition().card_id))
+            || p.emblems.iter().any(|c| burst.contains(&-c.source_card_id())));
     let mana = if mana_card { i64::MAX / 4 } else { p.mana + p.extra_pp_available as i64 };
     let mut dmg = 0;
     let mut max_attacks = 1;
@@ -117,12 +126,12 @@ pub fn lethal_bound(env: &Env, me: i64, burst: &HashSet<i64>) -> i64 {
                     dmg += face.max(i64::from(u.super_evolved)) * u.attacks_remaining;
                     max_attacks = max_attacks.max(u.attacks_remaining);
                 }
-                if burst.contains(&u.definition.card_id) || !u.granted_last_words.is_empty() {
+                if !u.granted_last_words.is_empty() || (has_burst && burst.contains(&u.definition.card_id)) {
                     return i64::MAX;
                 }
             }
             BoardCard::Amulet(a) => {
-                if burst.contains(&a.definition.card_id) {
+                if has_burst && burst.contains(&a.definition.card_id) {
                     return i64::MAX;
                 }
             }
@@ -132,24 +141,23 @@ pub fn lethal_bound(env: &Env, me: i64, burst: &HashSet<i64>) -> i64 {
         // Even without a PP effect a free spell, attack or Last Words
         // can spellboost a currently unaffordable card into range.
         if c.current_cost() > mana && c.spellboost_cost_reduction() <= 0 {
-            use crate::types::{ListenerZone, Trigger};
-            let rules = crate::bundle::bundle();
+            use crate::types::Trigger;
             // Discarding, fusing, or triggering an ability in hand does
             // not require paying the normal play cost of this card.
-            if !rules.modes_for(c.card_id()).iter().any(|m| m.cost <= mana)
-                && rules.fusion_for(c.card_id()).is_none()
-                && !rules.has_rule(c.card_id(), Trigger::Discarded)
-                && !rules.listeners_for(c.card_id()).iter().any(|l| l.zone == ListenerZone::Hand)
+            if !c.definition.flags.fusion
+                && !c.definition.has_rule(Trigger::Discarded)
+                && !c.definition.flags.has_hand_listener
+                && !c.definition.modes().iter().any(|m| m.cost <= mana)
             {
                 continue;
             }
         }
         if c.definition.is_follower && (c.effective_rt() | c.definition.orig_rt) & Rt::Storm.bit() != 0 {
-            let attacks = crate::bundle::bundle().attacks_per_turn(c.card_id());
+            let attacks = c.definition.flags.attacks_per_turn as i64;
             dmg += c.attack().unwrap_or(0) * attacks;
             max_attacks = max_attacks.max(attacks);
         }
-        if burst.contains(&c.definition.card_id) || !c.granted_last_words.is_empty() {
+        if !c.granted_last_words.is_empty() || (has_burst && burst.contains(&c.definition.card_id)) {
             return i64::MAX;
         }
     }
@@ -177,7 +185,7 @@ pub fn find_lethal(
             return None;
         }
     }
-    let mut seen: HashSet<u64> = HashSet::new();
+    let mut seen: SeenSet = SeenSet::with_capacity_and_hasher(budget.min(1024), Default::default());
     let mut left = budget;
     let mut path = vec![];
     let mut env = root.clone();
@@ -299,11 +307,8 @@ fn boundary_has_effects(env: &Env, me: i64) -> bool {
         };
         if p.board.iter().any(|b| {
             let card = b.definition();
-            listens(card, ListenerZone::Board)
-                || rules
-                    .operations_for(card.card_id, timing)
-                    .iter()
-                    .any(|op| !matches!(op.kind, EffectKind::AddCard | EffectKind::BuffHandCard | EffectKind::ChangeCost))
+            (card.flags.has_board_boundary_listener && listens(card, ListenerZone::Board))
+                || if ending { card.flags.boundary_turn_end_op } else { card.flags.boundary_turn_start_op }
                 || b.as_unit().is_some_and(|u| {
                     u.turn_end_destroy_timings != 0
                         || u.turn_end_banish_timings != 0
@@ -316,7 +321,10 @@ fn boundary_has_effects(env: &Env, me: i64) -> bool {
                     .triggers
                     .iter()
                     .any(|t| matches!(t.trigger.as_str(), "turn_end" | "turn_start" | "card_drawn"))
-        }) || p.hand.iter().any(|h| listens(h.definition, ListenerZone::Hand))
+        }) || p
+            .hand
+            .iter()
+            .any(|h| h.definition.flags.has_hand_boundary_listener && listens(h.definition, ListenerZone::Hand))
             || ((countdown || p.board.len() < env.core.cfg.max_board)
                 && rules.invocation_defs.iter().any(|(&cid, d)| {
                     d.trigger == timing
@@ -340,7 +348,7 @@ enum HandoffOrder {
 /// Order hints only. Indirect wins (e.g. damage via Last Words) can still
 /// be found in the second pass. Always confirm the win by stepping the game.
 fn direct_handoff(env: &Env, me: i64) -> bool {
-    use crate::types::{EffectKind, EventType, Ops, Trigger};
+    use crate::types::{EffectKind, Ops};
     fn damage(ops: &Ops) -> bool {
         use crate::types::TargetKind::*;
         ops.iter().any(|op| match op.kind {
@@ -359,21 +367,15 @@ fn direct_handoff(env: &Env, me: i64) -> bool {
             _ => false,
         })
     }
-    let rules = crate::bundle::bundle();
     if env.core.p(1 - me).deck.is_empty() {
         return true;
     }
     for pi in [me, 1 - me] {
         let p = env.core.p(pi);
-        let timing = if pi == me { Trigger::TurnEnd } else { Trigger::TurnStart };
+        let ending = pi == me;
         if p.board.iter().any(|b| {
             let card = b.definition();
-            damage(rules.operations_for(card.card_id, timing))
-                || (card.has_listeners
-                    && rules.listeners_for(card.card_id).iter().any(|d| {
-                        matches!(d.event, EventType::TurnEnded | EventType::TurnStarted | EventType::CardDrawn)
-                            && damage(&d.operations)
-                    }))
+            (if ending { card.flags.direct_handoff_end } else { card.flags.direct_handoff_start })
                 || b.as_unit().is_some_and(|u| !u.granted_turn_end_abilities.is_empty())
         }) || p.emblems.iter().any(|e| {
             e.definition
@@ -413,7 +415,7 @@ fn finishing_move(env: &Env, me: i64, actions: &[u16]) -> Option<u16> {
 fn dfs(
     env: &mut Env,
     me: i64,
-    seen: &mut HashSet<u64>,
+    seen: &mut SeenSet,
     left: &mut usize,
     path: &mut Vec<u16>,
     order: &mut HandoffOrder,

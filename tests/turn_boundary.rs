@@ -520,7 +520,7 @@ fn prepare_play(e: &mut Engine, owner: i64, cid: i64) -> usize {
         _ => {}
     }
     let slot = hand(e, owner, cid);
-    if cid == 10134310 {
+    if matches!(cid, 10134310 | 11134120) {
         e.pm(owner).hand[slot].apply_spellboost(8);
     }
     slot

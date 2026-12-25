@@ -63,8 +63,7 @@ pub struct LiveGrant {
 }
 
 impl LiveGrant {
-    pub(crate) fn find(ops: &Ops, timing: Option<TurnEndDestroyTiming>) -> Option<Self> {
-        let kind = if timing.is_some() { EffectKind::GrantTurnEndAbility } else { EffectKind::GrantLastWords };
+    pub(crate) fn find_kind(ops: &Ops, kind: EffectKind, timing: Option<TurnEndDestroyTiming>) -> Option<Self> {
         bundle()
             .rules
             .iter()
@@ -75,6 +74,11 @@ impl LiveGrant {
                 Some(Self { card, trigger, index })
             })
             .min()
+    }
+
+    pub(crate) fn find(ops: &Ops, timing: Option<TurnEndDestroyTiming>) -> Option<Self> {
+        let kind = if timing.is_some() { EffectKind::GrantTurnEndAbility } else { EffectKind::GrantLastWords };
+        Self::find_kind(ops, kind, timing)
     }
 }
 

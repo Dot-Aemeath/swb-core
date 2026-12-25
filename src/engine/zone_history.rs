@@ -31,20 +31,24 @@ impl Engine {
         let mut ev = GameEvent::new(EventType::GraveyardEntered, pi);
         ev.source_id = source_entity_id;
         ev.amount = 1;
-        ev.metadata = dict! {
-            "card_id" => card.card_id,
-            "entity_id" => eid,
-            "cause" => cause,
-            "derived" => gc.derived,
-            "origin" => origin.as_str(),
-            "token" => gc.token,
-            "shadows_before" => before,
-            "shadows_after" => after,
-        };
+        if self.record_events || rb().has_listener_event(EventType::GraveyardEntered) {
+            ev.metadata = dict! {
+                "card_id" => card.card_id,
+                "entity_id" => eid,
+                "cause" => cause,
+                "derived" => gc.derived,
+                "origin" => origin.as_str(),
+                "token" => gc.token,
+                "shadows_before" => before,
+                "shadows_after" => after,
+            };
+        }
         self.emit(ev);
         let mut ev = GameEvent::new(EventType::ShadowsChanged, pi);
         ev.amount = 1;
-        ev.metadata = dict! {"change" => "gain", "shadows_before" => before, "shadows_after" => after};
+        if self.record_events || rb().has_listener_event(EventType::ShadowsChanged) {
+            ev.metadata = dict! {"change" => "gain", "shadows_before" => before, "shadows_after" => after};
+        }
         self.emit(ev);
         gc
     }
@@ -124,7 +128,28 @@ impl Engine {
             entry_sequence: self.state.next_follower_entry_sequence,
             entered_turn: self.turn(),
             entry_cause: cause,
+            cause_v4: crate::state::entry_cause_v4_code(cause),
         };
+        let cur_len = self.state.follower_entries.len();
+        if cur_len == 0 && self.state.entry_cached_len != 0 {
+            self.state.entry_artifacts = [0; 2];
+            self.state.entry_subjects = [0; 2];
+            self.state.entry_drache = [0; 2];
+            self.state.entry_cached_len = 0;
+        }
+        if self.state.entry_cached_len == cur_len {
+            let tag = def.flags.entry_tag;
+            if tag != 0 && (pi == 0 || pi == 1) {
+                let side = pi as usize;
+                match tag {
+                    1..=11 if def.tribe_id == 14 => self.state.entry_artifacts[side] |= 1 << (tag - 1),
+                    12 => self.state.entry_subjects[side] = (self.state.entry_subjects[side] + 1).min(5),
+                    13 => self.state.entry_drache[side] = self.state.entry_drache[side].saturating_add(1),
+                    _ => {}
+                }
+            }
+            self.state.entry_cached_len = cur_len + 1;
+        }
         hist_mut(&mut self.state.follower_entries).push(r);
         self.state.next_follower_entry_sequence += 1;
     }

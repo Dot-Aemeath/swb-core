@@ -96,11 +96,21 @@ pub(in crate::search) fn make_unit(env: &mut Env, u: &LiveUnit) -> Result<BoardC
         let timing = op.turn_end_ability_timing.ok_or("missing turn-end timing")?;
         unit.granted_turn_end_abilities.push(GrantedTurnEndAbility { timing, operations: op.granted_operations.clone() });
     }
+    for grant in &u.granted_attack {
+        let op = grant.resolve(EffectKind::GrantAttackAbility)?;
+        unit.granted_attack_abilities.push(op.granted_operations.clone());
+    }
+    if u.ignores_ward {
+        unit.ignores_ward = true;
+    }
+    unit.extra_tribes |= u.extra_tribes;
+    unit.reanimated = u.reanimated;
     for r in &u.attack_restrictions {
         let restriction = match r.as_str() {
             "cannot_attack" => AttackRestriction::CannotAttack,
             "cannot_attack_leader" => AttackRestriction::CannotAttackLeader,
             "cannot_attack_units" => AttackRestriction::CannotAttackUnits,
+            "cannot_attack_unless_overflow" => AttackRestriction::CannotAttackUnlessOverflow,
             _ => return Err(format!("unknown attack restriction {r}")),
         };
         if !u.temporary_restrictions.iter().any(|m| m.value == restriction)
@@ -231,7 +241,7 @@ pub(super) fn view_board(b: &BoardCard, st: &GameState, viewer: i64, own: bool) 
                 super_evolved: u.super_evolved,
                 super_evolved_this_turn: u.super_evolved_turn == Some(turn),
                 printed_abilities_removed: u.printed_abilities_removed,
-                reanimated: u.origin == CardOrigin::Reanimated,
+                reanimated: u.reanimated && u.origin == CardOrigin::Reanimated,
                 effect_destroy_immunity: u.effect_destroy_immunity,
                 kw: rt_names_sorted(u.effective_rt() & !initial_rt).into_iter().map(String::from).collect(),
                 kw_removed: rt_names_sorted(initial_rt & !u.effective_rt()).into_iter().map(String::from).collect(),
@@ -259,6 +269,13 @@ pub(super) fn view_board(b: &BoardCard, st: &GameState, viewer: i64, own: bool) 
                     .iter()
                     .filter_map(|g| LiveGrant::find(&g.operations, Some(g.timing)))
                     .collect(),
+                granted_attack: u
+                    .granted_attack_abilities
+                    .iter()
+                    .filter_map(|ops| LiveGrant::find_kind(ops, EffectKind::GrantAttackAbility, None))
+                    .collect(),
+                ignores_ward: u.ignores_ward,
+                extra_tribes: u.extra_tribes,
                 random_choice_history: view_choices(&u.random_choice_history),
                 listeners,
             }

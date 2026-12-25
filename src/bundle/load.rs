@@ -246,6 +246,9 @@ impl Verified {
                 name_index,
                 has_listeners: false,
                 listener_event_words: [0; LISTENER_EVENT_WORDS],
+                board_listener_words: [0; LISTENER_EVENT_WORDS],
+                hand_listener_words: [0; LISTENER_EVENT_WORDS],
+                leader_listener_words: [0; LISTENER_EVENT_WORDS],
                 passive: passives.get(&c.card_id).copied().unwrap_or(no_passives),
                 flags: RuleFlags::default(),
             });
@@ -298,6 +301,9 @@ impl Verified {
                 .map(|(k, v)| (k, v.into_iter().map(|d| &*Box::leak(Box::new(d))).collect()))
                 .collect(),
             listener_events: [false; EventType::ALL.len()],
+            board_listener_events: [false; EventType::ALL.len()],
+            hand_listener_events: [false; EventType::ALL.len()],
+            leader_listener_events: [false; EventType::ALL.len()],
             intrinsic_keyword_defs: raw
                 .intrinsic_keyword_defs
                 .into_iter()
@@ -307,20 +313,38 @@ impl Verified {
             empty: crate::types::empty_ops(),
         };
         for d in b.listener_defs.values().flatten() {
-            b.listener_events[d.event as usize] = true;
+            let idx = d.event as usize;
+            b.listener_events[idx] = true;
+            match d.zone {
+                ListenerZone::Board => b.board_listener_events[idx] = true,
+                ListenerZone::Hand => b.hand_listener_events[idx] = true,
+                ListenerZone::LeaderArea => b.leader_listener_events[idx] = true,
+            }
         }
         for i in 0..b.cards.len() {
             let cid = b.cards[i].card_id;
             let mut listener_event_words = [0; LISTENER_EVENT_WORDS];
+            let mut board_listener_words = [0; LISTENER_EVENT_WORDS];
+            let mut hand_listener_words = [0; LISTENER_EVENT_WORDS];
+            let mut leader_listener_words = [0; LISTENER_EVENT_WORDS];
             for d in b.listeners_for(cid) {
                 let event = d.event as usize;
-                listener_event_words[event / 64] |= 1 << (event % 64);
+                let bit = 1u64 << (event % 64);
+                listener_event_words[event / 64] |= bit;
+                match d.zone {
+                    ListenerZone::Board => board_listener_words[event / 64] |= bit,
+                    ListenerZone::Hand => hand_listener_words[event / 64] |= bit,
+                    ListenerZone::LeaderArea => leader_listener_words[event / 64] |= bit,
+                }
             }
             let flags = RuleFlags::compile(&b, cid);
             let c = &mut b.cards[i];
             c.flags = flags;
             c.has_listeners = listener_event_words.iter().any(|&word| word != 0);
             c.listener_event_words = listener_event_words;
+            c.board_listener_words = board_listener_words;
+            c.hand_listener_words = hand_listener_words;
+            c.leader_listener_words = leader_listener_words;
         }
         b
     }

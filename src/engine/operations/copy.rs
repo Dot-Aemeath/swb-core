@@ -86,9 +86,12 @@ impl Engine {
         u.turn_end_destroy_timings = src.turn_end_destroy_timings;
         u.turn_end_banish_timings = src.turn_end_banish_timings;
         u.granted_turn_end_abilities = src.granted_turn_end_abilities.clone();
+        u.granted_attack_abilities = src.granted_attack_abilities.clone();
         u.granted_last_words = src.granted_last_words.clone();
         u.random_choice_history = src.random_choice_history.clone();
         u.effect_destroy_immunity = src.effect_destroy_immunity;
+        u.ignores_ward = src.ignores_ward;
+        u.extra_tribes = src.extra_tribes;
         u.barrier_charges = src.barrier_charges;
         u.ambush_active = src.ambush_active;
         u.attacks_remaining = u.attacks_per_turn();

@@ -87,6 +87,9 @@ pub struct CardDef {
     pub(crate) name_index: u32,
     pub has_listeners: bool,
     listener_event_words: [u64; LISTENER_EVENT_WORDS],
+    board_listener_words: [u64; LISTENER_EVENT_WORDS],
+    hand_listener_words: [u64; LISTENER_EVENT_WORDS],
+    leader_listener_words: [u64; LISTENER_EVENT_WORDS],
     pub(crate) passive: passives::Passives,
     pub(crate) flags: RuleFlags,
 }
@@ -122,6 +125,16 @@ impl CardDef {
     pub(crate) fn listens_to(&self, event: EventType) -> bool {
         let i = event as usize;
         (self.listener_event_words[i / 64] >> (i % 64)) & 1 != 0
+    }
+    #[inline]
+    pub(crate) fn listens_in_zone(&self, zone: ListenerZone, event: EventType) -> bool {
+        let i = event as usize;
+        let words = match zone {
+            ListenerZone::Board => &self.board_listener_words,
+            ListenerZone::Hand => &self.hand_listener_words,
+            ListenerZone::LeaderArea => &self.leader_listener_words,
+        };
+        (words[i / 64] >> (i % 64)) & 1 != 0
     }
     #[inline]
     pub fn has_ability(&self, k: AbilityKeyword) -> bool {
@@ -216,6 +229,9 @@ pub struct Bundle {
     pub union_burst_defs: HashMap<i64, Vec<UnionBurstDefinition>>,
     pub listener_defs: HashMap<i64, Vec<&'static CardListenerDefinition>>,
     listener_events: [bool; EventType::ALL.len()],
+    board_listener_events: [bool; EventType::ALL.len()],
+    hand_listener_events: [bool; EventType::ALL.len()],
+    leader_listener_events: [bool; EventType::ALL.len()],
     pub intrinsic_keyword_defs: HashMap<i64, Vec<Str>>,
     pub vanilla_card_ids: Vec<i64>,
     empty: Ops,
@@ -258,8 +274,17 @@ impl Bundle {
     pub fn union_bursts_for(&self, card_id: i64) -> &[UnionBurstDefinition] {
         self.union_burst_defs.get(&card_id).map_or(&[], |v| v.as_slice())
     }
+    #[inline]
     pub(crate) fn has_listener_event(&self, event: EventType) -> bool {
         self.listener_events[event as usize]
+    }
+    #[inline]
+    pub(crate) fn has_zone_listener_event(&self, zone: ListenerZone, event: EventType) -> bool {
+        match zone {
+            ListenerZone::Board => self.board_listener_events[event as usize],
+            ListenerZone::Hand => self.hand_listener_events[event as usize],
+            ListenerZone::LeaderArea => self.leader_listener_events[event as usize],
+        }
     }
     pub fn listeners_for(&self, card_id: i64) -> &[&'static CardListenerDefinition] {
         self.listener_defs.get(&card_id).map_or(&[], |v| v.as_slice())

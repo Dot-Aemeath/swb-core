@@ -151,7 +151,7 @@ fn m1_search_batch(
             .map(|r| (r.action, r.candidates, r.lethal_worlds, r.worlds, r.skipped, r.rollout_steps, r.gpu_rows))
             .collect())
     };
-    server.serve(py, work)?.map_err(PyRuntimeError::new_err)
+    server.serve_direct(py, work)?.map_err(PyRuntimeError::new_err)
 }
 
 /// M1-v2 search directly on a single Game (for synthetic probes/scenarios; uses teacher's belief).
@@ -231,7 +231,7 @@ fn m1_search_game(
         )
     };
     let r = server
-        .serve(py, work)?
+        .serve_direct(py, work)?
         .map_err(PyRuntimeError::new_err)?
         .pop()
         .ok_or_else(|| PyRuntimeError::new_err("search returned no result"))?;

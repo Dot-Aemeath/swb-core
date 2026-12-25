@@ -15,29 +15,30 @@ impl Engine {
             Some(d) => d,
         };
         let controller = self.fr(fid)?.controller;
+        let owner = if effect.target == TargetKind::EnemyLeader { 1 - controller } else { controller };
         let origin = origin_for_added_card(def);
         let token = def.is_token() || origin == CardOrigin::Token;
-        if self.p(controller).hand.len() >= self.cfg.max_hand {
+        if self.p(owner).hand.len() >= self.cfg.max_hand {
             if let Some(tk) = &effect.target_key {
                 self.bind_targets(fid, tk, &[], effect, None)?;
             }
-            self.send_to_graveyard_full(controller, def, "hand_full", None, origin.is_derived(), origin, token, None);
+            self.send_to_graveyard_full(owner, def, "hand_full", None, origin.is_derived(), origin, token, None);
             return Ok(());
         }
-        let hid = self.append_hand_card(controller, DeckEntry::plain(def), origin, None);
-        let hi = self.find_hand_card_req(controller, Some(hid))?;
-        self.pm(controller).hand[hi].public_known = true;
+        let hid = self.append_hand_card(owner, DeckEntry::plain(def), origin, None);
+        let hi = self.find_hand_card_req(owner, Some(hid))?;
+        self.pm(owner).hand[hi].public_known = true;
         if let Some(tk) = &effect.target_key {
-            let snap = Self::bound_hand_snapshot(controller, &self.p(controller).hand[hi]);
+            let snap = Self::bound_hand_snapshot(owner, &self.p(owner).hand[hi]);
             self.bind_targets(fid, tk, &[hid], effect, Some(vec![snap]))?;
         }
         if let Some(mode) = effect.mode {
             let m = self.cost_modifier(effect, controller, mode);
-            self.pm(controller).hand[hi].record_public_modifier(m.modifier_id);
-            self.pm(controller).hand[hi].cost_modifiers.push(m);
+            self.pm(owner).hand[hi].record_public_modifier(m.modifier_id);
+            self.pm(owner).hand[hi].cost_modifiers.push(m);
         }
-        let cost_after = self.p(controller).hand[hi].current_cost();
-        let mut ev = GameEvent::new(EventType::CardAddedToHand, controller);
+        let cost_after = self.p(owner).hand[hi].current_cost();
+        let mut ev = GameEvent::new(EventType::CardAddedToHand, owner);
         ev.metadata = dict! {
             "card_id" => def.card_id,
             "entity_id" => hid,

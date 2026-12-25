@@ -22,53 +22,123 @@ impl Engine {
             self.record_event(&ev);
         }
         if ev.listener_sources.is_none() {
+            let copy_event = crate::engine::copy_boosts::visible_hand_event(ev.etype);
+            let rules = rb();
+            let check_board = ev.etype != EventType::TurnEnded
+                && Self::matches_listener_event(&ev, |ty| rules.has_zone_listener_event(ListenerZone::Board, ty));
+            let check_hand = Self::matches_listener_event(&ev, |ty| rules.has_zone_listener_event(ListenerZone::Hand, ty));
+            let check_leader =
+                Self::matches_listener_event(&ev, |ty| rules.has_zone_listener_event(ListenerZone::LeaderArea, ty));
             let mut ls = vec![];
-            for owner in 0..2i64 {
-                let p = self.p(owner);
-                for e in &p.board {
-                    // End-of-turn board abilities were captured alongside
-                    // TurnEnd operations, before any sources could leave.
-                    if e.definition().has_listeners && ev.etype != EventType::TurnEnded {
-                        ls.push(ListenerSource::board(owner, e));
+            if check_board || check_hand || check_leader || copy_event {
+                for owner in 0..2i64 {
+                    let p = self.p(owner);
+                    if check_board {
+                        for e in &p.board {
+                            // End-of-turn board abilities were captured alongside
+                            // TurnEnd operations, before any sources could leave.
+                            let def = e.definition();
+                            if def.has_listeners
+                                && Self::matches_listener_event(&ev, |ty| def.listens_in_zone(ListenerZone::Board, ty))
+                            {
+                                ls.push(ListenerSource::board(owner, e));
+                            }
+                        }
                     }
-                }
-                for c in &p.hand {
-                    if c.copy_source.as_deref().is_some_and(|s| s.candidate_owner.is_some())
-                        && crate::engine::copy_boosts::visible_hand_event(ev.etype)
-                    {
-                        ev.copy_slots.push((owner, c.entity_id));
+                    if copy_event {
+                        for c in &p.hand {
+                            if c.copy_source.as_deref().is_some_and(|s| s.candidate_owner.is_some()) {
+                                ev.copy_slots.push((owner, c.entity_id, c.form));
+                            }
+                            if check_hand
+                                && c.definition.has_listeners
+                                && Self::matches_listener_event(&ev, |ty| {
+                                    c.definition.listens_in_zone(ListenerZone::Hand, ty)
+                                })
+                            {
+                                ls.push(ListenerSource::hand(owner, c));
+                            }
+                        }
+                    } else if check_hand {
+                        for c in &p.hand {
+                            if c.definition.has_listeners
+                                && Self::matches_listener_event(&ev, |ty| {
+                                    c.definition.listens_in_zone(ListenerZone::Hand, ty)
+                                })
+                            {
+                                ls.push(ListenerSource::hand(owner, c));
+                            }
+                        }
                     }
-                    if c.definition.has_listeners {
-                        ls.push(ListenerSource::hand(owner, c));
-                    }
-                }
-                if !p.emblems.is_empty() || !p.faiths.is_empty() {
-                    for (_, _, eid) in self.leader_area_listener_sources(owner) {
-                        if let Some(c) =
-                            self.leader_area_card_id(owner, eid).and_then(|cid| rb().card(cid)).filter(|c| c.has_listeners)
-                        {
-                            ls.push(ListenerSource::leader(owner, eid, c));
+                    if check_leader && (!p.emblems.is_empty() || !p.faiths.is_empty()) {
+                        for em in &p.emblems {
+                            let card = em
+                                .definition
+                                .source_card_index
+                                .and_then(|idx| rules.cards.get(idx as usize))
+                                .or_else(|| rules.card(em.source_card_id()));
+                            if let Some(c) = card.filter(|c| {
+                                c.has_listeners
+                                    && Self::matches_listener_event(&ev, |ty| {
+                                        c.listens_in_zone(ListenerZone::LeaderArea, ty)
+                                    })
+                            }) {
+                                ls.push(ListenerSource::leader(owner, em.entity_id, c));
+                            }
+                        }
+                        for f in &p.faiths {
+                            let card = f
+                                .definition
+                                .source_card_index
+                                .and_then(|idx| rules.cards.get(idx as usize))
+                                .or_else(|| rules.card(f.source_card_id()));
+                            if let Some(c) = card.filter(|c| {
+                                c.has_listeners
+                                    && Self::matches_listener_event(&ev, |ty| {
+                                        c.listens_in_zone(ListenerZone::LeaderArea, ty)
+                                    })
+                            }) {
+                                ls.push(ListenerSource::leader(owner, f.entity_id, c));
+                            }
                         }
                     }
                 }
             }
             ev.listener_sources = Some(ls);
+            ev.hand_limit = self.state.next_entity_id;
         }
         if ev.emblem_sources.is_none() {
             let mut es = vec![];
-            for (owner, p) in self.state.players.iter().enumerate() {
-                for e in &p.emblems {
-                    es.push((owner as i64, e.entity_id));
+            if Self::emblem_trigger_for_event(&ev).is_some() {
+                for (owner, p) in self.state.players.iter().enumerate() {
+                    for e in &p.emblems {
+                        es.push((owner as i64, e.entity_id));
+                    }
                 }
             }
             ev.emblem_sources = Some(es);
         }
         if ev.faith_sources.is_none() {
             let mut fs = vec![];
-            for (owner, p) in self.state.players.iter().enumerate() {
-                for f in &p.faiths {
-                    let seqs: Vec<i64> = f.granted_abilities.iter().map(|a| a.granted_sequence).collect();
-                    fs.push((owner as i64, f.entity_id, seqs));
+            let faith_event = matches!(
+                ev.etype,
+                EventType::CardPlayed
+                    | EventType::FollowerSummoned
+                    | EventType::AmuletDestroyed
+                    | EventType::ModeSelected
+                    | EventType::FollowerEvolved
+                    | EventType::FollowerSuperEvolved
+            );
+            if faith_event {
+                if let Some(p) = self.state.players.get(ev.player_index as usize) {
+                    for f in &p.faiths {
+                        let seqs: Vec<i64> = if f.granted_abilities.is_empty() {
+                            Vec::new()
+                        } else {
+                            f.granted_abilities.iter().map(|a| a.granted_sequence).collect()
+                        };
+                        fs.push((ev.player_index, f.entity_id, seqs));
+                    }
                 }
             }
             ev.faith_sources = Some(fs);

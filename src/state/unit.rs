@@ -48,9 +48,15 @@ pub struct Unit {
     pub turn_end_destroy_timings: u8,
     pub turn_end_banish_timings: u8,
     pub granted_turn_end_abilities: Vec<GrantedTurnEndAbility>,
+    pub granted_attack_abilities: Vec<Ops>,
     pub granted_last_words: Vec<Ops>,
     pub random_choice_history: Vec<(Str, Vec<i64>)>,
     pub effect_destroy_immunity: bool,
+    pub ignores_ward: bool,
+    pub extra_tribes: u32,
+    /// Entered play through Reanimate. Unlike the origin, which follows a
+    /// returned card, this belongs to the object on the board.
+    pub reanimated: bool,
 }
 
 impl Unit {
@@ -110,9 +116,13 @@ impl Unit {
             turn_end_destroy_timings: 0,
             turn_end_banish_timings: 0,
             granted_turn_end_abilities: vec![],
+            granted_attack_abilities: vec![],
             granted_last_words: vec![],
             random_choice_history: vec![],
             effect_destroy_immunity: false,
+            ignores_ward: false,
+            extra_tribes: 0,
+            reanimated: false,
         })
     }
 
@@ -170,9 +180,11 @@ impl Unit {
         self.turn_end_destroy_timings = 0;
         self.turn_end_banish_timings = 0;
         self.granted_turn_end_abilities.clear();
+        self.granted_attack_abilities.clear();
         self.granted_last_words.clear();
         self.random_choice_history.clear();
         self.effect_destroy_immunity = false;
+        self.ignores_ward = false;
         self.adjust_attack_capacity(old);
         self.synchronize_keyword_state();
     }
@@ -188,9 +200,19 @@ impl Unit {
     }
 
     pub fn expire_attack_capacity(&mut self, duration: ModifierDuration, player_index: i64) {
+        self.expire_attack_capacity_in(&[duration], player_index);
+    }
+
+    pub(crate) fn expire_attack_capacity_in(&mut self, durs: &[ModifierDuration], player_index: i64) {
+        if self.attack_capacity_modifiers.is_empty() {
+            return;
+        }
         let old = self.attacks_per_turn();
-        self.attack_capacity_modifiers.retain(|m| !(m.lifetime.expires_at(duration, player_index)));
-        self.adjust_attack_capacity(old);
+        let before = self.attack_capacity_modifiers.len();
+        self.attack_capacity_modifiers.retain(|m| !m.lifetime.expires_in(durs, player_index));
+        if self.attack_capacity_modifiers.len() != before {
+            self.adjust_attack_capacity(old);
+        }
     }
 
     pub fn consume_attack(&mut self) {
@@ -270,31 +292,53 @@ impl Unit {
     }
 
     pub fn expire_keywords(&mut self, duration: ModifierDuration, player_index: i64) {
+        self.expire_keywords_in(&[duration], player_index);
+    }
+
+    pub(crate) fn expire_keywords_in(&mut self, durs: &[ModifierDuration], player_index: i64) {
         let mut expired_barriers = 0;
-        self.temporary_keywords.retain(|m| {
-            let due = m.lifetime.expires_at(duration, player_index);
-            expired_barriers += i64::from(due && m.keyword == Rt::Barrier);
-            !due
-        });
-        self.barrier_charges = (self.barrier_charges - expired_barriers).max(0);
-        let (mut restore_barrier, mut restore_ambush) = (false, false);
-        self.temporary_keyword_removals.retain(|m| {
-            if !m.lifetime.expires_at(duration, player_index) {
-                return true;
-            }
-            restore_barrier |= m.restore_barrier_charge;
-            restore_ambush |= m.restore_ambush;
-            false
-        });
-        let lapsed = self.restore_removed_keywords & !self.permanent_keywords & !self.temp_mask();
-        self.removed_keywords |= lapsed;
-        self.restore_removed_keywords &= !lapsed;
-        self.synchronize_keyword_state();
-        if self.has_rt(Rt::Barrier) && restore_barrier {
-            self.barrier_charges += 1;
+        let mut changed = false;
+        if !self.temporary_keywords.is_empty() {
+            let before = self.temporary_keywords.len();
+            self.temporary_keywords.retain(|m| {
+                let due = m.lifetime.expires_in(durs, player_index);
+                expired_barriers += i64::from(due && m.keyword == Rt::Barrier);
+                !due
+            });
+            changed |= self.temporary_keywords.len() != before;
         }
-        if self.has_rt(Rt::Ambush) && restore_ambush {
-            self.ambush_active = true;
+        if expired_barriers > 0 {
+            self.barrier_charges = (self.barrier_charges - expired_barriers).max(0);
+        }
+        let (mut restore_barrier, mut restore_ambush) = (false, false);
+        if !self.temporary_keyword_removals.is_empty() {
+            let before = self.temporary_keyword_removals.len();
+            self.temporary_keyword_removals.retain(|m| {
+                if !m.lifetime.expires_in(durs, player_index) {
+                    return true;
+                }
+                restore_barrier |= m.restore_barrier_charge;
+                restore_ambush |= m.restore_ambush;
+                false
+            });
+            changed |= self.temporary_keyword_removals.len() != before;
+        }
+        if self.restore_removed_keywords != 0 {
+            let lapsed = self.restore_removed_keywords & !self.permanent_keywords & !self.temp_mask();
+            if lapsed != 0 {
+                self.removed_keywords |= lapsed;
+                self.restore_removed_keywords &= !lapsed;
+                changed = true;
+            }
+        }
+        self.synchronize_keyword_state();
+        if changed {
+            if self.has_rt(Rt::Barrier) && restore_barrier {
+                self.barrier_charges += 1;
+            }
+            if self.has_rt(Rt::Ambush) && restore_ambush {
+                self.ambush_active = true;
+            }
         }
     }
 
@@ -385,19 +429,31 @@ impl Unit {
     }
 
     pub fn expire_stat_modifiers(&mut self, duration: ModifierDuration, player_index: i64) {
-        let mut remaining = Vec::with_capacity(self.stat_modifiers.len());
-        for m in std::mem::take(&mut self.stat_modifiers) {
-            if m.lifetime.expires_at(duration, player_index) {
-                self.health -= m.health_delta;
-            } else {
-                remaining.push(m);
-            }
+        self.expire_stat_modifiers_in(&[duration], player_index);
+    }
+
+    pub(crate) fn expire_stat_modifiers_in(&mut self, durs: &[ModifierDuration], player_index: i64) {
+        if self.stat_modifiers.is_empty() {
+            return;
         }
-        self.stat_modifiers = remaining;
-        self.recompute_attack();
-        self.recompute_max();
-        if self.health > self.max_health {
-            self.health = self.max_health;
+        let mut removed = false;
+        let mut health_delta_removed = 0i64;
+        self.stat_modifiers.retain(|m| {
+            if m.lifetime.expires_in(durs, player_index) {
+                health_delta_removed += m.health_delta;
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if removed {
+            self.health -= health_delta_removed;
+            self.recompute_attack();
+            self.recompute_max();
+            if self.health > self.max_health {
+                self.health = self.max_health;
+            }
         }
     }
 
@@ -410,14 +466,42 @@ impl Unit {
     pub fn has_aura(&self) -> bool {
         self.has_rt(Rt::Aura)
     }
-    /// Undead tribe (亡者, tribe_id = 6) granted by Reanimate in addition to printed tribe.
+    /// Undead tribe (亡者, tribe_id = 6) granted by Reanimate in addition to printed tribe,
+    /// plus any extra tribes granted at runtime (e.g. Snowman / 雪人 = 22).
     #[inline]
     pub fn has_tribe_id(&self, tribe_id: i64) -> bool {
-        self.definition.tribe_id == tribe_id || (self.origin == CardOrigin::Reanimated && tribe_id == 6)
+        self.definition.tribe_id == tribe_id
+            || (self.reanimated && self.origin == CardOrigin::Reanimated && tribe_id == 6)
+            || ((1..32).contains(&tribe_id) && (self.extra_tribes & (1u32 << tribe_id)) != 0)
     }
     #[inline]
     pub fn has_tribe_name(&self, tribe_name: &str) -> bool {
-        &*self.definition.tribe_name == tribe_name || (self.origin == CardOrigin::Reanimated && tribe_name == "亡者")
+        if &*self.definition.tribe_name == tribe_name
+            || (self.reanimated && self.origin == CardOrigin::Reanimated && tribe_name == "亡者")
+        {
+            return true;
+        }
+        if self.extra_tribes == 0 {
+            return false;
+        }
+        let id = match tribe_name {
+            "雷维翁" => 4,
+            "妖精" => 5,
+            "亡者" => 6,
+            "土之印" => 8,
+            "创造物" => 14,
+            "人偶" => 15,
+            "海洋" => 17,
+            "财宝" => 18,
+            "雪人" => 22,
+            _ => return false,
+        };
+        (self.extra_tribes & (1u32 << id)) != 0
+    }
+    #[inline]
+    pub fn blocked_by_overflow(&self, owner_max_mana: i64) -> bool {
+        owner_max_mana < 7
+            && self.attack_restrictions.iter().any(|r| r.restriction == AttackRestriction::CannotAttackUnlessOverflow)
     }
     pub fn can_attack_leader(&self) -> bool {
         if self
@@ -429,6 +513,10 @@ impl Unit {
         }
         self.can_attack && !self.rush_only
     }
+    #[inline]
+    pub fn can_attack_leader_with_mana(&self, owner_max_mana: i64) -> bool {
+        !self.blocked_by_overflow(owner_max_mana) && self.can_attack_leader()
+    }
     pub fn can_attack_units(&self) -> bool {
         if !self.can_attack {
             return false;
@@ -437,6 +525,10 @@ impl Unit {
             .attack_restrictions
             .iter()
             .any(|r| matches!(r.restriction, AttackRestriction::CannotAttack | AttackRestriction::CannotAttackUnits))
+    }
+    #[inline]
+    pub fn can_attack_units_with_mana(&self, owner_max_mana: i64) -> bool {
+        !self.blocked_by_overflow(owner_max_mana) && self.can_attack_units()
     }
     pub fn cannot_be_enemy_targeted(&self) -> bool {
         self.has_aura()

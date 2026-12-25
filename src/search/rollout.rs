@@ -236,11 +236,12 @@ fn sample_action(logits: &[f32], acts: &[u16], temp: f32, rng: &mut Rng) -> u16 
             max_l = v;
         }
     }
-    let mut weights = Vec::with_capacity(acts.len());
-    for &a in acts {
-        weights.push(((logits[a as usize] as f64 - max_l as f64) * inv_t).exp());
+    let mut weights = [0.0f64; ACTION_SIZE];
+    let n = acts.len();
+    for (dst, &a) in weights[..n].iter_mut().zip(acts) {
+        *dst = ((logits[a as usize] as f64 - max_l as f64) * inv_t).exp();
     }
-    acts[rng.weighted(&weights)]
+    acts[rng.weighted(&weights[..n])]
 }
 
 /// A proof records actual step-by-step action indices. A compound

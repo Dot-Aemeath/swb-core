@@ -2,7 +2,8 @@
 
 //! A visible return to hand and public triggers still matter when the other side samples it.
 use serde_json::json;
-use swb_core::bundle::load_bundle;
+use std::collections::HashMap;
+use swb_core::bundle::{bundle, load_bundle};
 use swb_core::env::{Env, ATTACK_OFFSET, CHOICE_OFFSET, END_TURN, EVOLVE_OFFSET, PLAY_OFFSET, SUPER_EVOLVE_OFFSET};
 use swb_core::search::determinize::{determinize, Belief};
 use swb_core::search::hash::public_key;
@@ -188,4 +189,32 @@ fn public_earth_rite_preserves_one_discount_per_activation_not_per_sigil() {
         check(&e.core.p(0).hand);
         check_views(&e, 0, check);
     }
+}
+
+#[test]
+fn a_hidden_reaction_to_a_pending_super_evolution_belongs_to_the_sampled_hand() {
+    // The choice interrupts the event while the opponent's Storm listener
+    // may already be waiting for it in hand.
+    let world = |actual: i64| {
+        let mut e = game(json!({
+            "first":0,"turn":21,
+            "me":{"class_id":1,"hp":7,"turns_started":11,"pp":10,"max_pp":10,"super_evo":2,
+                  "deck":[10001110,10001110],"board":[{"kind":"unit","card":10012120,"atk":4,"hp":6}]},
+            "opp":{"class_id":2,"turns_started":10,"max_pp":10,"deck_count":10,"hand":[10302110],
+                   "board":[{"kind":"unit","card":11024110,"atk":5,"hp":6},{"kind":"unit","card":11024110,"atk":5,"hp":6}]}
+        }));
+        let hidden = &mut e.core.pm(1).hand[0];
+        hidden.definition = bundle().card(actual).unwrap();
+        hidden.public_known = false;
+        e.step(SUPER_EVOLVE_OFFSET).unwrap();
+        assert!(e.core.state.pending_choice().is_some());
+        let pool = HashMap::from([(2, vec![bundle().card(10302110).unwrap()])]);
+        let mut w = determinize(&e, 0, &Belief::Pool(pool), &mut Rng::new(3)).unwrap();
+        assert_eq!(w.core.p(1).hand[0].card_id(), 10302110);
+        w.step(CHOICE_OFFSET).unwrap();
+        w.core.p(1).hand[0].effective_keywords()
+    };
+    let expected = world(10302110);
+    assert!(!expected.is_empty());
+    assert_eq!(world(10001110), expected);
 }

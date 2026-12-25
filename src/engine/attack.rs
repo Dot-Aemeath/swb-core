@@ -41,14 +41,19 @@ impl AttackTargets {
 impl Engine {
     pub(super) fn attack_targets(&self, attacker: &Unit, guard: bool) -> AttackTargets {
         let guarded = guard && !self.unit_ignores_ward(attacker);
-        AttackTargets { units: attacker.can_attack_units(), leader: !guarded && attacker.can_attack_leader(), guarded }
+        let max_mana = self.p(self.current_player()).max_mana;
+        AttackTargets {
+            units: attacker.can_attack_units_with_mana(max_mana),
+            leader: !guarded && attacker.can_attack_leader_with_mana(max_mana),
+            guarded,
+        }
     }
     pub fn is_follower_attack_target(t: &Unit) -> bool {
         visible_target(t).is_ok()
     }
 
     pub fn unit_ignores_ward(&self, u: &Unit) -> bool {
-        !u.printed_abilities_removed && u.definition.passive.ignores_ward
+        u.ignores_ward || (!u.printed_abilities_removed && u.definition.passive.ignores_ward)
     }
 
     fn unit_present(&self, pi: i64, id: i64, oid: u64) -> bool {
@@ -56,7 +61,10 @@ impl Engine {
     }
 
     pub(super) fn can_declare_attack(p: &PlayerState, u: &Unit) -> bool {
-        u.can_attack && u.attacks_remaining > 0 && !reached_name_limit(&p.attackers_this_turn, u.definition)
+        u.can_attack
+            && u.attacks_remaining > 0
+            && !u.blocked_by_overflow(p.max_mana)
+            && !reached_name_limit(&p.attackers_this_turn, u.definition)
     }
 
     pub(super) fn has_available_guard(defender: &PlayerState) -> bool {

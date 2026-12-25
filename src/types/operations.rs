@@ -49,6 +49,9 @@ str_enum!(EffectKind {
     RemoveLastWords = "remove_last_words",
     GrantAttacksPerTurn = "grant_attacks_per_turn",
     GrantTurnEndAbility = "grant_turn_end_ability",
+    GrantAttackAbility = "grant_attack_ability",
+    GrantIgnoresWard = "grant_ignores_ward",
+    AddTribe = "add_tribe",
     GrantTurnEndDestroy = "grant_turn_end_destroy",
     GrantTurnEndBanish = "grant_turn_end_banish",
     AddLeaderBarrier = "add_leader_barrier",
@@ -115,6 +118,7 @@ str_enum!(CandidateExtreme {
     HighestHealth = "highest_health",
     LowestHealth = "lowest_health",
     LowestCost = "lowest_cost",
+    HighestCost = "highest_cost",
 });
 
 str_enum!(EmptyDeckOutcome { Defeat = "defeat", Victory = "victory" });
@@ -351,6 +355,8 @@ pub struct Op {
     pub random_choice_history_key: Option<Str>,
     #[serde(default)]
     pub turn_end_ability_timing: Option<TurnEndDestroyTiming>,
+    #[serde(default)]
+    pub summon_mode_id: Option<Str>,
 }
 
 impl Op {
@@ -424,6 +430,7 @@ impl Op {
             leader_damage_mode: LeaderDamageMode::Additive,
             random_choice_history_key: None,
             turn_end_ability_timing: None,
+            summon_mode_id: None,
         }
     }
 }

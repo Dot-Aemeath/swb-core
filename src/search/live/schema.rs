@@ -120,6 +120,12 @@ pub struct LiveUnit {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_turn_end: Vec<LiveGrant>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub granted_attack: Vec<LiveGrant>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignores_ward: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub extra_tribes: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub random_choice_history: LiveChoices,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<LiveListener>,
@@ -466,6 +472,8 @@ pub struct LiveSide {
     pub faiths: Vec<LiveFaith>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub leader_barrier_charges: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub leader_damaged_this_turn: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leader_damage_modifiers: Vec<LiveModifier<LiveLeaderDamage>>,
     #[serde(default, skip_serializing_if = "is_zero")]

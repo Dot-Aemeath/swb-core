@@ -22,6 +22,7 @@ impl Engine {
             EventType::AmuletDestroyed => Some("amulet_destroyed"),
             EventType::DeathBatchEnd => Some("death_batch_end"),
             EventType::LeaderHealed => Some("leader_healed"),
+            EventType::LeaderDamaged => Some("leader_damaged"),
             EventType::AmuletActivated => Some("amulet_activated"),
             EventType::AttackDeclared => Some("attack_declared"),
             _ => None,

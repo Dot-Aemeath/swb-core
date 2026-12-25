@@ -94,6 +94,7 @@ impl Engine {
         let mut unit = Unit::summon(def, eid, origin, source_origin).with_oid(self.new_oid());
         Self::apply_initial_keyword_overrides(&mut unit);
         Self::apply_initial_passives(&mut unit);
+        unit.reanimated = summon_cause == "reanimate";
         unit.fused_material_ids.extend_from_slice(fused_material_ids);
         self.pm(pi).board.push(BoardCard::Unit(unit));
         self.record_follower_entry(pi, def, summon_cause);

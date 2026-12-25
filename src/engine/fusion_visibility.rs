@@ -211,7 +211,7 @@ impl FusionView {
     pub(super) fn finish(self, p: &mut PlayerState, subject: usize) {
         p.hand[subject].public_known = true;
         if !self.links.is_empty() {
-            p.hand_links = self.links.into();
+            super::copy_pairs::store_links(p, self.links);
         }
         if p.hand.len() > 1 && self.uncertain_order {
             p.hand_span = Some([0, p.hand.len()]);

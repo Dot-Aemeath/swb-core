@@ -1,0 +1,116 @@
+-- Standalone AnTT. No imports, axioms, holes or native extensions.
+-- A is the action type. S includes the ordered outputs, failure, seen set
+-- and counters. A failed accumulator absorbs all later inputs.
+infix 4 ◌≡◌
+abbrev ◌≡◌ : {A : Type 0} → A → A → Type 0
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev chain : {A : Type 0} {x y z : A} → x ≡ y → y ≡ z → x ≡ z
+chain {x = x} p q = λ i. hcom 0 1 (p i) [ i = 0 ↦ _. x | i = 1 ↦ j. q j ]
+
+data Owned (X : Type 0) : Type 0 where
+  own : X → Owned X
+
+abbrev read : {X : Type 0} → Owned X → X
+read (own x) = x
+
+box_roundtrip : {X : Type 0} (x : X) (observe : X → X) → observe (read (own x)) ≡ observe x
+box_roundtrip x f = λ _. f x
+
+-- One input per candidate, labelled by the unchanged root predicate.
+data Candidates (A : Type 0) : Type 0 where
+  end : Candidates A
+  skip : A → Candidates A → Candidates A
+  keep : A → Candidates A → Candidates A
+
+data Actions (A : Type 0) : Type 0 where
+  empty : Actions A
+  push : A → Actions A → Actions A
+
+abbrev retain : {A : Type 0} → Candidates A → Actions A
+retain end = empty
+retain (skip a xs) = retain xs
+retain (keep a xs) = push a (retain xs)
+
+abbrev old : {A S : Type 0} → (A → S → S) → Candidates A → S → S
+old f end s = s
+old f (skip a xs) s = old f xs s
+old f (keep a xs) s = old f xs (f a s)
+
+abbrev run : {A S : Type 0} → (A → S → S) → Actions A → S → S
+run f empty s = s
+run f (push a xs) s = run f xs (f a s)
+
+filter_ok : {A S : Type 0} (f : A → S → S) (xs : Candidates A) (s : S) →
+  old f xs s ≡ run f (retain xs) s
+filter_ok f end s = λ _. s
+filter_ok f (skip a xs) s = filter_ok f xs s
+filter_ok f (keep a xs) s = filter_ok f xs (f a s)
+
+abbrev reuse : {A S : Type 0} → (A → S → S) → (A → S → S) → Actions A → S → S
+reuse f g empty s = s
+reuse f g (push a empty) s = g a s
+reuse f g (push a (push b xs)) s = reuse f g (push b xs) (f a s)
+
+last_ok : {A S : Type 0} (f g : A → S → S) (same : (a : A) (s : S) → f a s ≡ g a s)
+  (xs : Actions A) (s : S) → run f xs s ≡ reuse f g xs s
+last_ok f g same empty s = λ _. s
+last_ok f g same (push a empty) s = same a s
+last_ok f g same (push a (push b xs)) s = last_ok f g same (push b xs) (f a s)
+
+-- Frame the cached commands separately. Selection takes place on the same
+-- parent; application invalidates its cache before inspecting the selection.
+data Frame (P C : Type 0) : Type 0 where
+  frame : P → C → Frame P C
+
+abbrev advance : {P C A S : Type 0} → (P → A → S → S) → Frame P C → A → S → S
+advance apply (frame p c) a s = apply p a s
+
+expand_ok : {P C A S : Type 0} (apply : P → A → S → S) (p : P) (fresh cached : C)
+  (xs : Candidates A) (s : S) →
+  old (advance apply (frame p fresh)) xs s ≡
+  reuse (advance apply (frame p fresh)) (advance apply (read (own (frame p cached)))) (retain xs) s
+expand_ok apply p fresh cached xs s =
+  chain (filter_ok (advance apply (frame p fresh)) xs s)
+        (last_ok (advance apply (frame p fresh)) (advance apply (frame p cached))
+          (λ a t _. apply p a t) (retain xs) s)
+
+-- Separate the actual parent decision used to select the command from
+-- the invalidated cache of the destination. P contains all rule data,
+-- including the cursor, stamps outside Decision and paged-choice state.
+-- K includes selection failures; S includes settlement failures.
+abbrev fork : {P C A K S : Type 0} → (Frame P C → A → K) →
+  (P → A → K → S → S) → Frame P C → C → A → S → S
+fork select apply (frame p c) fresh a s =
+  advance (λ q b. apply q b (select (frame p c) b)) (frame p fresh) a s
+
+abbrev direct : {P C A K S : Type 0} → (Frame P C → A → K) →
+  (P → A → K → S → S) → Frame P C → A → S → S
+direct select apply (frame p c) a s =
+  advance (λ q b. apply q b (select (frame p c) b)) (frame p c) a s
+
+branches : {P C A K S : Type 0} (select : Frame P C → A → K) (apply : P → A → K → S → S)
+  (parent : Frame P C) (fresh : C) (xs : Candidates A) (s : S) →
+  old (fork select apply parent fresh) xs s ≡
+  reuse (fork select apply parent fresh) (direct select apply parent) (retain xs) s
+branches select apply (frame p c) fresh xs s =
+  expand_ok (λ q a. apply q a (select (frame p c) a)) p fresh c xs s
+
+-- Scored leaves are tagged with a root, here represented by the
+-- predicate 'belongs'. V can be raw float bits. No float laws required.
+data Scored (E V : Type 0) : Type 0 where
+  leaf : E → V → Scored E V
+
+abbrev score : {E V : Type 0} → Scored E V → V
+score (leaf e v) = v
+
+abbrev project : {E V : Type 0} → Candidates (Scored E V) → Candidates V
+project end = end
+project (skip x xs) = skip (score x) (project xs)
+project (keep x xs) = keep (score x) (project xs)
+
+replies : {E V S : Type 0} (consume : V → S → S) (xs : Candidates (Scored E V)) (s : S) →
+  old (λ l. consume (score l)) xs s ≡ old consume (project xs) s
+replies consume end s = λ _. s
+replies consume (skip x xs) s = replies consume xs s
+replies consume (keep x xs) s = replies consume xs (consume (score x) s)

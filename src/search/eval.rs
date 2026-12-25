@@ -331,10 +331,12 @@ fn board_reach(e: &Engine, attacker: &PlayerState, defender: &PlayerState) -> i6
     let mut total = 0;
     let mut blocked = 0;
     for u in attacker.board.iter().filter_map(BoardCard::as_unit) {
-        if u.attack_restrictions.iter().any(|r| {
-            r.lifetime == ModifierLifetime::PERMANENT
-                && matches!(r.restriction, AttackRestriction::CannotAttack | AttackRestriction::CannotAttackLeader)
-        }) {
+        if u.blocked_by_overflow(attacker.max_mana)
+            || u.attack_restrictions.iter().any(|r| {
+                r.lifetime == ModifierLifetime::PERMANENT
+                    && matches!(r.restriction, AttackRestriction::CannotAttack | AttackRestriction::CannotAttackLeader)
+            })
+        {
             continue;
         }
         total += u.attack.max(0);

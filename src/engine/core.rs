@@ -35,15 +35,17 @@ impl Engine {
             None => self.rng.randrange(2),
             Some(p) => p,
         };
-        let mut decks: Vec<Vec<Card>> = self.deck_lists.iter().map(|d| d.to_vec()).collect();
+        let mut decks: [Vec<DeckEntry>; 2] = [
+            self.deck_lists[0].iter().copied().map(DeckEntry::plain).collect(),
+            self.deck_lists[1].iter().copied().map(DeckEntry::plain).collect(),
+        ];
         for d in decks.iter_mut() {
             self.rng.shuffle(d);
         }
         let mut st = GameState::opening(first_player);
         for (index, deck) in decks.into_iter().enumerate() {
             let cls = self.player_classes[index];
-            let mut p =
-                PlayerState::new(deck.into_iter().map(DeckEntry::plain).collect(), cls, CLASS_NAMES[cls as usize].into());
+            let mut p = PlayerState::new(deck, cls, CLASS_NAMES[cls as usize].into());
             p.health = self.cfg.starting_health;
             p.max_health = self.cfg.starting_health;
             p.evolution_points = self.cfg.starting_evolution_points;
@@ -68,7 +70,7 @@ impl Engine {
         self.initialize_faiths();
         for pi in 0..2i64 {
             for _ in 0..self.cfg.starting_hand {
-                let card = self.pm(pi).deck.pop().ok_or_else(|| EngineError::invariant("Missing opening draw"))?;
+                let card = self.pm(pi).deck.pop_card().ok_or_else(|| EngineError::invariant("Missing opening draw"))?;
                 self.append_hand_card(pi, card, CardOrigin::Deck, None);
             }
         }
@@ -84,14 +86,20 @@ impl Engine {
 
     pub(in crate::engine) fn initialize_faiths(&mut self) {
         for pi in 0..2i64 {
+            // Fast path: most decks contain no Faith cards.
+            if !self.deck_lists[pi as usize].iter().any(|c| c.flags.has_faith) {
+                continue;
+            }
             // dict {source_card_id: definition} in first-seen order
             let mut cands: Vec<&'static FaithDefinition> = vec![];
             for card in self.deck_lists[pi as usize].iter() {
-                if let Some(d) = rb().faith_for(card.card_id) {
-                    if let Some(slot) = cands.iter_mut().find(|x| x.source_card_id == d.source_card_id) {
-                        *slot = *d;
-                    } else {
-                        cands.push(*d);
+                if card.flags.has_faith {
+                    if let Some(d) = rb().faith_for(card.card_id) {
+                        if let Some(slot) = cands.iter_mut().find(|x| x.source_card_id == d.source_card_id) {
+                            *slot = *d;
+                        } else {
+                            cands.push(*d);
+                        }
                     }
                 }
             }

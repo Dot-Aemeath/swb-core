@@ -264,6 +264,7 @@ pub fn view(env: &Env, viewer: i64, seed: u64) -> Result<LiveSpec, EngineError> 
                 })
                 .collect(),
             leader_barrier_charges: p.leader_barrier_charges,
+            leader_damaged_this_turn: p.leader_damaged_this_turn,
             leader_damage_modifiers: p
                 .leader_damage_modifiers
                 .iter()

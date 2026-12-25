@@ -93,6 +93,10 @@ pub struct HandCard {
     /// random card from that opponent's hand or deck, or a text-named transform).
     /// `None` = nothing beyond the class pool.
     pub copy_source: Option<Arc<CopySource>>,
+    /// Incremented by a transform. Together with `entity_id` it names one
+    /// hand object, so an event that saw the old form cannot reach a
+    /// replacement which happens to share its card ID.
+    pub form: u64,
 }
 
 impl HandCard {
@@ -202,11 +206,18 @@ impl HandCard {
             public_known: false,
             public_runtime: None,
             copy_source: None,
+            form: 0,
         }
     }
+    #[inline]
     pub fn current_cost(&self) -> i64 {
-        let cost = apply_cost_modifiers(self.definition.cost, &self.cost_modifiers)
-            - self.spellboost_count * self.spellboost_cost_reduction();
+        let base = if self.cost_modifiers.is_empty() {
+            self.definition.cost
+        } else {
+            apply_cost_modifiers(self.definition.cost, &self.cost_modifiers)
+        };
+        let cost =
+            if self.spellboost_count == 0 { base } else { base - self.spellboost_count * self.spellboost_cost_reduction() };
         cost.max(0)
     }
     pub fn cost(&self) -> i64 {
@@ -224,12 +235,20 @@ impl HandCard {
     pub fn card_id(&self) -> i64 {
         self.definition.card_id
     }
+    #[inline]
     pub fn attack(&self) -> Option<i64> {
         let a = self.definition.attack?;
+        if self.stat_modifiers.is_empty() {
+            return Some(a.max(0));
+        }
         Some((a + self.stat_modifiers.iter().map(|m| m.attack_delta).sum::<i64>()).max(0))
     }
+    #[inline]
     pub fn life(&self) -> Option<i64> {
         let l = self.definition.life?;
+        if self.stat_modifiers.is_empty() {
+            return Some(l.max(1));
+        }
         Some((l + self.stat_modifiers.iter().map(|m| m.health_delta).sum::<i64>()).max(1))
     }
     pub fn union_burst_gauge(&self, turns_started: i64) -> i64 {
@@ -302,11 +321,20 @@ impl HandCard {
         }
     }
     pub fn expire_keywords(&mut self, duration: ModifierDuration, player_index: i64) {
-        self.temporary_keywords.retain(|m| !(m.lifetime.expires_at(duration, player_index)));
-        self.temporary_keyword_removals.retain(|m| !(m.lifetime.expires_at(duration, player_index)));
-        let lapsed = self.restore_removed_keywords & !self.permanent_keywords & !self.temp_mask();
-        self.removed_keywords |= lapsed;
-        self.restore_removed_keywords &= !lapsed;
+        self.expire_keywords_in(&[duration], player_index);
+    }
+    pub(crate) fn expire_keywords_in(&mut self, durs: &[ModifierDuration], player_index: i64) {
+        if !self.temporary_keywords.is_empty() {
+            self.temporary_keywords.retain(|m| !m.lifetime.expires_in(durs, player_index));
+        }
+        if !self.temporary_keyword_removals.is_empty() {
+            self.temporary_keyword_removals.retain(|m| !m.lifetime.expires_in(durs, player_index));
+        }
+        if self.restore_removed_keywords != 0 {
+            let lapsed = self.restore_removed_keywords & !self.permanent_keywords & !self.temp_mask();
+            self.removed_keywords |= lapsed;
+            self.restore_removed_keywords &= !lapsed;
+        }
     }
     pub fn expire_cost_modifiers(&mut self, duration: ModifierDuration, player_index: i64) {
         self.cost_modifiers.retain(|m| !(m.lifetime.expires_at(duration, player_index)));

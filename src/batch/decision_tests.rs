@@ -32,7 +32,7 @@ fn a_change_visible_in_v3_does_not_reuse_tried_actions() {
     assert_eq!(mask[PLAY_OFFSET], 1);
     let before = obs;
     let first = s.last_hash;
-    bit_set(s.visited.entry(first).or_default(), PLAY_OFFSET);
+    s.visited.record(first, PLAY_OFFSET);
     assert_eq!(write_obs_mask(&mut s, &format, &mut obs, None, &mut mask), Ok(()));
     assert_eq!(mask[PLAY_OFFSET], 0);
     assert_eq!(mask[END_TURN], 1);

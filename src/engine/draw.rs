@@ -6,7 +6,7 @@ use crate::val::Val;
 impl Engine {
     pub fn draw(&mut self, pi: i64) -> RuleResult<Option<BoundTargetSnapshot>> {
         if !self.p(pi).deck.is_empty() {
-            let entry = self.pm(pi).deck.pop().unwrap();
+            let entry = self.pm(pi).deck.pop_card().unwrap();
             return Ok(Some(self.receive_drawn(pi, entry, None)));
         }
         let outcome = self.p(pi).empty_deck_outcome;
@@ -33,11 +33,14 @@ impl Engine {
                 visible.deck_step = Some(step);
                 visible.tutor_source = tutor;
             }
-            let hc = self.p(pi).hand[hi].clone();
-            let mut md = dict! {"card_id" => cid, "source" => Val::Hand(Box::new(hc.clone()))};
+            let (bound, public_known, hc_box) = {
+                let hc_ref = &self.p(pi).hand[hi];
+                (Self::bound_hand_snapshot(pi, hc_ref), hc_ref.public_known, Box::new(hc_ref.clone()))
+            };
+            let mut md = dict! {"card_id" => cid, "source" => Val::Hand(hc_box)};
             if let Some(df) = filter {
                 if let Some(f) = df {
-                    if !hc.public_known {
+                    if !public_known {
                         self.record_public_tutor(pi, f);
                     }
                 }
@@ -56,14 +59,24 @@ impl Engine {
             ev.source_id = Some(hid);
             ev.metadata = md;
             self.emit(ev);
-            return Self::bound_hand_snapshot(pi, &hc);
+            return bound;
         }
         let gc = self.send_to_graveyard(pi, entry.card, "overdraw", None, CardOrigin::Deck, None);
         Self::bound_graveyard_snapshot(&gc, Some(drawn_cost))
     }
 
     pub fn draw_filtered(&mut self, pi: i64, df: Option<&DeckFilter>, excluded: &[Str]) -> Option<BoundTargetSnapshot> {
-        let cands: Vec<usize> = self
+        self.draw_filtered_with_extreme(pi, df, excluded, None)
+    }
+
+    pub(in crate::engine) fn draw_filtered_with_extreme(
+        &mut self,
+        pi: i64,
+        df: Option<&DeckFilter>,
+        excluded: &[Str],
+        extreme: Option<CandidateExtreme>,
+    ) -> Option<BoundTargetSnapshot> {
+        let mut cands: Vec<usize> = self
             .p(pi)
             .deck
             .iter()
@@ -73,6 +86,15 @@ impl Engine {
             .collect();
         if cands.is_empty() {
             return None;
+        }
+        if matches!(extreme, Some(CandidateExtreme::HighestCost | CandidateExtreme::LowestCost)) {
+            let deck = &self.p(pi).deck;
+            let best = if extreme == Some(CandidateExtreme::HighestCost) {
+                cands.iter().map(|&i| deck[i].cost()).max().unwrap()
+            } else {
+                cands.iter().map(|&i| deck[i].cost()).min().unwrap()
+            };
+            cands.retain(|&i| deck[i].cost() == best);
         }
         let i = cands[self.rng.choice_index(cands.len())];
         let entry = self.pm(pi).deck.remove(i);

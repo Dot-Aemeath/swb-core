@@ -4,8 +4,9 @@ use super::scoring::score_pairs;
 use super::*;
 use rayon::prelude::*;
 
+// Keep frontier compaction and sorting independent of the size of Env.
 struct Node {
-    env: Env,
+    env: Box<Env>,
     first: u16,
     seq: Vec<u16>,
 }
@@ -80,26 +81,39 @@ fn expand(
                 acts.push(END_TURN as u16);
             }
         }
-        for a in acts {
-            if node.first == NO_ACTION && cfg.root_only.as_ref().is_some_and(|keep| !keep.contains(&a)) {
-                continue;
+        if node.first == NO_ACTION {
+            if let Some(keep) = &cfg.root_only {
+                acts.retain(|a| keep.contains(a));
             }
-            s.expanded += 1;
-            let (child, _) = node.env.fork_step(a as usize).map_err(|_| SearchFailure::step(node.env.core.turn(), a))?;
+        }
+        let Some((&last, prefix)) = acts.split_last() else { continue };
+        let mut accept = |child: Box<Env>, a: u16| {
             let first = if node.first == NO_ACTION { a } else { node.first };
             if !forbidden.is_empty() && forbidden.contains(&public_key(&child, s.me)) {
-                continue;
+                return;
             }
             let complete = done(&child, s.me);
             if !complete && !s.seen.insert(state_key(&child) ^ (first as u64).wrapping_mul(0x9E37_79B9)) {
-                continue;
+                return;
             }
             let mut seq = Vec::with_capacity(node.seq.len() + 1);
             seq.extend_from_slice(&node.seq);
             seq.push(a);
             let dst = if complete { &mut s.leaves } else { &mut children };
             dst.push(Node { env: child, first, seq });
+        };
+        // The frontier owns this parent. Only the last retained action may
+        // consume it. Capture the turn before step, even on an error.
+        // See docs/proofs/beam for the cache and ordering argument.
+        let turn = node.env.core.turn();
+        for &a in prefix {
+            s.expanded += 1;
+            let (child, _) = node.env.fork_step(a as usize).map_err(|_| SearchFailure::step(turn, a))?;
+            accept(Box::new(child), a);
         }
+        s.expanded += 1;
+        node.env.step(last as usize).map_err(|_| SearchFailure::step(turn, last))?;
+        accept(node.env, last);
     }
     if children.is_empty() || s.expanded >= cfg.node_cap {
         s.open = false;
@@ -154,11 +168,35 @@ pub fn try_plan_many(
     forbidden: &HashSet<u64>,
     stats: &mut Stats,
 ) -> Result<Vec<Vec<Leaf>>, SearchFailure> {
+    plan_map(roots, ev, cfg, pool, forbidden, stats, |n, value| Leaf { env: *n.env, first: n.first, seq: n.seq, value })
+}
+
+// The teacher only reads the scores of opponent replies.
+pub(in crate::search) fn reply_scores(
+    roots: &[(&Env, i64)],
+    ev: &dyn Evaluator,
+    cfg: &PlanCfg,
+    pool: Option<&rayon::ThreadPool>,
+    forbidden: &HashSet<u64>,
+    stats: &mut Stats,
+) -> Result<Vec<Vec<f32>>, SearchFailure> {
+    plan_map(roots, ev, cfg, pool, forbidden, stats, |_, value| value)
+}
+
+fn plan_map<T>(
+    roots: &[(&Env, i64)],
+    ev: &dyn Evaluator,
+    cfg: &PlanCfg,
+    pool: Option<&rayon::ThreadPool>,
+    forbidden: &HashSet<u64>,
+    stats: &mut Stats,
+    finish: fn(Node, f32) -> T,
+) -> Result<Vec<Vec<T>>, SearchFailure> {
     let mut searches: Vec<Search> = roots
         .iter()
         .map(|&(root, me)| Search {
             me,
-            frontier: vec![Node { env: root.clone(), first: NO_ACTION, seq: vec![] }],
+            frontier: vec![Node { env: Box::new(root.clone()), first: NO_ACTION, seq: vec![] }],
             leaves: vec![],
             seen: HashSet::new(),
             expanded: 0,
@@ -191,7 +229,7 @@ pub fn try_plan_many(
         let children: Vec<_> = results.into_iter().map(|(i, r)| r.map(|ch| (i, ch))).collect::<Result<_, _>>()?;
         // One evaluation call for all children of all searches at this level.
         let envs: Vec<(&Env, i64)> =
-            children.iter().flat_map(|(i, ch)| ch.iter().map(move |n| (&n.env, roots[*i].1))).collect();
+            children.iter().flat_map(|(i, ch)| ch.iter().map(move |n| (n.env.as_ref(), roots[*i].1))).collect();
         score_pairs(&envs, ev, &mut scores, stats)?;
         let mut off = 0;
         for (i, ch) in children {
@@ -201,7 +239,6 @@ pub fn try_plan_many(
             searches[i].frontier = if searches[i].open { select(ch, sc, cfg.beam, cfg.per_root) } else { ch };
         }
     }
-    let mut out = vec![];
     let mut all_leaves: Vec<(usize, Node)> = vec![];
     for (i, s) in searches.iter_mut().enumerate() {
         close(s)?;
@@ -210,15 +247,19 @@ pub fn try_plan_many(
         for n in std::mem::take(&mut s.leaves) {
             all_leaves.push((i, n));
         }
-        out.push(vec![]);
     }
     if cfg.leaf_top > 0 && !all_leaves.is_empty() {
         all_leaves = top_leaves(all_leaves, roots, ev, cfg, stats)?;
     }
-    let envs: Vec<(&Env, i64)> = all_leaves.iter().map(|(i, n)| (&n.env, roots[*i].1)).collect();
+    let envs: Vec<(&Env, i64)> = all_leaves.iter().map(|(i, n)| (n.env.as_ref(), roots[*i].1)).collect();
     score_pairs_with(&envs, ev, &mut scores, stats, true)?;
+    let mut sizes = vec![0; searches.len()];
+    for (i, _) in &all_leaves {
+        sizes[*i] += 1;
+    }
+    let mut out: Vec<_> = sizes.into_iter().map(Vec::with_capacity).collect();
     for ((i, n), v) in all_leaves.into_iter().zip(scores) {
-        out[i].push(Leaf { env: n.env, first: n.first, seq: n.seq, value: v });
+        out[i].push(finish(n, v));
     }
     Ok(out)
 }
@@ -234,7 +275,7 @@ fn top_leaves(
 ) -> Result<Vec<(usize, Node)>, SearchFailure> {
     let mut pre = vec![];
     {
-        let envs: Vec<(&Env, i64)> = leaves.iter().map(|(i, n)| (&n.env, roots[*i].1)).collect();
+        let envs: Vec<(&Env, i64)> = leaves.iter().map(|(i, n)| (n.env.as_ref(), roots[*i].1)).collect();
         score_pairs(&envs, ev, &mut pre, stats)?;
     }
     let win = ev.win_value();

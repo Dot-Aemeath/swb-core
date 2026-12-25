@@ -17,7 +17,7 @@ impl ListenerSource {
         Self { owner, zone: ListenerZone::Board, entity: b.entity_id(), card: b.definition(), oid: b.oid() }
     }
     pub fn hand(owner: i64, h: &HandCard) -> Self {
-        Self { owner, zone: ListenerZone::Hand, entity: h.entity_id, card: h.definition, oid: 0 }
+        Self { owner, zone: ListenerZone::Hand, entity: h.entity_id, card: h.definition, oid: h.form }
     }
     pub fn leader(owner: i64, entity: i64, card: Card) -> Self {
         Self { owner, zone: ListenerZone::LeaderArea, entity, card, oid: 0 }
@@ -39,9 +39,11 @@ pub struct GameEvent {
     pub amount: i64,
     pub metadata: super::value::Dict,
     pub listener_sources: Option<Vec<ListenerSource>>,
+    /// Hand cards below this entity id were already held at `emit()` time.
+    pub hand_limit: i64,
     /// Exact copies already in hand at this public event. Existence only,
     /// independent of the privately selected definition and its listeners.
-    pub copy_slots: Vec<(i64, i64)>,
+    pub copy_slots: Vec<(i64, i64, u64)>,
     pub emblem_sources: Option<Vec<(i64, i64)>>,
     /// Snapshot at `emit()` time: `(owner, faith_entity_id, granted_ability_sequences)`.
     pub faith_sources: Option<Vec<(i64, i64, Vec<i64>)>>,
@@ -57,6 +59,7 @@ impl GameEvent {
             amount: 0,
             metadata: super::value::Dict::new(),
             listener_sources: None,
+            hand_limit: 0,
             copy_slots: vec![],
             emblem_sources: None,
             faith_sources: None,

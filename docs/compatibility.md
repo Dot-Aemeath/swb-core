@@ -2,6 +2,12 @@
 
 V2 的 Rust 接口有破坏性变更。对外仍使用 `swb_core` 导入名、`action-112-v2` 动作编号和原观察布局。外部宿主需要独立验证载入的二进制、规则包、观察版本和搜索参数。推荐先用同一批固定输入在独立进程里对照，再切换调用方。
 
+## 2.2.0 迁移要点
+
+- 规则包增至 1,064 张卡。原有卡牌的索引不变，新卡接在其后。V4 词表随之变长，请用 `obs_v4_vocab_json()` 重新导出，并与模型一起保存。观察宽度与 112 维动作编号不变。
+- `state_key` 与 `public_key` 的算法已更换，旧版保存的键不能继续使用。
+- 结算顺序有修正，相同种子和动作在旧版中的轨迹可能不同。变化见 [README](../README.md#从-21-升级)。
+
 ## 2.1.0-rc.3 迁移要点
 
 - Rust 调用方须重新编译。`Engine::reset`、`legal_commands`、`start_scenario_turn`、`cancel_extra_pp`、`live::view`、`determinize`、`fusion_material_records` 和各版观察写入函数都需处理 `Result`。内核内部的 `RuleResult<T>` 在失败时装箱，宿主返回 `EngineError` 时用 `?` 即可转换。参见[独立宿主示例](../examples/checked_host.rs)。
@@ -18,7 +24,7 @@ V2 的 Rust 接口有破坏性变更。对外仍使用 `swb_core` 导入名、`a
 
 ## 从公开版 0.1.0 迁移
 
-引擎版本、规则包格式、动作编号和观察版本分别演进。2.1.0-rc.3 仍使用 `swb-core-bundle/1` 和 112 维动作空间。相同的动作编号在不同规则或局面下可能有不同的合法性。
+引擎版本、规则包格式、动作编号和观察版本分别演进。2.2.0 仍使用 `swb-core-bundle/1` 和 112 维动作空间。相同的动作编号在不同规则或局面下可能有不同的合法性。
 
 1. **更新依赖**。把 Cargo 的 `talloc` 功能名换成 `thread-cache`。此前关闭默认功能仍使用环境或搜索的调用方，现在要显式启用 `environment` 或 `search`。若宿主已有全局分配器，请保持 `default-features = false`。Python 仍导入 `swb_core`。
 2. **确认实际载入的版本**。在新进程中记录 `swb_core.__file__`、`version()` 和 `action_size()`。加载后用 `loaded_bundle_sha256()` 核对文件摘要。`load_bundle()` 返回值的第三项是规则内容摘要，两者用途不同。

@@ -81,6 +81,7 @@ pub fn determinize(env: &Env, viewer: i64, belief: &Belief, rng: &mut Rng) -> Re
         // Permuting the same bag must not depend on the actual draw order.
         world.core.pm(viewer).deck.sort_unstable_by(|a, b| a.public_cmp(b, viewer));
     }
+    world.core.resample_hand_listeners(1 - viewer);
     rng.shuffle(&mut world.core.pm(viewer).deck);
     world.core.rng.seed(rng.next_u64());
     world.invalidate_decision();

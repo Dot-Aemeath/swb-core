@@ -9,21 +9,80 @@ use crate::types::Ops;
 
 struct Fx(u64);
 
+const FX_K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+impl Fx {
+    #[inline(always)]
+    fn mix(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(FX_K);
+    }
+}
+
 impl Hasher for Fx {
     #[inline]
-    fn write(&mut self, bytes: &[u8]) {
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.mix(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.mix(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64);
+            bytes = &bytes[4..];
+        }
         for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+            self.mix(b as u64);
         }
     }
-    #[inline]
+    #[inline(always)]
+    fn write_u8(&mut self, x: u8) {
+        self.mix(x as u64);
+    }
+    #[inline(always)]
+    fn write_u16(&mut self, x: u16) {
+        self.mix(x as u64);
+    }
+    #[inline(always)]
+    fn write_u32(&mut self, x: u32) {
+        self.mix(x as u64);
+    }
+    #[inline(always)]
     fn write_u64(&mut self, x: u64) {
-        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        self.mix(x);
     }
-    #[inline]
+    #[inline(always)]
+    fn write_u128(&mut self, x: u128) {
+        self.mix(x as u64);
+        self.mix((x >> 64) as u64);
+    }
+    #[inline(always)]
+    fn write_usize(&mut self, x: usize) {
+        self.mix(x as u64);
+    }
+    #[inline(always)]
+    fn write_i8(&mut self, x: i8) {
+        self.mix(x as u8 as u64);
+    }
+    #[inline(always)]
+    fn write_i16(&mut self, x: i16) {
+        self.mix(x as u16 as u64);
+    }
+    #[inline(always)]
+    fn write_i32(&mut self, x: i32) {
+        self.mix(x as u32 as u64);
+    }
+    #[inline(always)]
     fn write_i64(&mut self, x: i64) {
-        self.write_u64(x as u64)
+        self.mix(x as u64);
     }
+    #[inline(always)]
+    fn write_i128(&mut self, x: i128) {
+        self.write_u128(x as u128);
+    }
+    #[inline(always)]
+    fn write_isize(&mut self, x: isize) {
+        self.mix(x as u64);
+    }
+    #[inline(always)]
     fn finish(&self) -> u64 {
         self.0
     }
@@ -49,28 +108,34 @@ fn hash_parent(origin: CardOrigin, source: Option<CardOrigin>, h: &mut Fx) {
     }
 }
 
+#[inline]
 fn hash_grants(grants: &[Ops], h: &mut Fx) {
-    grants.len().hash(h);
+    h.mix(grants.len() as u64);
+    if grants.is_empty() {
+        return;
+    }
     for ops in grants {
-        ops.len().hash(h);
+        h.mix(ops.len() as u64);
         for op in ops.iter() {
             (op.kind, op.target, op.amount, op.secondary_amount, op.card_id, &op.emblem_id).hash(h);
         }
     }
 }
 
+#[inline]
 fn hash_modifiers(costs: &[CostModifier], stats: &[StatModifier], h: &mut Fx) {
     // Allocation IDs can differ across otherwise equivalent play orders.
-    costs.len().hash(h);
+    h.mix(costs.len() as u64);
     for m in costs {
-        (m.mode.as_str(), m.amount, m.lifetime.duration().as_str(), m.lifetime.player()).hash(h);
+        (m.mode as u8, m.amount, m.lifetime.duration() as u8, m.lifetime.player()).hash(h);
     }
-    stats.len().hash(h);
+    h.mix(stats.len() as u64);
     for m in stats {
-        (m.attack_delta, m.health_delta, m.lifetime.duration().as_str(), m.lifetime.player()).hash(h);
+        (m.attack_delta, m.health_delta, m.lifetime.duration() as u8, m.lifetime.player()).hash(h);
     }
 }
 
+#[inline]
 fn deck_entry(d: &DeckEntry) -> u64 {
     let mut h = Fx(d.card.card_id as u64);
     if let Some(m) = &d.mods {
@@ -80,20 +145,24 @@ fn deck_entry(d: &DeckEntry) -> u64 {
     h.finish()
 }
 
+#[inline]
 fn hash_temporary_keywords<'a>(
     grants: impl Iterator<Item = &'a KeywordModifier> + Clone,
     removals: &[KeywordRemovalModifier],
     h: &mut Fx,
 ) {
-    grants.clone().count().hash(h);
-    for m in grants {
-        (m.keyword, m.lifetime.duration().as_str(), m.lifetime.player()).hash(h);
+    let count = grants.clone().count();
+    h.mix(count as u64);
+    if count > 0 {
+        for m in grants {
+            (m.keyword, m.lifetime.duration() as u8, m.lifetime.player()).hash(h);
+        }
     }
-    removals.len().hash(h);
+    h.mix(removals.len() as u64);
     for m in removals {
         (
             m.keyword,
-            m.lifetime.duration().as_str(),
+            m.lifetime.duration() as u8,
             m.lifetime.player().unwrap_or(-1),
             m.restore_barrier_charge,
             m.restore_ambush,
@@ -102,15 +171,40 @@ fn hash_temporary_keywords<'a>(
     }
 }
 
+#[inline]
 fn hash_name_limits(history: &[crate::bundle::Card], h: &mut Fx) {
     // The rule uses a count per name, independent of attack order.
-    let mut names = history.iter().map(|c| c.card_id).collect::<Vec<_>>();
-    names.sort_unstable();
-    names.hash(h);
+    let len = history.len();
+    h.mix(len as u64);
+    match len {
+        0 => {}
+        1 => h.mix(history[0].card_id as u64),
+        2..=32 => {
+            let mut buf = [0i64; 32];
+            for (dst, c) in buf[..len].iter_mut().zip(history) {
+                *dst = c.card_id;
+            }
+            buf[..len].sort_unstable();
+            for &id in &buf[..len] {
+                h.mix(id as u64);
+            }
+        }
+        _ => {
+            let mut names = history.iter().map(|c| c.card_id).collect::<Vec<_>>();
+            names.sort_unstable();
+            for id in names {
+                h.mix(id as u64);
+            }
+        }
+    }
 }
 
+#[inline]
 fn hash_fusion(st: &GameState, ids: &[i64], viewer: Option<i64>, h: &mut Fx) {
-    ids.len().hash(h);
+    h.mix(ids.len() as u64);
+    if ids.is_empty() {
+        return;
+    }
     for id in ids {
         // Entity numbers are local to a reconstruction. Only the material's
         // definition and the form that consumed it matter to future effects.
@@ -175,19 +269,20 @@ fn reference(st: &GameState, viewer: Option<i64>, id: i64) -> (u8, i64, usize) {
     (6, 0, 0)
 }
 
+#[inline]
 fn hash_attack_bans(bans: &[AttackRestrictionModifier], h: &mut Fx) {
     // All copies of the same restriction are removed together. A permanent
     // instance dominates any shorter ones, as in live::view.
-    bans.is_empty().hash(h);
+    h.mix(bans.is_empty() as u64);
     if !bans.is_empty() {
         use AttackRestriction::*;
-        for r in [CannotAttack, CannotAttackLeader, CannotAttackUnits] {
+        for r in [CannotAttack, CannotAttackLeader, CannotAttackUnits, CannotAttackUnlessOverflow] {
             let matching = bans.iter().filter(|m| m.restriction == r);
             if matching.clone().any(|m| m.lifetime == ModifierLifetime::PERMANENT) {
-                (r, "permanent").hash(h);
+                (r as u8, 255u8).hash(h);
             } else {
                 for m in matching {
-                    (r, m.lifetime.duration().as_str(), m.lifetime.player()).hash(h);
+                    (r as u8, m.lifetime.duration() as u8, m.lifetime.player()).hash(h);
                 }
             }
         }
@@ -277,10 +372,14 @@ fn key(env: &Env, viewer: Option<i64>) -> u64 {
             }
         }
         for r in st.follower_entries.iter().filter(|r| r.owner == pi as i64) {
-            (r.definition.card_id, r.entered_turn, r.entry_cause).hash(&mut h);
+            h.mix(r.definition.card_id as u64);
+            h.mix(r.entered_turn as u64);
+            h.mix(r.cause_v4 as u64);
         }
         for r in st.destroyed_followers.iter().filter(|r| r.owner == pi as i64) {
-            (r.definition.card_id, r.destroyed_turn, r.cause).hash(&mut h);
+            h.mix(r.definition.card_id as u64);
+            h.mix(r.destroyed_turn as u64);
+            h.mix(r.cause as u64);
         }
         for r in st.destroyed_amulets.iter().filter(|r| r.owner == pi as i64) {
             (r.definition.card_id, &r.play_mode_id, r.destroyed_turn, r.cause).hash(&mut h);
@@ -289,9 +388,26 @@ fn key(env: &Env, viewer: Option<i64>) -> u64 {
         if let Some(v) = viewer {
             // Match the multiset used by the public deck posterior. Its
             // source event order does not depend on hidden draw positions.
-            let mut revealed: Vec<_> = p.revealed_cards.iter().map(|c| c.card_id).collect();
-            revealed.sort_unstable();
-            revealed.hash(&mut h);
+            let rlen = p.revealed_cards.len();
+            h.mix(rlen as u64);
+            if rlen > 0 {
+                if rlen <= 64 {
+                    let mut buf = [0i64; 64];
+                    for (dst, c) in buf[..rlen].iter_mut().zip(p.revealed_cards.iter()) {
+                        *dst = c.card_id;
+                    }
+                    buf[..rlen].sort_unstable();
+                    for &id in &buf[..rlen] {
+                        h.mix(id as u64);
+                    }
+                } else {
+                    let mut revealed: Vec<_> = p.revealed_cards.iter().map(|c| c.card_id).collect();
+                    revealed.sort_unstable();
+                    for id in revealed {
+                        h.mix(id as u64);
+                    }
+                }
+            }
             if let Some(size) = p.initial_deck_size {
                 size.hash(&mut h);
             }
@@ -335,28 +451,42 @@ fn key(env: &Env, viewer: Option<i64>) -> u64 {
         hash_name_limits(&p.cards_used_this_turn, &mut h);
         hash_name_limits(&p.attackers_this_turn, &mut h);
         hash_name_limits(&p.amulets_activated_this_turn, &mut h);
-        // Preserve the original [i64] hash stream without a second vector.
         p.plays.len().hash(&mut h);
         for cost in p.plays.base_costs() {
-            h.write(&cost.to_ne_bytes());
+            h.mix(cost as u64);
         }
         p.leader_barrier_charges.hash(&mut h);
+        p.leader_damaged_this_turn.hash(&mut h);
         for m in &p.leader_damage_modifiers {
             if m.lifetime.duration() == crate::types::ModifierDuration::WhileSourceInPlay {
                 let Some(source) = env.core.leader_damage_source_slot(m) else { continue };
                 source.hash(&mut h);
             }
-            (m.mode.as_str(), m.amount, m.lifetime.duration().as_str(), m.lifetime.player()).hash(&mut h);
+            (m.mode as u8, m.amount, m.lifetime.duration() as u8, m.lifetime.player()).hash(&mut h);
         }
         p.deck.len().hash(&mut h);
         if viewer.is_none() {
             for d in &p.deck {
-                deck_entry(d).hash(&mut h);
+                h.mix(deck_entry(d));
             }
         } else if !hidden_hand {
-            let mut deck: Vec<_> = p.deck.iter().map(deck_entry).collect();
-            deck.sort_unstable();
-            deck.hash(&mut h);
+            let dlen = p.deck.len();
+            if dlen <= 64 {
+                let mut buf = [0u64; 64];
+                for (dst, d) in buf[..dlen].iter_mut().zip(&p.deck) {
+                    *dst = deck_entry(d);
+                }
+                buf[..dlen].sort_unstable();
+                for &x in &buf[..dlen] {
+                    h.mix(x);
+                }
+            } else {
+                let mut deck: Vec<_> = p.deck.iter().map(deck_entry).collect();
+                deck.sort_unstable();
+                for x in deck {
+                    h.mix(x);
+                }
+            }
         }
         p.empty_deck_outcome.hash(&mut h);
         p.graveyard.len().hash(&mut h);
@@ -372,7 +502,7 @@ fn key(env: &Env, viewer: Option<i64>) -> u64 {
                     hash_parent(g.origin, g.source_origin, &mut h);
                 }
             }
-            crate::obs_v4::encode_gy_cause_v4(g.entry_cause).hash(&mut h);
+            h.mix(g.cause_v4 as u64);
         }
         p.banished.len().hash(&mut h);
         // Replacement banishes may have different public causes even
@@ -420,10 +550,10 @@ fn key(env: &Env, viewer: Option<i64>) -> u64 {
                     (4u8, u).hash(&mut h);
                 }
                 for m in c.public_cost_modifiers() {
-                    (1u8, m.mode.as_str(), m.amount, m.lifetime.duration().as_str(), m.lifetime.player()).hash(&mut h);
+                    (1u8, m.mode as u8, m.amount, m.lifetime.duration() as u8, m.lifetime.player()).hash(&mut h);
                 }
                 for m in c.public_stat_modifiers() {
-                    (2u8, m.attack_delta, m.health_delta, m.lifetime.duration().as_str(), m.lifetime.player()).hash(&mut h);
+                    (2u8, m.attack_delta, m.health_delta, m.lifetime.duration() as u8, m.lifetime.player()).hash(&mut h);
                 }
                 0u8.hash(&mut h);
                 hash_fusion(st, &c.fused_material_ids, viewer, &mut h);
@@ -482,7 +612,16 @@ fn key(env: &Env, viewer: Option<i64>) -> u64 {
                     u.barrier_charges.hash(&mut h);
                     u.ambush_active.hash(&mut h);
                     u.rush_only.hash(&mut h);
-                    (u.summoned_this_turn, u.can_attack_leader(), u.can_attack_units(), u.attacks_per_turn()).hash(&mut h);
+                    (
+                        u.summoned_this_turn,
+                        u.can_attack_leader_with_mana(p.max_mana),
+                        u.can_attack_units_with_mana(p.max_mana),
+                        u.attacks_per_turn(),
+                        u.ignores_ward,
+                        (u.extra_tribes, u.reanimated),
+                    )
+                        .hash(&mut h);
+                    hash_grants(&u.granted_attack_abilities, &mut h);
                     (u.forces_enemy_ability_target(), u.cannot_be_enemy_targeted()).hash(&mut h);
                     (u.printed_abilities_removed, u.last_words_removed, u.effect_destroy_immunity).hash(&mut h);
                     (u.turn_end_destroy_timings, u.turn_end_banish_timings).hash(&mut h);
@@ -496,10 +635,10 @@ fn key(env: &Env, viewer: Option<i64>) -> u64 {
                     hash_temporary_keywords(u.visible_temporary_keywords(), &u.temporary_keyword_removals, &mut h);
                     hash_attack_bans(&u.attack_restrictions, &mut h);
                     for m in &u.targeting_restrictions {
-                        (m.restriction, m.lifetime.duration().as_str(), m.lifetime.player()).hash(&mut h);
+                        (m.restriction as u8, m.lifetime.duration() as u8, m.lifetime.player()).hash(&mut h);
                     }
                     for m in &u.attack_capacity_modifiers {
-                        (m.attacks_per_turn, m.lifetime.duration().as_str(), m.lifetime.player()).hash(&mut h);
+                        (m.attacks_per_turn, m.lifetime.duration() as u8, m.lifetime.player()).hash(&mut h);
                     }
                     hash_grants(&u.granted_last_words, &mut h);
                 }

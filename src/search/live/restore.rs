@@ -90,6 +90,7 @@ pub(super) fn apply_side(env: &mut Env, pi: i64, s: &LiveSide, viewer: bool, tur
     p.faiths = faiths;
     p.banished = banished.into();
     p.leader_barrier_charges = s.leader_barrier_charges;
+    p.leader_damaged_this_turn = s.leader_damaged_this_turn;
     p.followers_evolved_this_match = s.followers_evolved_this_match;
     if let Some(coop) = s.cooperation {
         p.cooperation = coop;

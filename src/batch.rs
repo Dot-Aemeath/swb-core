@@ -43,6 +43,63 @@ impl Hasher for IdentityHasher {
 
 type VisitedMap = HashMap<u64, [u64; 2], BuildHasherDefault<IdentityHasher>>;
 
+const INLINE_VISITED: usize = 8;
+
+/// Small inline table for per-turn anti-loop states, spilling to a HashMap
+/// only on unusually long turns (>8 distinct states). Zero heap allocation on
+/// common turns.
+struct VisitedTable {
+    inline: [(u64, [u64; 2]); INLINE_VISITED],
+    len: u8,
+    overflow: Option<VisitedMap>,
+}
+
+impl Default for VisitedTable {
+    fn default() -> Self {
+        Self { inline: [(0, [0; 2]); INLINE_VISITED], len: 0, overflow: None }
+    }
+}
+
+impl VisitedTable {
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        if let Some(map) = &mut self.overflow {
+            map.clear();
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: u64) -> Option<&[u64; 2]> {
+        for &(k, ref v) in &self.inline[..self.len as usize] {
+            if k == key {
+                return Some(v);
+            }
+        }
+        self.overflow.as_ref().and_then(|m| m.get(&key))
+    }
+
+    #[inline]
+    fn record(&mut self, key: u64, act: usize) {
+        let n = self.len as usize;
+        for &mut (k, ref mut v) in &mut self.inline[..n] {
+            if k == key {
+                bit_set(v, act);
+                return;
+            }
+        }
+        if n < INLINE_VISITED {
+            let mut bits = [0u64; 2];
+            bit_set(&mut bits, act);
+            self.inline[n] = (key, bits);
+            self.len = (n + 1) as u8;
+            return;
+        }
+        let map = self.overflow.get_or_insert_with(VisitedMap::default);
+        bit_set(map.entry(key).or_default(), act);
+    }
+}
+
 pub struct Slot {
     pub env: Env,
     pub seed: u64,
@@ -56,7 +113,7 @@ pub struct Slot {
     /// A failed reset/encoder may leave an unfinished game. No further
     /// steps are accepted for this row until reset or reconfiguration.
     needs_reset: bool,
-    visited: VisitedMap,
+    visited: VisitedTable,
     pub last_hash: u64,
 }
 
@@ -71,7 +128,7 @@ impl Slot {
             terminal_turn: None,
             turn_key: (-1, -1, -1),
             needs_reset: false,
-            visited: VisitedMap::default(),
+            visited: VisitedTable::default(),
             last_hash: 0,
         }
     }
@@ -107,7 +164,7 @@ impl Slot {
         *reward = 0.0;
         *done = 0;
         if anti_loop && self.last_hash != 0 && act >= 0 {
-            bit_set(self.visited.entry(self.last_hash).or_default(), act as usize);
+            self.visited.record(self.last_hash, act as usize);
         }
         let action = usize::try_from(act).unwrap_or(ACTION_SIZE);
         let finished = match self.env.step(action) {
@@ -149,13 +206,16 @@ fn write_obs_mask(
     oracle_out: Option<&mut [u8]>,
     mask_out: &mut [u8],
 ) -> Result<(), EngineError> {
-    let m = s.env.action_mask()?;
-    let mut legal_cnt = 0usize;
-    for (o, bit) in mask_out.iter_mut().zip(m.iter()) {
-        let v = *bit as u8;
-        *o = v;
-        legal_cnt += v as usize;
-    }
+    let legal_cnt = {
+        let m = s.env.action_mask_ref()?;
+        let mut cnt = 0usize;
+        for (o, &bit) in mask_out.iter_mut().zip(m.iter()) {
+            let v = bit as u8;
+            *o = v;
+            cnt += v as usize;
+        }
+        cnt
+    };
     let dp = s.env.decision_player();
     let enc_res: Result<(), EngineError> = match b.obs_format {
         ObsFormat::V2 => obs::encode_with_page(&s.env.core, dp, s.env.graveyard_page, obs_out),
@@ -191,7 +251,7 @@ fn write_obs_mask(
         // decision as presented, before clearing any tried bits.
         let h = xxh64_round(obs_hash(obs_out), obs_hash(mask_out));
         s.last_hash = h;
-        if let Some(tried) = s.visited.get(&h) {
+        if let Some(tried) = s.visited.get(h) {
             let remaining = mask_out.iter().enumerate().filter(|&(a, &legal)| legal != 0 && !bit_get(tried, a)).count();
             if remaining > 0 && remaining < legal_cnt {
                 for (a, bit) in mask_out.iter_mut().enumerate() {

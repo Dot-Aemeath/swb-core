@@ -18,6 +18,7 @@ str_enum!(PassiveKind {
 pub struct CardPassive {
     pub card_id: i64,
     pub kind: PassiveKind,
+    #[serde(default)]
     pub amount: i64,
     #[serde(default)]
     pub keyword: Option<Str>,

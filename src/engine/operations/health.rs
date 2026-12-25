@@ -16,8 +16,8 @@ impl Engine {
             self.note_unique_payoff(controller, effect);
         }
         // Official Shadowverse WB fires LeaderHealed even at full HP (actual == 0)
-        // whenever a positive heal is executed (verified live in replay 10b3f9f780
-        // Steps 34/35/61: 10563110 至圣威仪, 10961110 条规成员, 10361120 圣骑士团员).
+        // whenever a positive heal is executed (verified in a recorded match,
+        // 10563110 至圣威仪, 10961110 条规成员, 10361120 圣骑士团员).
         if effect.amount > 0 {
             let mut ev = GameEvent::new(EventType::LeaderHealed, ti);
             ev.source_id = source_entity_id;

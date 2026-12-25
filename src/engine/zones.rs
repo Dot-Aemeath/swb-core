@@ -237,9 +237,11 @@ impl Engine {
                 }
                 None
             }
-            ListenerZone::Hand => {
-                p.hand.iter().find(|c| c.entity_id == entity_id && c.card_id() == card_id).map(|c| c.definition)
-            }
+            ListenerZone::Hand => p
+                .hand
+                .iter()
+                .find(|c| c.entity_id == entity_id && c.card_id() == card_id && oid.is_none_or(|id| c.form == id))
+                .map(|c| c.definition),
             ListenerZone::LeaderArea => {
                 let present = p.emblems.iter().any(|e| e.entity_id == entity_id && e.source_card_id() == card_id)
                     || p.faiths.iter().any(|f| f.entity_id == entity_id && f.source_card_id() == card_id);

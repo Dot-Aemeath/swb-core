@@ -85,6 +85,7 @@ impl Engine {
         let previous_origin = c.source_origin.unwrap_or(c.origin);
         let fused: Vec<i64> = if preserve_fused { c.fused_material_ids.clone() } else { vec![] };
         c.definition = replacement;
+        c.form += 1;
         c.cost_modifiers.clear();
         c.stat_modifiers.clear();
         c.permanent_keywords = 0;

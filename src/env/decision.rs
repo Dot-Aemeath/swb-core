@@ -48,6 +48,8 @@ fn encode(position: Position) -> Option<usize> {
 pub(super) struct Decision {
     stamp: Option<(i64, usize, bool)>,
     mask: Mask,
+    /// Direct O(1) action -> index into `commands` (`NOT_ENCODED` if absent).
+    cmd_slot: [u8; ACTION_SIZE],
     enhance_mask: Option<u16>,
     commands: Vec<Command>,
     indices: Vec<u8>,
@@ -55,17 +57,34 @@ pub(super) struct Decision {
 
 impl Decision {
     pub(super) fn new() -> Self {
-        Self { stamp: None, mask: [false; ACTION_SIZE], enhance_mask: None, commands: Vec::new(), indices: Vec::new() }
+        Self {
+            stamp: None,
+            mask: [false; ACTION_SIZE],
+            cmd_slot: [NOT_ENCODED; ACTION_SIZE],
+            enhance_mask: None,
+            commands: Vec::new(),
+            indices: Vec::new(),
+        }
     }
 
+    #[inline]
     fn lookup(&self, action: usize) -> Option<&Command> {
-        let i = self.indices.iter().position(|&a| a as usize == action)?;
-        self.commands.get(i)
+        let idx = *self.cmd_slot.get(action)?;
+        if idx == NOT_ENCODED {
+            None
+        } else {
+            self.commands.get(idx as usize)
+        }
     }
 
     pub(super) fn invalidate(&mut self) {
         self.stamp = None;
         self.enhance_mask = None;
+        for &a in &self.indices {
+            if (a as usize) < ACTION_SIZE {
+                self.cmd_slot[a as usize] = NOT_ENCODED;
+            }
+        }
         self.commands.clear();
         self.indices.clear();
     }
@@ -118,8 +137,12 @@ impl Env {
                 let track_enhance = self.core.state.pending_choice().is_none();
                 self.core.visit_legal_with_enhance(track_enhance.then_some(&mut em), |position, command| {
                     let action = encode(position);
+                    let pos = cache.commands.len();
                     if let Some(i) = action {
                         cache.mask[i] = true;
+                        if cache.cmd_slot[i] == NOT_ENCODED && pos < NOT_ENCODED as usize {
+                            cache.cmd_slot[i] = pos as u8;
+                        }
                     }
                     cache.indices.push(action.map_or(NOT_ENCODED, |a| a as u8));
                     cache.commands.push(command);
@@ -184,6 +207,12 @@ impl Env {
     pub fn action_mask(&mut self) -> Result<Mask, EngineError> {
         self.prepare_decision()?;
         Ok(self.decision.mask)
+    }
+
+    #[inline]
+    pub(crate) fn action_mask_ref(&mut self) -> Result<&Mask, EngineError> {
+        self.prepare_decision()?;
+        Ok(&self.decision.mask)
     }
 
     pub fn legal_commands_cached(&mut self) -> Result<&[Command], EngineError> {

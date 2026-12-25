@@ -33,6 +33,22 @@ impl DrawPile {
             indices
         })
     }
+
+    /// Pop the top card while incrementally updating the cached sorted view
+    /// instead of discarding and re-sorting the entire deck on every draw.
+    pub fn pop_card(&mut self) -> Option<DeckEntry> {
+        let cards = Arc::make_mut(&mut self.0);
+        let entry = cards.entries.pop()?;
+        if let Some(sorted) = cards.sorted.get_mut() {
+            let key = entry.card.index.min(u16::MAX as u32) as u16;
+            if let Ok(pos) = sorted.binary_search(&key) {
+                sorted.remove(pos);
+            } else {
+                cards.sorted.take();
+            }
+        }
+        Some(entry)
+    }
 }
 
 impl PartialEq for DrawPile {

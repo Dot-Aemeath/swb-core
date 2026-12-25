@@ -54,6 +54,14 @@ pub fn evaluate_expression(expr: Option<&ValueExpression>, ctx: Option<&EvalCont
             .iter()
             .filter(|c| expr.card_filter.as_ref().is_none_or(|f| hand_filter_matches_card(f, c.definition)))
             .count() as i64,
+        E::ControllerDeckCount => player
+            .deck
+            .iter()
+            .filter(|d| expr.card_filter.as_ref().is_none_or(|f| hand_filter_matches_card(f, d.card)))
+            .count() as i64,
+        E::ControllerHealth => ctx.health_override.unwrap_or(player.health),
+        E::OpponentHealth => opponent.health,
+        E::SourceEmblemCountdown => ctx.source_emblem_countdown,
         E::ControllerEmblemCount => player.emblems.len() as i64,
         E::SourceFusionDistinctNameCount => ctx.source_fusion_distinct_name_count,
         E::SourceSpellboostCount => ctx.source_spellboost_count,

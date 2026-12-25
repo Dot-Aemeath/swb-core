@@ -2,7 +2,6 @@
 //! The material owner and the current holder can differ after copying.
 use crate::bundle::bundle;
 use crate::state::{FusionMaterial, GameState};
-use crate::types::{ExprType, Trigger};
 
 fn visible<'a>(state: &'a GameState, viewer: i64, ids: &'a [i64]) -> impl Iterator<Item = &'a FusionMaterial> {
     ids.iter().filter_map(move |id| {
@@ -14,17 +13,14 @@ fn visible<'a>(state: &'a GameState, viewer: i64, ids: &'a [i64]) -> impl Iterat
     })
 }
 
-fn counts_names(cid: i64) -> bool {
-    [Trigger::Fanfare, Trigger::Play, Trigger::Evolve, Trigger::SuperEvolve].into_iter().any(|trigger| {
-        bundle()
-            .operations_for(cid, trigger)
-            .iter()
-            .any(|op| op.amount_expr.as_ref().is_some_and(|x| x.etype == ExprType::SourceFusionDistinctNameCount))
-    })
-}
-
 pub(crate) fn progress(state: &GameState, viewer: i64, cid: i64, ids: &[i64]) -> u8 {
     if ids.is_empty() {
+        return 0;
+    }
+    let Some(card) = bundle().card(cid) else {
+        return 0;
+    };
+    if !card.flags.fusion {
         return 0;
     }
     let Some(form) = bundle().fusion_for(cid) else {
@@ -41,7 +37,7 @@ pub(crate) fn progress(state: &GameState, viewer: i64, cid: i64, ids: &[i64]) ->
         }
         return mask;
     }
-    if !counts_names(cid) {
+    if !card.flags.counts_fusion_names {
         return 0;
     }
     // Match name identity, including reprints. Unseen copies provide
@@ -64,7 +60,9 @@ pub(crate) fn hand(state: &GameState, viewer: i64) -> [u8; 9] {
     let mut marks = [0; 9];
     let hand = &state.players[viewer as usize].hand;
     for (mark, c) in marks.iter_mut().zip(hand) {
-        *mark = progress(state, viewer, c.card_id(), &c.fused_material_ids);
+        if !c.fused_material_ids.is_empty() {
+            *mark = progress(state, viewer, c.card_id(), &c.fused_material_ids);
+        }
     }
     let Some(req) = state.pending_choice().filter(|r| r.player_index == viewer) else {
         return marks;
@@ -72,7 +70,7 @@ pub(crate) fn hand(state: &GameState, viewer: i64) -> [u8; 9] {
     let Some(subject) = req.fusion_source_slot(hand).map(|i| &hand[i]) else {
         return marks;
     };
-    if !counts_names(subject.card_id()) {
+    if !subject.definition.flags.counts_fusion_names {
         return marks;
     }
     let ids = &subject.fused_material_ids;

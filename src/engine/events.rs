@@ -19,9 +19,9 @@ enum Stage {
 
 #[derive(Clone)]
 pub(crate) struct PendingEvent {
-    event: GameEvent,
+    pub(super) event: GameEvent,
     next: Stage,
-    remaining: VecDeque<GameEvent>,
+    pub(super) remaining: VecDeque<GameEvent>,
 }
 
 impl PendingEvent {
@@ -119,7 +119,9 @@ impl Engine {
                         continue;
                     }
                 }
-                if self.state.players.get(ev.player_index as usize).is_some_and(|p| !p.faiths.is_empty()) {
+                if ev.faith_sources.as_deref().is_none_or(|fs| !fs.is_empty())
+                    && self.state.players.get(ev.player_index as usize).is_some_and(|p| !p.faiths.is_empty())
+                {
                     let trigger = match ev.etype {
                         EventType::CardPlayed if self.event_is_enhanced_card_play(&ev) => Some(FaithTrigger::CardEnhanced),
                         EventType::FollowerSummoned => Some(FaithTrigger::FollowerSummoned),
@@ -131,6 +133,20 @@ impl Engine {
                     if let Some(trigger) = trigger {
                         self.advance_faiths_for_event(ev.player_index, trigger, &ev)?;
                     }
+                }
+                if self.state.pending_choice().is_none()
+                    && ev.copy_slots.is_empty()
+                    && ev.listener_sources.as_deref().is_some_and(<[_]>::is_empty)
+                    && ev.emblem_sources.as_deref().is_some_and(<[_]>::is_empty)
+                    && !matches!(
+                        ev.etype,
+                        EventType::AttackDeclared
+                            | EventType::CombatStarted
+                            | EventType::FollowerEvolved
+                            | EventType::FollowerSuperEvolved
+                    )
+                {
+                    continue;
                 }
                 if let Some(next) = self.dispatch_stages(&ev, Stage::Source)? {
                     let remaining = std::mem::take(&mut self.state.event_queue);
@@ -194,19 +210,23 @@ impl Engine {
                     stage = Stage::Listeners;
                 }
                 Stage::Listeners => {
-                    self.dispatch_card_listeners(ev)?;
+                    if !ev.copy_slots.is_empty() || !ev.listener_sources.as_deref().is_some_and(<[_]>::is_empty) {
+                        self.dispatch_card_listeners(ev)?;
+                    }
                     stage = Stage::Emblems;
                 }
                 Stage::Emblems => {
-                    if let Some(trigger) = Self::emblem_trigger_for_event(ev) {
-                        self.dispatch_emblem_triggers(
-                            trigger,
-                            Some(ev.player_index),
-                            ev.source_id,
-                            Some(&ev.metadata),
-                            ev.emblem_sources.as_deref(),
-                            false,
-                        )?;
+                    if !ev.emblem_sources.as_deref().is_some_and(<[_]>::is_empty) {
+                        if let Some(trigger) = Self::emblem_trigger_for_event(ev) {
+                            self.dispatch_emblem_triggers(
+                                trigger,
+                                Some(ev.player_index),
+                                ev.source_id,
+                                Some(&ev.metadata),
+                                ev.emblem_sources.as_deref(),
+                                false,
+                            )?;
+                        }
                     }
                     stage = Stage::Complete;
                 }

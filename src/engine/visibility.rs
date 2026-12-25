@@ -254,7 +254,11 @@ impl Engine {
             {
                 return
             }
-            1..=3 => md.get("card_id").and_then(|v| v.as_int()).and_then(|c| rb().card(c)),
+            1 => match md.get("card") {
+                Some(Val::Card(c)) => Some(*c),
+                _ => md.get("card_id").and_then(|v| v.as_int()).and_then(|c| rb().card(c)),
+            },
+            2..=3 => md.get("card_id").and_then(|v| v.as_int()).and_then(|c| rb().card(c)),
             _ => match md.get("source") {
                 Some(Val::Board(b)) => Some(b.card),
                 _ => None,

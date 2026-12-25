@@ -182,11 +182,13 @@ fn c8(x: i64) -> u8 {
     x.clamp(0, 255) as u8
 }
 
+#[inline(always)]
 fn put_u16(buf: &mut [u8], at: usize, v: u32) {
     let v = v.min(u16::MAX as u32) as u16;
     buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
 }
 
+#[inline]
 fn encode_hand_slot(c: &HandCard, out: &mut [u8], b: usize, turns_started: i64) {
     put_u16(out, b, c.definition.index + 1);
     out[b + 2] = c8(c.current_cost());
@@ -201,9 +203,11 @@ fn encode_hand_slot(c: &HandCard, out: &mut [u8], b: usize, turns_started: i64) 
     out[b + 7] = c8(c.union_burst_gauge(turns_started));
 }
 
+#[inline]
 fn encode_sorted_deck_bag(deck: &DrawPile, out: &mut [u8]) {
-    for (i, &index) in deck.sorted_indices().iter().take(V3_DECK_SLOTS).enumerate() {
-        put_u16(out, i * 2, u32::from(index.saturating_add(1)));
+    let sorted = deck.sorted_indices();
+    for (dst, &index) in out.chunks_exact_mut(2).take(V3_DECK_SLOTS).zip(sorted.iter()) {
+        dst.copy_from_slice(&index.saturating_add(1).to_le_bytes());
     }
 }
 

@@ -5,6 +5,14 @@ use super::*;
 use HandLink::{Banished, Pair, Returned, Shown, Unpaired};
 
 pub(super) const MAX_ROWS: usize = 512;
+const MAX_WIDTH: usize = 16;
+
+/// Joint evidence which outgrows the bounds is dropped as a whole. Never
+/// keep a subset of the possible arrangements.
+pub(super) fn store_links(p: &mut PlayerState, rows: Vec<Vec<HandLink>>) {
+    let fits = rows.len() <= MAX_ROWS && rows.iter().all(|r| r.len() <= MAX_WIDTH);
+    p.hand_links = if fits { rows.into() } else { Default::default() };
+}
 
 // Modifier IDs are allocated separately even for two recipients of
 // the same effect. Only the public values survive a live round trip.
@@ -253,7 +261,7 @@ impl Engine {
         rows.dedup();
         let p = self.pm(owner);
         p.retire_hand_span();
-        p.hand_links = rows.into();
+        store_links(p, rows);
     }
 
     /// Private hand returns and banishes omit the target, including when
@@ -317,7 +325,7 @@ impl Engine {
             h.public_known = false;
         }
         self.obscure_hand_exit(owner, index, false);
-        self.pm(owner).hand_links = next.into();
+        store_links(self.pm(owner), next);
         candidates
     }
 
@@ -383,7 +391,7 @@ impl Engine {
         if next.iter().flatten().all(|&cell| cell == Unpaired) {
             next.clear();
         }
-        self.pm(owner).hand_links = next.into();
+        store_links(self.pm(owner), next);
         accounted
     }
 }

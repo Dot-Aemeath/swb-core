@@ -130,6 +130,7 @@ pub fn evaluate_condition(cond: &Condition, ctx: Option<&EvalContext>) -> bool {
         C::ControllerHealthAtMost => ctx.health_override.unwrap_or(player.health) <= cond.value,
         C::ControllerHealthAtLeast => ctx.health_override.unwrap_or(player.health) >= cond.value,
         C::ControllerHealthGreaterThanOpponent => ctx.health_override.unwrap_or(player.health) > opponent.health,
+        C::ControllerLeaderDamagedThisTurn => player.leader_damaged_this_turn,
         C::OpponentHealthAtMost => opponent.health <= cond.value,
         C::OpponentHealthAtLeast => opponent.health >= cond.value,
         C::ControllerBoardCountAtLeast => player.board.len() as i64 >= cond.value,

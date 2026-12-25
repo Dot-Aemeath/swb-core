@@ -230,7 +230,7 @@ impl Engine {
                 return Ok(false);
             }
             match next.kind {
-                EffectKind::RemoveLastWords => return Ok(true),
+                EffectKind::RemoveLastWords | EffectKind::AddTribe => return Ok(true),
                 EffectKind::BuffUnit | EffectKind::AddKeyword => {}
                 _ => return Ok(false),
             }

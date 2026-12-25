@@ -8,7 +8,8 @@ use super::*;
 ///   [176, 256) reserved (0)
 pub fn encode_oracle(e: &Engine, perspective: i64, out: &mut [u8]) -> Result<(), EngineError> {
     validate_output(perspective, out.len(), ORACLE_OBS_SIZE, "oracle")?;
-    out[..ORACLE_OBS_SIZE].fill(0);
+    let out: &mut [u8; ORACLE_OBS_SIZE] = (&mut out[..ORACLE_OBS_SIZE]).try_into().unwrap();
+    out.fill(0);
     let st = &e.state;
     let me = &st.players[perspective as usize];
     let op = &st.players[(1 - perspective) as usize];

@@ -61,11 +61,22 @@ pub(crate) fn hand_runtime(c: &HandCard) -> u8 {
 // turn's legal targets even when the unit has no attacks left right now.
 const _: () = assert!(Rt::ALL.len() <= 9);
 
-pub(crate) fn attack_bans(u: &Unit, active: i64) -> u8 {
+#[inline]
+pub(crate) fn attack_bans(u: &Unit, active: i64, owner_max_mana: i64) -> u8 {
+    if u.attack_restrictions.is_empty() {
+        return 0;
+    }
     use AttackRestriction::*;
     use ModifierDuration::*;
     let (mut units, mut leader) = (0, 0);
     for m in &u.attack_restrictions {
+        if m.restriction == CannotAttackUnlessOverflow {
+            if owner_max_mana < 7 {
+                units = 3;
+                leader = 3;
+            }
+            continue;
+        }
         let through = match (m.lifetime.duration(), m.lifetime.player()) {
             (UntilEndOfTurn | UntilEndOfControllerTurn | UntilEndOfOpponentTurn, Some(pi)) => {
                 if pi == active {
@@ -95,7 +106,11 @@ pub(crate) fn attack_bans(u: &Unit, active: i64) -> u8 {
 
 /// Grants of the same duration take the maximum, never add. Zero for
 /// an ordinary one-attack unit keeps old observations a valid baseline.
+#[inline]
 pub(crate) fn attack_limits(u: &Unit) -> u8 {
+    if u.attack_capacity_modifiers.is_empty() {
+        return 0;
+    }
     let mut permanent = 1;
     let mut temporary = 1;
     for m in &u.attack_capacity_modifiers {

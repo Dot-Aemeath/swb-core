@@ -91,11 +91,16 @@ impl Engine {
         } else {
             self.state.active_player()
         };
+        let rules = rb();
+        let check_board = Self::matches_listener_event(ev, |ty| rules.has_zone_listener_event(ListenerZone::Board, ty));
+        let check_hand = Self::matches_listener_event(ev, |ty| rules.has_zone_listener_event(ListenerZone::Hand, ty));
+        let check_leader =
+            Self::matches_listener_event(ev, |ty| rules.has_zone_listener_event(ListenerZone::LeaderArea, ty));
         let mut records = vec![];
         for owner in [active, 1 - active] {
             let p = self.p(owner);
             let mut collect = |zone: ListenerZone, seq: i64, sub: i64, eid: i64, card: Card, oid: u64| {
-                if !Self::matches_listener_event(ev, |ty| card.listens_to(ty)) {
+                if !card.has_listeners || !Self::matches_listener_event(ev, |ty| card.listens_in_zone(zone, ty)) {
                     return;
                 }
                 let source = ListenerSource { owner, zone, entity: eid, card, oid };
@@ -107,7 +112,7 @@ impl Engine {
                     ListenerZone::Hand => 1,
                     ListenerZone::LeaderArea => 2,
                 };
-                for (di, &d) in rb().listeners_for(card.card_id).iter().enumerate() {
+                for (di, &d) in rules.listeners_for(card.card_id).iter().enumerate() {
                     if d.zone != zone
                         || !Self::matches_listener_event(ev, |ty| d.event == ty)
                         || !Self::listener_scope_matches(owner, d, ev, active, eid)
@@ -130,13 +135,17 @@ impl Engine {
                     });
                 }
             };
-            for (i, e) in p.board.iter().enumerate() {
-                collect(ListenerZone::Board, i as i64, 0, e.entity_id(), e.definition(), e.oid());
+            if check_board {
+                for (i, e) in p.board.iter().enumerate() {
+                    collect(ListenerZone::Board, i as i64, 0, e.entity_id(), e.definition(), e.oid());
+                }
             }
-            for (i, c) in p.hand.iter().enumerate() {
-                collect(ListenerZone::Hand, i as i64, 0, c.entity_id, c.definition, 0);
+            if check_hand {
+                for (i, c) in p.hand.iter().enumerate() {
+                    collect(ListenerZone::Hand, i as i64, 0, c.entity_id, c.definition, c.form);
+                }
             }
-            if !p.emblems.is_empty() || !p.faiths.is_empty() {
+            if check_leader && (!p.emblems.is_empty() || !p.faiths.is_empty()) {
                 for (seq, sub, eid) in self.leader_area_listener_sources(owner) {
                     if let Some(card) = self
                         .leader_area_card_id(owner, eid)
@@ -150,8 +159,43 @@ impl Engine {
         records
     }
 
+    #[cfg(feature = "search")]
+    /// Pending events name the hand cards that may still react. After a
+    /// redraw those names must come from the sampled hand. Keeping the real
+    /// ones would let a search tell a correct guess from a wrong one.
+    pub(crate) fn resample_hand_listeners(&mut self, owner: i64) {
+        let state = &mut self.state;
+        let hidden: Vec<ListenerSource> = state.players[owner as usize]
+            .hand
+            .iter()
+            .filter(|c| !c.public_known)
+            .map(|c| ListenerSource::hand(owner, c))
+            .collect();
+        let unseen = |s: &ListenerSource| {
+            s.owner == owner && s.zone == ListenerZone::Hand && hidden.iter().any(|h| h.entity == s.entity)
+        };
+        let renew = |ev: &mut GameEvent| {
+            let Some(mut sources) = ev.listener_sources.take() else { return };
+            sources.retain(|s| !unseen(s));
+            sources.extend(hidden.iter().filter(|s| {
+                s.entity < ev.hand_limit
+                    && s.card.has_listeners
+                    && Self::matches_listener_event(ev, |ty| s.card.listens_in_zone(ListenerZone::Hand, ty))
+            }));
+            ev.listener_sources = Some(sources);
+        };
+        let work = &mut self.resolution;
+        state.event_queue.iter_mut().for_each(renew);
+        state.effect_stack.iter_mut().flat_map(|f| f.deferred_events.iter_mut()).for_each(renew);
+        work.suspended_event_stack.iter_mut().flat_map(|p| p.remaining.iter_mut().chain([&mut p.event])).for_each(renew);
+        work.deferred_departures.iter_mut().map(|(_, ev)| ev).for_each(renew);
+        work.deferred_start_summons.iter_mut().flatten().for_each(renew);
+        // Reactions already declared belong to the real cards.
+        work.listener_batches.for_each(|b| b.records.retain(|r| !unseen(&r.source)));
+    }
+
     pub fn dispatch_card_listeners(&mut self, ev: &GameEvent) -> RuleResult {
-        if !ev.copy_slots.is_empty() {
+        if !ev.copy_slots.is_empty() && !self.terminated() {
             self.record_copy_listeners(ev);
         }
         let records = self.listener_source_records(ev);

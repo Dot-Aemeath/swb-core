@@ -275,7 +275,71 @@ impl Server {
 
     fn evaluate(&self, py: Python<'_>, reqs: &[Arc<Request>], res: &mut Vec<(Vec<f32>, Vec<f32>)>) -> PyResult<()> {
         let actions = if self.has_policy() { ACTION_SIZE } else { 0 };
+        let width = self.layout.width();
         res.extend(reqs.iter().map(|r| (vec![0f32; r.n], vec![0f32; r.n * actions])));
+        // Fast path: single request fitting in one forward chunk (100% of M1 steps).
+        if reqs.len() == 1 && reqs[0].n <= self.cap {
+            let req = &reqs[0];
+            let n = req.n;
+            {
+                let mut rw = self.obs.bind(py).try_readwrite()?;
+                let buf = rw.as_slice_mut()?;
+                if buf.len() < n * width {
+                    return Err(PyValueError::new_err("obs_buf shrank during evaluation"));
+                }
+                buf[..n * width].copy_from_slice(&req.obs[..n * width]);
+                if let Some(mask_arr) = &self.masks {
+                    let mut mask_rw = mask_arr.bind(py).try_readwrite()?;
+                    let masks = mask_rw.as_slice_mut()?;
+                    if masks.len() < n * ACTION_SIZE {
+                        return Err(PyValueError::new_err("mask_buf shrank during evaluation"));
+                    }
+                    let src_mask = req
+                        .masks
+                        .get(..n * ACTION_SIZE)
+                        .ok_or_else(|| PyValueError::new_err("network request missing legal mask"))?;
+                    masks[..n * ACTION_SIZE].copy_from_slice(src_mask);
+                }
+                let mut values = self.val.bind(py).try_readwrite()?;
+                values
+                    .as_slice_mut()?
+                    .get_mut(..n)
+                    .ok_or_else(|| PyValueError::new_err("val_buf shrank during evaluation"))?
+                    .fill(f32::NAN);
+                if let Some(l) = &self.logits {
+                    let mut logits = l.bind(py).try_readwrite()?;
+                    logits
+                        .as_slice_mut()?
+                        .get_mut(..n * actions)
+                        .ok_or_else(|| PyValueError::new_err("logits_buf shrank during evaluation"))?
+                        .fill(f32::NAN);
+                }
+            }
+            self.func.call1(py, (n,))?;
+            let vro = self.val.bind(py).try_readonly()?;
+            let vals = vro.as_slice()?.get(..n).ok_or_else(|| PyValueError::new_err("val_buf shrank during evaluation"))?;
+            if vals.iter().any(|v| !v.is_finite()) {
+                return Err(PyFloatingPointError::new_err("non-finite value in val_buf"));
+            }
+            res[0].0.copy_from_slice(vals);
+            if let Some(l) = &self.logits {
+                let lro = l.bind(py).try_readonly()?;
+                let lg = lro
+                    .as_slice()?
+                    .get(..n * actions)
+                    .ok_or_else(|| PyValueError::new_err("logits_buf shrank during evaluation"))?;
+                if lg.iter().any(|v| !v.is_finite()) {
+                    return Err(PyFloatingPointError::new_err("non-finite value in logits_buf"));
+                }
+                res[0].1.copy_from_slice(lg);
+            }
+            let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            s.calls += 1;
+            s.rows += n as u64;
+            s.requests += 1;
+            s.max_rows = s.max_rows.max(n as u64);
+            return Ok(());
+        }
         let rows: Vec<(usize, usize)> = reqs.iter().enumerate().flat_map(|(i, r)| (0..r.n).map(move |j| (i, j))).collect();
         let mut calls = 0u64;
         let mut max_rows = 0u64;
@@ -352,6 +416,17 @@ impl Server {
         s.requests += reqs.len() as u64;
         s.max_rows = s.max_rows.max(max_rows);
         Ok(())
+    }
+
+    /// Runs single-submitter `work` directly without spawning a scoped OS thread
+    /// or waiting on `min_rows`/`max_wait`: releases the GIL for Rust compute and
+    /// acquires the GIL synchronously only during `func(n)`.
+    pub fn serve_direct<R: Send>(&self, py: Python<'_>, work: impl FnOnce() -> R + Send) -> PyResult<R> {
+        let session = self.begin()?;
+        self.serving.store(false, Ordering::Release);
+        let result = py.allow_threads(|| catch_unwind(AssertUnwindSafe(work)));
+        session.finish()?;
+        Ok(result.unwrap_or_else(|e| resume_unwind(e)))
     }
 
     /// Runs `work` on a scoped thread while this (Python) thread serves its

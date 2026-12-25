@@ -25,6 +25,9 @@ fn source_required_self_target(kind: EffectKind) -> bool {
             | RemoveLastWords
             | GrantAttacksPerTurn
             | GrantTurnEndAbility
+            | GrantAttackAbility
+            | GrantIgnoresWard
+            | AddTribe
             | GrantTurnEndBanish
             | SummonExactCopy
             | Transform
@@ -98,6 +101,11 @@ impl Engine {
         c.source_fusion_distinct_name_count = names.len() as i64;
         c.source_spellboost_count = f.source_spellboost_count;
         c.source_cost = f.source_cost;
+        let emblem_eid = f.emblem_activation_entity_id.or(f.expiring_emblem_entity_id).or(f.source_entity_id);
+        c.source_emblem_countdown = emblem_eid
+            .and_then(|eid| self.p(f.controller).emblems.iter().find(|e| e.entity_id == eid))
+            .and_then(|e| e.countdown)
+            .unwrap_or(0);
         c.distributed_value = f.distributed_value;
         c.listener_activation_count = f.listener_activation_count;
         c.event_source_entity_id = f.event_source_entity_id;

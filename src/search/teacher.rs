@@ -398,14 +398,12 @@ fn worlds_values(
     let replies = if reply_roots.is_empty() {
         vec![]
     } else {
-        try_plan_many(&reply_roots, ev, &cfg.reply_plan, pool, &HashSet::new(), stats)?
+        super::plan::reply_scores(&reply_roots, ev, &cfg.reply_plan, pool, &HashSet::new(), stats)?
     };
     let mut reply_of: HashMap<usize, f32> = HashMap::new();
     for (j, &k) in needs.iter().enumerate() {
         // The opponent maximizes its own value; zero-sum for the decider.
-        if let Some(best) =
-            replies[j].iter().map(|r| r.value).fold(None, |m: Option<f32>, x| Some(m.map_or(x, |m| m.max(x))))
-        {
+        if let Some(best) = replies[j].iter().copied().fold(None, |m: Option<f32>, x| Some(m.map_or(x, |m| m.max(x)))) {
             reply_of.insert(k, -best);
         }
     }

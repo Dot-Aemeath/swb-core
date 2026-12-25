@@ -37,8 +37,8 @@ impl Engine {
             return false;
         }
         let fused = a.fused_material_ids.len() as i64;
-        // Proven on official server across 10271210 (replay c94bf9e9f5 Step 27),
-        // 10112210, 10002210, and 10113210 (live matches 184058 & 185408):
+        // Proven on official server across 10271210,
+        // 10112210, 10002210, and 10113210 (recorded matches):
         // self-destruct amulets (`destroy self` first) remain activatable even when
         // downstream target ops have 0 legal targets.
         let has_self_destruct =

@@ -2,23 +2,54 @@
 //! Check identity, turn and deck size before allocating replacement IDs.
 use super::*;
 
+const MULLIGAN_IDS: [&str; 16] = [
+    "mulligan:0",
+    "mulligan:1",
+    "mulligan:2",
+    "mulligan:3",
+    "mulligan:4",
+    "mulligan:5",
+    "mulligan:6",
+    "mulligan:7",
+    "mulligan:8",
+    "mulligan:9",
+    "mulligan:10",
+    "mulligan:11",
+    "mulligan:12",
+    "mulligan:13",
+    "mulligan:14",
+    "mulligan:15",
+];
+
 impl Engine {
     pub(super) fn request_mulligan(&mut self) -> RuleResult {
         let pi = self.current_player();
-        let n = self.p(pi).hand.len();
+        let hand = &self.p(pi).hand;
+        let n = hand.len();
         let mut options = Vec::with_capacity(1 << n);
         for mask in 0..(1usize << n) {
-            let names: Vec<&str> = self
-                .p(pi)
-                .hand
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| mask & (1 << i) != 0)
-                .map(|(_, c)| &*c.definition.name)
-                .collect();
-            let label =
-                if names.is_empty() { "保留全部".to_string() } else { format!("更换：{}", names.join("、")) };
-            options.push(ChoiceOption::simple(format!("mulligan:{mask}"), label));
+            let opt_id: Str = match MULLIGAN_IDS.get(mask) {
+                Some(&id) => Str::S(id),
+                None => format!("mulligan:{mask}").into(),
+            };
+            let label: Str = if mask == 0 {
+                Str::S("保留全部")
+            } else {
+                let mut s = String::with_capacity(48);
+                s.push_str("更换：");
+                let mut first = true;
+                for (i, c) in hand.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        if !first {
+                            s.push('、');
+                        }
+                        s.push_str(&c.definition.name);
+                        first = false;
+                    }
+                }
+                s.into()
+            };
+            options.push(ChoiceOption::simple(opt_id, label));
         }
         let rid = self.allocate_choice_request_id();
         self.state.present_choice(ChoiceRequest {

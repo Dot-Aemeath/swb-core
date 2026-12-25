@@ -4,6 +4,7 @@
 //! what the upstream engine uses. Every helper reproduces the exact number of
 //! underlying `genrand_uint32` calls that CPython makes.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 const N: usize = 624;
@@ -12,15 +13,28 @@ const MATRIX_A: u32 = 0x9908_b0df;
 const UPPER_MASK: u32 = 0x8000_0000;
 const LOWER_MASK: u32 = 0x7fff_ffff;
 
+struct MtBlock {
+    words: [u32; N],
+    digest: AtomicU64,
+    digest_ready: AtomicBool,
+}
+
+impl Clone for MtBlock {
+    fn clone(&self) -> Self {
+        Self {
+            words: self.words,
+            digest: AtomicU64::new(self.digest.load(Ordering::Relaxed)),
+            digest_ready: AtomicBool::new(self.digest_ready.load(Ordering::Relaxed)),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Mt19937 {
     // Each branch advances its own cursor. The 624 words are shared
     // until a twist, reseed or explicit state restoration.
-    mt: Arc<[u32; N]>,
+    mt: Arc<MtBlock>,
     index: usize,
-    // Search checks the digest at each node. The block stays constant
-    // between twists, so only the final index needs hashing on every draw.
-    block_digest: u64,
 }
 
 impl std::fmt::Debug for Mt19937 {
@@ -35,43 +49,79 @@ impl Default for Mt19937 {
     }
 }
 
+const SEED_TABLE: [u32; N] = {
+    let mut mt = [0u32; N];
+    mt[0] = 19_650_218;
+    let mut i = 1usize;
+    while i < N {
+        let prev = mt[i - 1];
+        mt[i] = 1_812_433_253u32.wrapping_mul(prev ^ (prev >> 30)).wrapping_add(i as u32);
+        i += 1;
+    }
+    mt
+};
+
 impl Mt19937 {
     pub fn new(seed: u64) -> Self {
-        let mut rng = Mt19937 { mt: Arc::new([0; N]), index: N, block_digest: 0 };
+        let mut rng = Mt19937 {
+            mt: Arc::new(MtBlock { words: [0; N], digest: AtomicU64::new(0), digest_ready: AtomicBool::new(false) }),
+            index: N,
+        };
         rng.seed(seed);
         rng
     }
 
-    fn init_genrand(mt: &mut [u32; N], s: u32) {
-        mt[0] = s;
-        for i in 1..N {
-            let prev = mt[i - 1];
-            mt[i] = 1_812_433_253u32.wrapping_mul(prev ^ (prev >> 30)).wrapping_add(i as u32);
-        }
-    }
-
     fn init_by_array(&mut self, key: &[u32]) {
         self.index = N;
-        let mt = Arc::make_mut(&mut self.mt);
-        Self::init_genrand(mt, 19_650_218);
+        let block = Arc::make_mut(&mut self.mt);
+        block.digest_ready.store(false, Ordering::Relaxed);
+        let mt = &mut block.words;
+        mt.copy_from_slice(&SEED_TABLE);
         let mut i = 1usize;
-        let mut j = 0usize;
-        let mut k = N.max(key.len());
-        while k > 0 {
-            let prev = mt[i - 1];
-            mt[i] = (mt[i] ^ (prev ^ (prev >> 30)).wrapping_mul(1_664_525)).wrapping_add(key[j]).wrapping_add(j as u32);
-            i += 1;
-            j += 1;
-            if i >= N {
-                mt[0] = mt[N - 1];
-                i = 1;
+        if key.len() == 1 {
+            let k0 = key[0];
+            for idx in 1..N {
+                let prev = mt[idx - 1];
+                mt[idx] = (mt[idx] ^ (prev ^ (prev >> 30)).wrapping_mul(1_664_525)).wrapping_add(k0);
             }
-            if j >= key.len() {
-                j = 0;
+            mt[0] = mt[N - 1];
+            let prev = mt[0];
+            mt[1] = (mt[1] ^ (prev ^ (prev >> 30)).wrapping_mul(1_664_525)).wrapping_add(k0);
+            i = 2;
+        } else if key.len() == 2 {
+            let k0 = key[0];
+            let k1 = key[1].wrapping_add(1);
+            let mut j = 0usize;
+            for _ in 0..N {
+                let prev = mt[i - 1];
+                let kv = if j == 0 { k0 } else { k1 };
+                mt[i] = (mt[i] ^ (prev ^ (prev >> 30)).wrapping_mul(1_664_525)).wrapping_add(kv);
+                i += 1;
+                j ^= 1;
+                if i >= N {
+                    mt[0] = mt[N - 1];
+                    i = 1;
+                }
             }
-            k -= 1;
+        } else {
+            let mut j = 0usize;
+            let mut k = N.max(key.len());
+            while k > 0 {
+                let prev = mt[i - 1];
+                mt[i] = (mt[i] ^ (prev ^ (prev >> 30)).wrapping_mul(1_664_525)).wrapping_add(key[j]).wrapping_add(j as u32);
+                i += 1;
+                j += 1;
+                if i >= N {
+                    mt[0] = mt[N - 1];
+                    i = 1;
+                }
+                if j >= key.len() {
+                    j = 0;
+                }
+                k -= 1;
+            }
         }
-        k = N - 1;
+        let mut k = N - 1;
         while k > 0 {
             let prev = mt[i - 1];
             mt[i] = (mt[i] ^ (prev ^ (prev >> 30)).wrapping_mul(1_566_083_941)).wrapping_sub(i as u32);
@@ -83,7 +133,6 @@ impl Mt19937 {
             k -= 1;
         }
         mt[0] = 0x8000_0000;
-        self.refresh_digest();
     }
 
     /// `random.seed(n)` for a non-negative integer `n`.
@@ -103,7 +152,9 @@ impl Mt19937 {
     #[inline(never)]
     fn generate(&mut self) {
         let mag01 = [0u32, MATRIX_A];
-        let mt = Arc::make_mut(&mut self.mt);
+        let block = Arc::make_mut(&mut self.mt);
+        block.digest_ready.store(false, Ordering::Relaxed);
+        let mt = &mut block.words;
         let mut kk = 0;
         while kk < N - M {
             let y = (mt[kk] & UPPER_MASK) | (mt[kk + 1] & LOWER_MASK);
@@ -118,7 +169,6 @@ impl Mt19937 {
         let y = (mt[N - 1] & UPPER_MASK) | (mt[0] & LOWER_MASK);
         mt[N - 1] = mt[M - 1] ^ (y >> 1) ^ mag01[(y & 1) as usize];
         self.index = 0;
-        self.refresh_digest();
     }
 
     #[inline]
@@ -126,7 +176,7 @@ impl Mt19937 {
         if self.index >= N {
             self.generate();
         }
-        let mut y = self.mt[self.index];
+        let mut y = self.mt.words[self.index];
         self.index += 1;
         y ^= y >> 11;
         y ^= (y << 7) & 0x9d2c_5680;
@@ -249,32 +299,39 @@ impl Mt19937 {
 
     /// `getstate()[1]`: 624 state words followed by the index.
     pub fn state_words(&self) -> Vec<u64> {
-        let mut out: Vec<u64> = self.mt.iter().map(|&w| w as u64).collect();
+        let mut out: Vec<u64> = self.mt.words.iter().map(|&w| w as u64).collect();
         out.push(self.index as u64);
         out
     }
 
     pub fn set_state_words(&mut self, words: &[u64]) {
         assert_eq!(words.len(), N + 1);
-        for (dst, &word) in Arc::make_mut(&mut self.mt).iter_mut().zip(words) {
+        let block = Arc::make_mut(&mut self.mt);
+        block.digest_ready.store(false, Ordering::Relaxed);
+        for (dst, &word) in block.words.iter_mut().zip(words) {
             *dst = word as u32;
         }
         self.index = words[N] as usize;
-        self.refresh_digest();
     }
 
-    fn refresh_digest(&mut self) {
+    #[inline]
+    fn block_digest(&self) -> u64 {
+        if self.mt.digest_ready.load(Ordering::Acquire) {
+            return self.mt.digest.load(Ordering::Relaxed);
+        }
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &w in self.mt.iter() {
+        for &w in self.mt.words.iter() {
             h ^= w as u64;
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
-        self.block_digest = h;
+        self.mt.digest.store(h, Ordering::Relaxed);
+        self.mt.digest_ready.store(true, Ordering::Release);
+        h
     }
 
     /// Cheap 64-bit digest of the full generator state for fast comparisons.
     pub fn digest(&self) -> u64 {
-        (self.block_digest ^ self.index as u64).wrapping_mul(0x0100_0000_01b3)
+        (self.block_digest() ^ self.index as u64).wrapping_mul(0x0100_0000_01b3)
     }
 }
 

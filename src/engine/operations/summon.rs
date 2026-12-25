@@ -19,6 +19,29 @@ impl Engine {
             }
             return Ok(());
         }
+        if let Some(mode_id) = &effect.summon_mode_id {
+            let mode =
+                rb().modes_for(def.card_id).iter().find(|m| m.is_crystallize() && &m.mode_id == mode_id).ok_or_else(
+                    || EngineError::invariant(format!("Card {} has no crystallize mode {mode_id}", def.card_id)),
+                )?;
+            let origin = origin_for_summoned_card(def);
+            let eid = self.state.allocate_entity_id();
+            let mut a = Amulet::new(def, eid, origin).with_oid(self.new_oid());
+            a.countdown = mode.countdown;
+            a.play_mode_id = Some(mode.mode_id.clone());
+            a.entered_turn = self.turn();
+            self.pm(owner).board.push(BoardCard::Amulet(a));
+            if let Some(tk) = &effect.target_key {
+                self.bind_targets(fid, tk, &[eid], effect, None)?;
+            }
+            let snap = Val::Board(ObjRef::of(self.find_board_entity(Some(eid))?));
+            let mut ev = GameEvent::new(EventType::AmuletEntered, owner);
+            ev.source_id = Some(eid);
+            ev.metadata = dict! {"source" => snap};
+            self.emit(ev);
+            self.initialize_earth_sigil(eid, owner)?;
+            return Ok(());
+        }
         if def.is_follower {
             let origin = origin_for_summoned_card(def);
             let uid = match self.summon_follower_to_board(owner, def, "effect_summon", origin) {

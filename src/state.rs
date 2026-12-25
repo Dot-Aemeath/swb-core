@@ -152,6 +152,7 @@ str_enum!(AttackRestriction {
     CannotAttack = "cannot_attack",
     CannotAttackLeader = "cannot_attack_leader",
     CannotAttackUnits = "cannot_attack_units",
+    CannotAttackUnlessOverflow = "cannot_attack_unless_overflow",
 });
 
 str_enum!(TargetingRestriction {
@@ -188,6 +189,10 @@ pub struct GameState {
     pub destroyed_followers: Hist<DestroyedFollowerRecord>,
     pub destroyed_amulets: Hist<DestroyedAmuletRecord>,
     pub follower_entries: Hist<FollowerEntryRecord>,
+    pub entry_artifacts: [u16; 2],
+    pub entry_subjects: [u8; 2],
+    pub entry_drache: [u8; 2],
+    pub entry_cached_len: usize,
     /// dict[(int,int,int), int] in insertion order.
     pub listener_activation_counts: Hist<((i64, i64, i64), i64)>,
     pub listener_once_per_turn_used: Hist<(i64, i64, i64)>,
@@ -223,6 +228,10 @@ impl GameState {
             destroyed_followers: Default::default(),
             destroyed_amulets: Default::default(),
             follower_entries: Default::default(),
+            entry_artifacts: [0; 2],
+            entry_subjects: [0; 2],
+            entry_drache: [0; 2],
+            entry_cached_len: 0,
             listener_activation_counts: Default::default(),
             listener_once_per_turn_used: Default::default(),
             next_death_sequence: 1,

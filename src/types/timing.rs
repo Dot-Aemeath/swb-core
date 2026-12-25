@@ -73,6 +73,7 @@ str_enum!(EventType {
     BaneTriggered = "bane_triggered",
     DrainHealed = "drain_healed",
     LeaderHealed = "leader_healed",
+    LeaderDamaged = "leader_damaged",
     AmbushLost = "ambush_lost",
     Spellboosted = "spellboosted",
     GraveyardEntered = "graveyard_entered",

@@ -79,8 +79,16 @@ enum Purpose {
 }
 struct Row {
     slot: usize,
-    actions: Vec<u16>,
+    actions: [u16; ACTION_SIZE],
+    actions_len: u8,
     purpose: Purpose,
+}
+
+impl Row {
+    #[inline]
+    fn actions(&self) -> &[u16] {
+        &self.actions[..self.actions_len as usize]
+    }
 }
 
 impl RolloutSlot {
@@ -111,15 +119,21 @@ impl RolloutSlot {
                 save: cfg.horizon >= 3 && cfg.blend_prev > 0.0 && depth >= cfg.horizon - 1 && self.prev_val.is_none(),
             }
         };
-        let actions = if matches!(purpose, Purpose::Play { .. }) || policy.masks {
-            decision_actions(&mut self.env)?
-        } else {
-            if policy.layout == PolicyLayout::V4 {
-                self.env.legal_commands_cached().map_err(|e| e.to_string())?;
+        let mut actions = [0u16; ACTION_SIZE];
+        let mut actions_len = 0u8;
+        if matches!(purpose, Purpose::Play { .. }) || policy.masks {
+            let turn = self.env.core.turn();
+            let mask = self.env.action_mask_ref().map_err(|err| format!("M1 mask failed at turn {turn}: {err}"))?;
+            for (i, &legal) in mask.iter().enumerate() {
+                if legal {
+                    actions[actions_len as usize] = i as u16;
+                    actions_len += 1;
+                }
             }
-            vec![]
-        };
-        Ok(Row { slot, actions, purpose })
+        } else if policy.layout == PolicyLayout::V4 {
+            self.env.legal_commands_cached().map_err(|e| e.to_string())?;
+        }
+        Ok(Row { slot, actions, actions_len, purpose })
     }
 
     fn sample(&mut self, cfg: &M1Cfg, acts: &[u16], logits: &[f32]) -> u16 {
@@ -178,27 +192,39 @@ pub(super) fn run_rollout_stage(
     let mut actions = 0;
     let mut evaluations = 0;
     let width = policy.layout.width();
+    let parallel = pool.current_num_threads() > 1;
     for step in 0..=cfg.max_steps {
         let active: Vec<_> = slots.iter_mut().enumerate().filter_map(|(i, s)| s.ready().then_some((i, s))).collect();
         if active.is_empty() {
             break;
         }
+        let n_active = active.len();
 
         // Keep stable row order, including value-only rows. Prepare and
         // encode together while each worker has its decision hot.
-        let mut observations = vec![0; active.len() * width];
-        let rows: Vec<Row> = pool.install(|| {
-            active
-                .into_par_iter()
-                .zip_eq(observations.par_chunks_exact_mut(width))
-                .map(|((slot, s), dst)| {
-                    let row = s.prepare(slot, cfg, step == cfg.max_steps, policy)?;
-                    policy.layout.encode(&s.env, dst)?;
-                    Ok(row)
-                })
-                .collect::<Result<Vec<_>, String>>()
-        })?;
-        let out = policy.predict(observations, rows.iter().map(|row| row.actions.as_slice()))?;
+        let mut observations = vec![0u8; n_active * width];
+        let rows: Vec<Row> = if parallel && n_active >= 24 {
+            pool.install(|| {
+                active
+                    .into_par_iter()
+                    .zip_eq(observations.par_chunks_exact_mut(width))
+                    .map(|((slot, s), dst)| {
+                        let row = s.prepare(slot, cfg, step == cfg.max_steps, policy)?;
+                        policy.layout.encode(&s.env, dst)?;
+                        Ok(row)
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+            })?
+        } else {
+            let mut rows = Vec::with_capacity(n_active);
+            for ((slot, s), dst) in active.into_iter().zip(observations.chunks_exact_mut(width)) {
+                let row = s.prepare(slot, cfg, step == cfg.max_steps, policy)?;
+                policy.layout.encode(&s.env, dst)?;
+                rows.push(row);
+            }
+            rows
+        };
+        let out = policy.predict(observations, rows.iter().map(Row::actions))?;
         evaluations += rows.len() as u64;
         let mut steps = 0;
         for (i, row) in rows.into_iter().enumerate() {
@@ -215,7 +241,7 @@ pub(super) fn run_rollout_stage(
                 }
                 Purpose::Limit => State::Scored(s.value(cfg, raw)),
                 Purpose::Play { save } => {
-                    if row.actions.is_empty() {
+                    if row.actions_len == 0 {
                         return Err(format!("M1 position {} has no action", s.pos_idx));
                     }
                     if save {
@@ -223,7 +249,7 @@ pub(super) fn run_rollout_stage(
                     }
                     let logits = &out.logits[i * ACTION_SIZE..(i + 1) * ACTION_SIZE];
                     steps += 1;
-                    State::Step(s.sample(cfg, &row.actions, logits))
+                    State::Step(s.sample(cfg, row.actions(), logits))
                 }
             };
         }
@@ -231,7 +257,13 @@ pub(super) fn run_rollout_stage(
             break;
         }
         actions += steps;
-        pool.install(|| slots.par_iter_mut().try_for_each(RolloutSlot::execute))?;
+        if parallel && steps >= 24 {
+            pool.install(|| slots.par_iter_mut().try_for_each(RolloutSlot::execute))?;
+        } else {
+            for s in &mut slots {
+                s.execute()?;
+            }
+        }
     }
     for s in slots {
         let State::Scored(value) = s.state else { return Err("M1 stage has an unscored sample".into()) };

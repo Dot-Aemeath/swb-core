@@ -129,7 +129,9 @@ impl Engine {
             hist_mut(&mut self.state.death_queue).push(batch.clone());
             let window = DeathWindow::new(batch, self.current_player());
             let mut ev = GameEvent::new(EventType::DeathBatchStart, self.current_player());
-            ev.metadata = window.summary();
+            if self.record_events || rb().has_listener_event(EventType::DeathBatchStart) {
+                ev.metadata = window.summary();
+            }
             self.emit(ev);
             for (index, r) in window.ordered().enumerate() {
                 let mut md = window.metadata(index);
@@ -162,12 +164,25 @@ impl Engine {
                     self.resolve_drain(drain);
                 }
             }
+            // Take the place in the queue before reactions run. Any batch they
+            // cause waits behind this one, and a later banish waits for it too.
+            let place = self.resolution.deferred_death_batches.len();
+            let mut window = Some(window);
+            if nested || self.resolution.defer_last_words || !self.state.effect_stack.is_empty() {
+                self.resolution.deferred_death_batches.extend(window.take());
+            }
             self.resolve_event_queue()?;
             if self.terminated() {
                 return Ok(());
             }
-            if nested || self.resolution.defer_last_words || !self.state.effect_stack.is_empty() {
-                self.resolution.deferred_death_batches.push_back(window);
+            let Some(window) = window else {
+                if self.state.pending_choice().is_some() {
+                    return Ok(());
+                }
+                continue;
+            };
+            if !self.state.effect_stack.is_empty() {
+                self.resolution.deferred_death_batches.insert(place, window);
                 if self.state.pending_choice().is_some() {
                     return Ok(());
                 }

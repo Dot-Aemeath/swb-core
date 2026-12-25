@@ -143,9 +143,12 @@ impl Engine {
     pub(super) fn record_copy_listeners(&mut self, ev: &GameEvent) {
         use crate::eval::{evaluate_conditions_without_target, Partial};
         let active = if ev.etype == EventType::TurnEnded { ev.player_index } else { self.current_player() };
-        for &(owner, eid) in &ev.copy_slots {
+        for &(owner, eid, form) in &ev.copy_slots {
             let Some(i) = self.find_hand_card(owner, eid) else { continue };
             let h = &self.p(owner).hand[i];
+            if h.form != form {
+                continue;
+            }
             let Some(s) = h.copy_source.as_deref().filter(|s| s.candidate_owner.is_some()) else { continue };
             let mut effects = Vec::new();
             for (k, &source) in s.candidates.iter().enumerate() {

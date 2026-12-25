@@ -128,7 +128,9 @@ impl Engine {
                 "card_id" => def.card_id,
                 "card_type" => Val::Str(def.card_type.clone()),
                 "owner" => pi,
-                "cause" => "earth_sigil_merge",
+                // Absorption is a banish, as for Clues. Its public record keeps the
+                // specific cause; reactions to a banished card must still trigger.
+                "cause" => "banish",
             };
             self.emit(ev);
         }

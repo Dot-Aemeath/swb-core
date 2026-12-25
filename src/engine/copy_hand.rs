@@ -52,6 +52,7 @@ impl Engine {
             public_known: _,
             public_runtime: _,
             copy_source: _,
+            form: _,
         } = src;
         let eid = self.state.allocate_entity_id();
         // Exact copies receive fresh modifier IDs. On a publicly known
@@ -108,6 +109,7 @@ impl Engine {
             effect_destroy_immunity: *effect_destroy_immunity,
             last_words_removed: *last_words_removed,
             public_known,
+            form: 0,
             public_runtime: visible.map(|r| {
                 std::sync::Arc::new(PublicHandRuntime {
                     modifier_ids: ids,

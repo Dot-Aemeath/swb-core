@@ -43,6 +43,11 @@ impl<T> Batches<T> {
         self.items.iter_mut().rev().find(|(k, _)| *k == id).map(|(_, b)| b)
     }
 
+    #[cfg(feature = "search")]
+    pub(super) fn for_each(&mut self, f: impl FnMut(&mut T)) {
+        self.items.iter_mut().map(|(_, b)| b).for_each(f);
+    }
+
     pub(super) fn remove(&mut self, id: i64) {
         if let Some(i) = self.items.iter().rposition(|(k, _)| *k == id) {
             self.items.remove(i);
