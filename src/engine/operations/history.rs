@@ -184,7 +184,8 @@ impl Engine {
         } else {
             self.rng.sample(&recs, k)
         };
-        let selection = if selected.len() > 1 { CopySelection::Group(self.state.next_entity_id) } else { CopySelection::Independent };
+        let selection =
+            if selected.len() > 1 { CopySelection::Group(self.state.next_entity_id) } else { CopySelection::Independent };
         for r in selected {
             let def = r.definition;
             let origin = origin_for_added_card(def);
