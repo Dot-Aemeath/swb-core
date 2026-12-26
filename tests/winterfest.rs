@@ -243,21 +243,28 @@ fn water_mirror_buffs_summons_before_krulle_crest() {
     let b = winter();
     for crest in [false, true] {
         let mut e = blank_engine(1, 2, 10001130, 10001130);
-        let existing = e.summon_follower_to_board(0, b.card(10001130).unwrap(), "effect_summon", CardOrigin::Token).unwrap();
+        let existing =
+            e.summon_follower_to_board(0, b.card(10001130).unwrap(), "effect_summon", CardOrigin::Token).unwrap();
         e.settle().unwrap();
         let before = e.find_unit(existing).unwrap();
         let expected_existing = (before.attack + 1, before.health + 1);
         if crest {
-            e.add_emblem_to_player(0, b.emblem_def("krulle_heir_to_unkilling").unwrap(), b.card(10314110).unwrap()).unwrap();
+            e.add_emblem_to_player(0, b.emblem_def("krulle_heir_to_unkilling").unwrap(), b.card(10314110).unwrap())
+                .unwrap();
         }
         let ids = [10011110, 10111110, 10001130, 10001130];
         e.pm(0).deck = ids.iter().map(|&id| DeckEntry::plain(b.card(id).unwrap())).collect::<Vec<_>>().into();
         play_card(&mut e, 10813310, "normal");
         let existing = e.find_unit(existing).unwrap();
         assert_eq!((existing.attack, existing.health), expected_existing);
-        let mut summoned: Vec<_> = e.p(0).board.iter().filter_map(BoardCard::as_unit)
+        let mut summoned: Vec<_> = e
+            .p(0)
+            .board
+            .iter()
+            .filter_map(BoardCard::as_unit)
             .filter(|u| u.definition.card_id != 10001130)
-            .map(|u| (u.definition.card_id, u.attack, u.health)).collect();
+            .map(|u| (u.definition.card_id, u.attack, u.health))
+            .collect();
         summoned.sort_unstable();
         let bonus = if crest { 0 } else { 1 };
         assert_eq!(summoned, vec![(10011110, 1 + bonus, 1 + bonus), (10111110, 2 + bonus, 1 + bonus)]);
